@@ -1,0 +1,31 @@
+# macOS and local development
+.DS_Store
+._*
+xcuserdata/
+*.xcuserstate
+DerivedData/
+.build/
+.swiftpm/
+com.apple.DeveloperTools/
+
+# Build products and local releases
+/build/
+/Release/
+*.app/
+*.dSYM/
+*.zip
+*.dmg
+
+# Local credentials and signing material
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+
+# Standalone executable
+/NotchIsland
