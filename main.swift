@@ -11,10 +11,13 @@ import UniformTypeIdentifiers
 struct Geo {
     let notchH: CGFloat
     let notchW: CGFloat
-    let side: CGFloat
-    let cw: CGFloat   // collapsed width
-    let ow: CGFloat   // open width
-    let oh: CGFloat   // open height
+    let side: CGFloat = 49
+    var cw: CGFloat { notchW + side * 2 }
+    var ow: CGFloat { max(504, notchW + 272) }
+    var oh: CGFloat { notchH + 174 }
+    var idleWidth: CGFloat { max(332, notchW + 148) }
+    var idleHeight: CGFloat { notchH + 38 }
+    let shelfHeight: CGFloat = 40
 
     var previewWidth: CGFloat { min(ow, max(cw, 348)) }
     var previewHeight: CGFloat { notchH + 70 }
@@ -41,18 +44,136 @@ func musicPlayerIsOpen() -> Bool {
 }
 
 // MARK: - Model
-struct LyricLine { let time: Double; let text: String }
+struct LyricLine {
+    struct Cue {
+        let time: Double
+        let text: String
+    }
+    let time: Double
+    let text: String
+    let cues: [Cue]
+
+    // Preserve supplied word times. Otherwise spread words across the vocal line.
+    func timed(until end: Double) -> LyricLine {
+        guard !text.isEmpty else { return self }
+        var result = cues
+        if result.isEmpty {
+            var words: [String] = []
+            var start = text.startIndex
+            for i in text.indices where text[i].isWhitespace {
+                let next = text.index(after: i)
+                words.append(String(text[start..<next]))
+                start = next
+            }
+            if start < text.endIndex { words.append(String(text[start...])) }
+            if words.count == 1 && text.contains(where: { $0.unicodeScalars.contains { $0.properties.isIdeographic } }) {
+                words = text.map(String.init)
+            }
+            guard !words.isEmpty else { return self }
+            let weights = words.map { 1 + sqrt(Double($0.count)) }
+            let total = weights.reduce(0, +)
+            let span = min(max(0.01, end - time), max(1.2, total * 0.25))
+            var elapsed = 0.0
+            for i in words.indices {
+                result.append(Cue(time: time + span * elapsed / total, text: words[i]))
+                elapsed += weights[i]
+            }
+            result.append(Cue(time: time + span, text: ""))
+        } else if let last = result.last, !last.text.isEmpty {
+            result.append(Cue(time: min(end, last.time + 1.2), text: ""))
+        }
+        return LyricLine(time: time, text: text, cues: result)
+    }
+
+    func activeCue(at position: Double) -> Int? {
+        cues.lastIndex { $0.time <= position }
+    }
+}
+
+enum MusicPlayer: String, CaseIterable {
+    case music = "Music", spotify = "Spotify"
+
+    var label: String { self == .music ? "Apple Music" : rawValue }
+    var bundleID: String { self == .music ? "com.apple.Music" : "com.spotify.client" }
+    static let preferences = UserDefaults(suiteName: "com.local.notchisland")!
+    static var preferred: MusicPlayer {
+        get { MusicPlayer(rawValue: preferences.string(forKey: "defaultPlayer") ?? "") ?? .music }
+        set { preferences.set(newValue.rawValue, forKey: "defaultPlayer") }
+    }
+
+    private var checkpoint: String { "resume." + rawValue }
+
+    func remember(_ track: Track) {
+        guard track.dur > 0, track.pos.isFinite, track.pos >= 0 else { return }
+        // A player may report a stopped track at zero just before quitting.
+        guard track.playing || track.pos > 0 else { return }
+        let position = track.pos >= track.dur - 1 ? 0 : Int(track.pos)
+
+        let entry: [String: Any] = ["id": track.resumeID, "position": position]
+        if let old = Self.preferences.dictionary(forKey: checkpoint), NSDictionary(dictionary: old).isEqual(to: entry) { return }
+        Self.preferences.set(entry, forKey: checkpoint)
+    }
+
+    // Prefer the player's queue. Only reopen a saved item if it has no current track.
+    func resumeScript() -> String {
+        let entry = Self.preferences.dictionary(forKey: checkpoint)
+        let id = entry?["id"] as? String ?? ""
+        let position = max(0, entry?["position"] as? Int ?? 0)
+        let identifier = self == .music ? "persistent ID" : "id"
+        let valid = id.range(of: self == .music ? #"^[A-Fa-f0-9]{16}$"# : #"^spotify:track:[a-zA-Z0-9]{22}$"#, options: .regularExpression) != nil
+        guard valid else { return "tell application \"\(rawValue)\" to play" }
+        let restore = self == .music
+            ? "play (first track of library playlist 1 whose persistent ID is \"\(id)\")"
+            : "play track \"\(id)\""
+        return """
+        tell application "\(rawValue)"
+            if player state is playing then return "playing"
+            set priorID to ""
+            try
+                set priorID to \(identifier) of current track
+            end try
+            if priorID is "" or priorID is missing value then
+                try
+                    \(restore)
+                on error
+                    play
+                end try
+            else
+                play
+            end if
+            repeat 20 times
+                delay 0.15
+                if player state is playing then
+                    try
+                        if (\(identifier) of current track is "\(id)") and (player position < 2) and (\(position) > 2) then
+                            set player position to \(position)
+                        end if
+                    end try
+                    return "playing"
+                end if
+            end repeat
+            error "Playback did not start"
+        end tell
+        """
+    }
+}
 
 struct Track {
     var app: String, title: String, artist: String
     var playing: Bool
     var pos: Double, dur: Double
     var key: String
+    let sampledAt = Date()
+    var resumeID = ""
     var artFetched = false
     var art: NSImage?
 }
 
 final class Model: ObservableObject {
+    @Published var defaultPlayer = MusicPlayer.preferred {
+        didSet { MusicPlayer.preferred = defaultPlayer }
+    }
+    @Published var startingPlayer = false
     @Published var expanded = false
     @Published var title = ""
     @Published var artist = ""
@@ -68,6 +189,8 @@ final class Model: ObservableObject {
     @Published var shelf: [URL] = []
     @Published var dropOn = false
     @Published var fullScreen = false
+    @Published var otherAppFullScreen = false
+    var hidesIndicators: Bool { fullScreen || otherAppFullScreen }
     @Published var musicAppOpen = musicPlayerIsOpen()
     var onFullscreen: (() -> Void)?
     @Published var lyrics: [LyricLine] = []
@@ -153,7 +276,11 @@ final class Model: ObservableObject {
                 tell application "Spotify"
                 set t to current track
                 set d to (ASCII character 31)
-                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t / 1000) as integer) & d & (artwork url of t)
+                set trackIdentifier to ""
+                try
+                    set trackIdentifier to id of t as text
+                end try
+                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t / 1000) as integer) & d & (artwork url of t) & d & trackIdentifier
                 end tell
                 """
             } else {
@@ -161,7 +288,11 @@ final class Model: ObservableObject {
                 tell application "Music"
                 set t to current track
                 set d to (ASCII character 31)
-                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t) as integer)
+                set trackIdentifier to ""
+                try
+                    set trackIdentifier to persistent ID of t as text
+                end try
+                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t) as integer) & d & "" & d & trackIdentifier
                 end tell
                 """
             }
@@ -169,14 +300,15 @@ final class Model: ObservableObject {
             guard let out = NSAppleScript(source: script)?.executeAndReturnError(&err).stringValue else { continue }
             let p = out.components(separatedBy: "\u{1F}")
             guard p.count >= 5 else { continue }
-            let t = Track(app: name, title: p[0], artist: p[1], playing: p[2] == "playing",
+            var t = Track(app: name, title: p[0], artist: p[1], playing: p[2] == "playing",
                           pos: (Double(p[3]) ?? 0) / 100, dur: Double(p[4]) ?? 0, key: "\(name)|\(p[0])|\(p[1])")
+            if p.count > 6 { t.resumeID = p[6] }
             candidates.append((t, p.count > 5 ? p[5] : ""))
         }
-        // Prefer a playing app to a paused app, then keep the previous selection
-        // when all players are paused so artwork and controls do not jump around.
+        // Live playback wins. Prefer the default when both apps are paused.
         guard let selected = candidates.first(where: { $0.track.playing && $0.track.key == lastKey })
                 ?? candidates.first(where: { $0.track.playing })
+                ?? candidates.first(where: { $0.track.app == MusicPlayer.preferred.rawValue })
                 ?? candidates.first(where: { $0.track.key == lastKey })
                 ?? candidates.first else {
             lastKey = ""
@@ -210,9 +342,10 @@ final class Model: ObservableObject {
             lyrics = []; lyricsStatus = ""; lyricsKey = ""
             return
         }
+        if !startingPlayer { MusicPlayer(rawValue: t.app)?.remember(t) }
         title = t.title; artist = t.artist; playing = t.playing
         pos = t.pos; dur = t.dur; activeApp = t.app
-        posStamp = Date()
+        posStamp = t.sampledAt
         if t.key != lyricsKey {
             lyricsKey = t.key
             lyrics = []
@@ -239,27 +372,74 @@ final class Model: ObservableObject {
                let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                 func gap(_ d: [String: Any]) -> Double { abs((d["duration"] as? Double ?? 0) - dur) }
                 let synced = arr.filter { ($0["syncedLyrics"] as? String)?.isEmpty == false }
-                let best = synced.min(by: { gap($0) < gap($1) })
-                if let s = best?["syncedLyrics"] as? String { lines = Model.parseLRC(s) }
+                let best = synced.min { a, b in
+                    if gap(a) != gap(b) { return gap(a) < gap(b) }
+                    func timed(_ entry: [String: Any]) -> Bool {
+                        (entry["syncedLyrics"] as? String)?.range(of: #"<\d+:\d+"#, options: .regularExpression) != nil
+                    }
+                    return timed(a) && !timed(b)
+                }
+                if let s = best?["syncedLyrics"] as? String { lines = Model.parseLRC(s, duration: dur) }
             }
             DispatchQueue.main.async {
-                guard self.lyricsKey == key else { return }
+                guard self.lyricsKey == key, self.lyrics.isEmpty else { return }
                 self.lyrics = lines
                 self.lyricsStatus = lines.isEmpty ? "No synced lyrics found" : ""
             }
         }.resume()
     }
 
-    static func parseLRC(_ s: String) -> [LyricLine] {
+    static func parseLRC(_ s: String, duration: Double) -> [LyricLine] {
+        let tag = try! NSRegularExpression(pattern: #"<(\d+):(\d+(?:\.\d+)?)>"#)
         var out: [LyricLine] = []
-        for raw in s.components(separatedBy: "\n") {
+        var offset = 0.0
+        for raw in s.components(separatedBy: .newlines) {
+            if raw.lowercased().hasPrefix("[offset:"), let end = raw.firstIndex(of: "]") {
+                offset = (Double(raw[raw.index(raw.startIndex, offsetBy: 8)..<end]) ?? 0) / 1000
+                continue
+            }
             guard raw.hasPrefix("["), let close = raw.firstIndex(of: "]") else { continue }
             let ts = raw[raw.index(after: raw.startIndex)..<close].split(separator: ":")
             guard ts.count == 2, let mm = Double(ts[0]), let ss = Double(ts[1]) else { continue }
-            let text = raw[raw.index(after: close)...].trimmingCharacters(in: .whitespaces)
-            out.append(LyricLine(time: mm * 60 + ss, text: text))
+            let start = mm * 60 + ss
+            let body = raw[raw.index(after: close)...].trimmingCharacters(in: .whitespaces) as NSString
+            let matches = tag.matches(in: body as String, range: NSRange(location: 0, length: body.length))
+            var cues: [LyricLine.Cue] = []
+            var cursor = 0
+            var time = start
+            for match in matches {
+                if match.range.location > cursor {
+                    cues.append(.init(time: time, text: body.substring(with: NSRange(location: cursor, length: match.range.location - cursor))))
+                }
+                time = (Double(body.substring(with: match.range(at: 1))) ?? 0) * 60
+                    + (Double(body.substring(with: match.range(at: 2))) ?? 0)
+                cursor = NSMaxRange(match.range)
+            }
+            if !matches.isEmpty { cues.append(.init(time: time, text: body.substring(from: cursor))) }
+            let text = cues.isEmpty ? body as String : cues.map(\.text).joined()
+            out.append(.init(time: start, text: text, cues: cues))
         }
-        return out.sorted { $0.time < $1.time }
+        let lines = out.map { line in
+            LyricLine(time: line.time - offset, text: line.text,
+                      cues: line.cues.map { .init(time: $0.time - offset, text: $0.text) })
+        }.sorted { $0.time < $1.time }
+        return lines.indices.map { i in
+            let end = i + 1 < lines.count ? lines[i + 1].time : duration
+            return lines[i].timed(until: end > lines[i].time ? end : lines[i].time + 4)
+        }
+    }
+
+    func importLyrics() {
+        let key = lyricsKey
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [UTType(filenameExtension: "lrc") ?? .plainText]
+        picker.begin { [weak self] result in
+            guard let self, result == .OK, key == self.lyricsKey, let url = picker.url,
+                  let source = try? String(contentsOf: url, encoding: .utf8) else { return }
+            let lines = Model.parseLRC(source, duration: self.dur)
+            guard !lines.isEmpty else { NSSound.beep(); return }
+            self.lyrics = lines
+        }
     }
 
     func livePos(at date: Date) -> Double {
@@ -282,23 +462,57 @@ final class Model: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.readMusic() }
     }
 
-    // 0...1: how much of the current line has been "sung" (estimated from line length).
-    func lineProgress(at date: Date, idx: Int) -> Double {
-        guard idx >= 0, idx < lyrics.count else { return 0 }
-        let t = livePos(at: date) + 0.2
-        let start = lyrics[idx].time
-        let nextT = idx + 1 < lyrics.count ? lyrics[idx + 1].time : start + 5
-        let want = max(1.0, Double(lyrics[idx].text.count) * 0.085)
-        let span = max(0.3, min(nextT - start - 0.1, want))
-        return max(0, min(1, (t - start) / span))
+    // Give the highlight a small head start without moving playback or seek targets.
+    func lyricPosition(at date: Date) -> Double {
+        let position = livePos(at: date)
+        return playing ? min(dur, position + 0.10) : position
     }
 
     func lineIndex(at date: Date) -> Int {
-        let p = livePos(at: date) + 0.2
+        let p = lyricPosition(at: date)
         return lyrics.lastIndex(where: { $0.time <= p }) ?? -1
     }
 
+    private func resumeDefault() {
+        guard !startingPlayer else { return }
+        let player = defaultPlayer
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: player.bundleID) else {
+            NSSound.beep()
+            return
+        }
+        startingPlayer = true
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, error in
+            guard let self else { return }
+            self.queue.async {
+                var failure: NSDictionary?
+                if error == nil {
+                    let script = NSAppleScript(source: player.resumeScript())
+                    script?.executeAndReturnError(&failure)
+                }
+                let failed = error != nil || failure != nil
+                DispatchQueue.main.async {
+                    self.startingPlayer = false
+                    self.refreshMusicAppState()
+                    self.readMusic()
+                    if failed {
+                        // An empty library or expired sign-in needs the player's own UI.
+                        NSRunningApplication.runningApplications(withBundleIdentifier: player.bundleID).first?.activate()
+                    }
+                }
+            }
+        }
+    }
+
     func control(_ cmd: String) {
+        if cmd == "playpause" {
+            guard !startingPlayer else { return }
+            if activeApp.isEmpty || !musicAppOpen || (!playing && pos == 0 && activeApp == defaultPlayer.rawValue) {
+                resumeDefault()
+                return
+            }
+        }
         guard !activeApp.isEmpty else { return }
         let app = activeApp
         queue.async {
@@ -383,14 +597,14 @@ struct SeekBar: View {
 }
 
 struct EQ: View {
-    var active: Bool
+    let tint: Color
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active)) { tl in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { tl in
             let t = tl.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: 2) {
                 ForEach(0..<4, id: \.self) { i in
-                    Capsule().fill(Color.green)
-                        .frame(width: 2.5, height: active ? 4 + 11 * abs(sin(t * 4.2 + Double(i) * 1.3)) : 4)
+                    Capsule().fill(LinearGradient(colors: [.white, tint], startPoint: .top, endPoint: .bottom))
+                        .frame(width: 2, height: 4 + 11 * abs(sin(t * 4.2 + Double(i) * 1.3)))
                 }
             }
             .frame(height: 16)
@@ -398,77 +612,216 @@ struct EQ: View {
     }
 }
 
-// Faded line that fills with white from left to right as it is sung.
 struct KaraokeText: View {
-    let text: String
-    let progress: Double
-    var size: CGFloat = 17
-    var minScale: CGFloat = 0.65
-    private var font: Font { .system(size: size, weight: .bold) }
+    let line: LyricLine
+    let position: Double
+
+    private var highlighted: AttributedString {
+        let active = line.activeCue(at: position)
+        var result = AttributedString()
+        for (index, cue) in line.cues.enumerated() {
+            if index == active, index + 1 < line.cues.count {
+                let span = max(0.01, line.cues[index + 1].time - cue.time)
+                let progress = min(1, max(0, (position - cue.time) / span))
+                let count = Double(cue.text.trimmingCharacters(in: .whitespaces).count)
+                for (offset, character) in cue.text.enumerated() {
+                    let fill = min(1, max(0, progress * count - Double(offset)))
+                    var letter = AttributedString(String(character))
+                    letter.foregroundColor = Color.white.opacity(0.58 + 0.42 * fill)
+                    result.append(letter)
+                }
+            } else {
+                var part = AttributedString(cue.text)
+                part.foregroundColor = Color.white.opacity(index < (active ?? -1) ? 1 : 0.36)
+                result.append(part)
+            }
+        }
+        return result
+    }
 
     var body: some View {
-        let soft = 0.18
-        let edge = progress * (1 + soft)
-        let lo = max(0, min(1, edge - soft))
-        let hi = max(0, min(1, edge))
-        Text(text).font(font).lineLimit(1).minimumScaleFactor(minScale)
-            .foregroundColor(.white.opacity(0.28))
-            .overlay(
-                Text(text).font(font).lineLimit(1).minimumScaleFactor(minScale)
-                    .foregroundColor(.white)
-                    .mask(LinearGradient(stops: [
-                        .init(color: .white, location: 0),
-                        .init(color: .white, location: lo),
-                        .init(color: .clear, location: hi),
-                        .init(color: .clear, location: 1)
-                    ], startPoint: .leading, endPoint: .trailing))
-                    .shadow(color: .white.opacity(0.35), radius: 5)
-            )
+        Group {
+            if line.cues.isEmpty {
+                Text(line.text.isEmpty ? "♪" : line.text).foregroundColor(.white)
+            } else {
+                Text(highlighted)
+            }
+        }
+        .shadow(color: .white.opacity(0.22), radius: 4)
     }
 }
 
+private typealias LyricState<Value> = SwiftUI.State<Value>
+
 struct LyricsView: View {
     @ObservedObject var m: Model
+    var full = false
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { tl in
-            let idx = m.lineIndex(at: tl.date)
-            let has = !m.lyrics.isEmpty
-            let curRaw = idx >= 0 ? m.lyrics[idx].text : ""
-            let cur = has ? (curRaw.isEmpty ? "♪" : curRaw) : (m.hasTrack ? m.lyricsStatus : "")
-            let nextIdx = idx + 1
-            let next = (has && nextIdx < m.lyrics.count) ? m.lyrics[nextIdx].text : ""
-            ZStack {
-                VStack(spacing: 3) {
-                    if has && idx >= 0 {
-                        Button { m.seek(to: m.lyrics[idx].time) } label: {
-                            KaraokeText(text: cur, progress: m.lineProgress(at: tl.date, idx: idx))
+        Group {
+            if m.lyrics.isEmpty {
+                if full {
+                    VStack(spacing: 16) {
+                        Image(systemName: "quote.bubble")
+                            .font(.system(size: 38, weight: .medium))
+                        Text(m.hasTrack ? m.lyricsStatus : "Ready to listen")
+                            .font(.system(size: 23, weight: .semibold, design: .rounded))
+                            .multilineTextAlignment(.center)
+                        if !m.hasTrack {
+                            Button { m.control("playpause") } label: {
+                                Label("Resume in " + m.defaultPlayer.label, systemImage: "play.fill")
+                                    .padding(.horizontal, 18).padding(.vertical, 10)
+                                    .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+                            }
+                            .buttonStyle(PressStyle())
+                            .keyboardShortcut(.space, modifiers: [])
+                            .disabled(m.startingPlayer)
                         }
-                        .buttonStyle(.plain)
-                        .help("Play from this lyric")
-                    } else {
-                        Text(cur).font(.system(size: 13, weight: .medium))
-                            .foregroundColor(.white.opacity(0.4))
                     }
-                    if has && nextIdx < m.lyrics.count {
-                        Button { m.seek(to: m.lyrics[nextIdx].time) } label: {
-                            Text(next.isEmpty ? "♪" : next)
-                                .font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                                .foregroundColor(.white.opacity(0.4))
+                    .foregroundStyle(.white.opacity(0.74))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Text(m.hasTrack ? m.lyricsStatus : "")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white.opacity(0.5))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                LyricScroller(m: m, full: full)
+                    .id([m.title, m.artist])
+            }
+        }
+        .frame(height: full ? nil : 42)
+    }
+}
+
+private struct LyricScroller: View {
+    @ObservedObject var m: Model
+    let full: Bool
+    enum Mode { case following, scrolling, reading }
+    @LyricState private var mode = Mode.following
+    @LyricState private var active = -1
+    @LyricState private var hovered: Int?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var anchor: UnitPoint { full ? .center : .top }
+
+    var body: some View {
+        GeometryReader { bounds in
+            let fontSize = full ? min(54, max(21, min(bounds.size.width / 15.8, bounds.size.height / 15))) : 17
+            let padding = full ? bounds.size.height / 2 : 0
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(m.lyrics.indices, id: \.self) { i in
+                            line(i, size: fontSize).id(i)
                         }
-                        .buttonStyle(.plain)
-                        .help("Play from this lyric")
+                    }
+                    .padding(.top, padding)
+                    .padding(.bottom, full ? padding : 21)
+                }
+                .mask {
+                    if full {
+                        LinearGradient(stops: [.init(color: .clear, location: 0),
+                                               .init(color: .white, location: 0.20),
+                                               .init(color: .white, location: 0.80),
+                                               .init(color: .clear, location: 1)],
+                                       startPoint: .top, endPoint: .bottom)
+                    } else { Color.white }
+                }
+                .overlay(alignment: .bottom) {
+                    if full && mode != .following {
+                        Button { mode = .following } label: {
+                            Label("Follow lyrics", systemImage: "waveform")
+                                .font(.system(size: 14, weight: .semibold))
+                                .padding(.horizontal, 17).padding(.vertical, 10)
+                                .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+                        }
+                        .buttonStyle(PressStyle())
+                        .padding(.bottom, 6)
                     }
                 }
-                .id(idx)
-                .transition(.asymmetric(
-                    insertion: .move(edge: .bottom).combined(with: .opacity),
-                    removal: .move(edge: .top).combined(with: .opacity)))
+                .onScrollPhaseChange { _, phase in
+                    switch phase {
+                    case .interacting, .decelerating: mode = .scrolling
+                    case .idle where mode == .scrolling: mode = .reading
+                    default: break
+                    }
+                }
+                .onAppear {
+                    active = m.lineIndex(at: .now)
+                    // Wait for the scroll view to measure the rows and their top padding.
+                    DispatchQueue.main.async {
+                        if mode == .following { proxy.scrollTo(max(0, active), anchor: anchor) }
+                    }
+                }
+                .onChange(of: mode == .following ? max(0, active) : nil) { _, target in
+                    guard let target else { return }
+                    withAnimation(reduceMotion ? nil : .spring(response: full ? 0.55 : 0.35, dampingFraction: 0.88)) {
+                        proxy.scrollTo(target, anchor: anchor)
+                    }
+                }
+                .onChange(of: bounds.size) { _, _ in
+                    if mode == .following { proxy.scrollTo(max(0, active), anchor: anchor) }
+                }
             }
-            .frame(maxWidth: .infinity)
-            .animation(.spring(response: 0.45, dampingFraction: 0.85), value: idx)
         }
-        .frame(height: 42)
-        .clipped()
+        // Only the current lyric needs to redraw with each playback frame.
+        .background {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !m.playing)) { tl in
+                Color.clear.onChange(of: m.lineIndex(at: tl.date), initial: true) { _, index in
+                    active = index
+                }
+            }
+        }
+        .task(id: mode) {
+            guard mode == .reading else { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            mode = .following
+        }
+    }
+
+    private func line(_ i: Int, size: CGFloat) -> some View {
+        let lyric = m.lyrics[i]
+        let text = lyric.text.isEmpty ? "♪" : lyric.text
+        let dim = full ? (abs(i - active) <= 1 ? 0.54 : 0.36) : 0.5
+        return Button {
+            m.seek(to: lyric.time)
+            mode = .following
+        } label: {
+            Group {
+                if i == active {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !m.playing)) { tl in
+                        KaraokeText(line: lyric, position: m.lyricPosition(at: tl.date))
+                    }
+                } else {
+                    Text(text)
+                        .foregroundColor(.white.opacity(hovered == i ? 0.96 : mode == .following ? dim : 0.8))
+                }
+            }
+            .font(.system(size: full || i == active ? size : 13, weight: .bold, design: full ? .rounded : .default))
+            .lineLimit(full ? nil : 1)
+            .minimumScaleFactor(full ? 0.7 : 0.65)
+            .multilineTextAlignment(full ? .leading : .center)
+            .fixedSize(horizontal: false, vertical: full)
+            .frame(maxWidth: .infinity, alignment: full ? .leading : .center)
+            .frame(height: full ? nil : 21)
+            .padding(.vertical, full ? size * 0.38 : 0)
+            .padding(.horizontal, full ? size * 0.36 : 0)
+            .background {
+                if full && hovered == i {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white.opacity(0.085))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if full {
+                if inside { hovered = i } else if hovered == i { hovered = nil }
+            }
+        }
+        .help(full ? "Play from " + fmt(Int(lyric.time)) : "Play from this lyric")
+        .accessibilityLabel("Play from lyric: " + text)
     }
 }
 
@@ -590,36 +943,156 @@ final class IslandTimer: ObservableObject {
     }
 }
 
-// Use the current output device so the controls work independently of the music app.
-func adjustSystemVolume(_ command: String) {
-    var device = AudioDeviceID(0)
-    var deviceSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-    var defaultOutput = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-                                                   mScope: kAudioObjectPropertyScopeGlobal,
-                                                   mElement: kAudioObjectPropertyElementMain)
-    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &defaultOutput, 0, nil,
-                                     &deviceSize, &device) == noErr else { return }
-    var property = AudioObjectPropertyAddress(
-        mSelector: command == "mute" ? kAudioDevicePropertyMute : kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-        mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
-    if command == "mute" {
-        var muted: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &muted) == noErr else { return }
-        muted = muted == 0 ? 1 : 0
-        AudioObjectSetPropertyData(device, &property, 0, nil, size, &muted)
-    } else {
-        var volume: Float32 = 0
-        var size = UInt32(MemoryLayout<Float32>.size)
-        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &volume) == noErr else { return }
-        volume = max(0, min(1, volume + (command == "up" ? 0.1 : -0.1)))
-        AudioObjectSetPropertyData(device, &property, 0, nil, size, &volume)
+// Only a gesture that starts on the speaker can change volume. Never carry
+// momentum or unused movement from the lyrics, timer, or an earlier gesture.
+private struct VolumeScroll {
+    private var tracking = false
+    private var remainder: CGFloat = 0
+
+    mutating func change(inside: Bool, phase: NSEvent.Phase, momentum: Bool,
+                         precise: Bool, x: CGFloat, y: CGFloat) -> Int {
+        guard inside, !momentum, phase.isDisjoint(with: [.mayBegin, .ended, .cancelled]) else {
+            self = VolumeScroll()
+            return 0
+        }
+        if phase.contains(.began) {
+            tracking = true
+            remainder = 0
+        }
+        guard tracking || phase.isEmpty, abs(y) > abs(x) else { return 0 }
+        guard precise else { return y > 0 ? 2 : -2 }
+        if remainder * y < 0 { remainder = 0 }
+        remainder += y
+        let steps = Int(remainder / 8)
+        remainder.formTruncatingRemainder(dividingBy: 8)
+        return max(-2, min(2, steps))
+    }
+}
+
+// A passive marker gives the exact button bounds without taking its clicks.
+private struct SpeakerScrollInput: NSViewRepresentable {
+    let onChange: (Int) -> Void
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) { view.onChange = onChange }
+    static func dismantleNSView(_ view: Marker, coordinator: ()) { view.stop() }
+
+    final class Marker: NSView {
+        var onChange: ((Int) -> Void)?
+        private var monitor: Any?
+        private var scroll = VolumeScroll()
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func containsSpeaker(_ locationInWindow: NSPoint) -> Bool {
+            // AppKit's visibleRect can extend beyond a non-clipping view's bounds.
+            bounds.intersection(visibleRect).contains(convert(locationInWindow, from: nil))
+        }
+
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            scroll = VolumeScroll()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      !window.ignoresMouseEvents, !self.isHiddenOrHasHiddenAncestor else { return event }
+                let inside = self.containsSpeaker(event.locationInWindow)
+                    && event.modifierFlags.isDisjoint(with: [.control, .command])
+                // Up raises volume even when natural scrolling reverses document motion.
+                let y = event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY
+                let change = self.scroll.change(inside: inside, phase: event.phase,
+                                                momentum: !event.momentumPhase.isEmpty,
+                                                precise: event.hasPreciseScrollingDeltas,
+                                                x: event.scrollingDeltaX, y: y)
+                guard change != 0 else { return event }
+                self.onChange?(change)
+                return nil
+            }
+        }
+    }
+}
+
+// Resolve the current output on each adjustment so switching headphones
+// never applies a previous device's volume to the new output.
+private struct SystemOutput {
+    let id: AudioDeviceID
+
+    init?() {
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout.size(ofValue: device))
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+                                         &size, &device) == noErr, device != kAudioObjectUnknown else { return nil }
+        id = device
+    }
+
+    func read<T: BitwiseCopyable & Numeric>(_ selector: AudioObjectPropertySelector) -> T? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioDevicePropertyScopeOutput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var value: T = 0
+        var size = UInt32(MemoryLayout<T>.size)
+        var writable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(id, &address, &writable) == noErr, writable.boolValue,
+              AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+
+    func write<T: BitwiseCopyable>(_ selector: AudioObjectPropertySelector, _ value: T) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioDevicePropertyScopeOutput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var data = value
+        return AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<T>.size), &data) == noErr
     }
 }
 
 final class IslandSoundPanel: ObservableObject {
     @Published var hovered = false
     @Published var pinned = false
+    @Published private(set) var percent: Int?
+    @Published private(set) var muted: Bool?
+    private var pending: (device: AudioDeviceID, level: Float32, time: TimeInterval)?
+
+    func refresh() {
+        let output = SystemOutput()
+        let level: Float32? = output?.read(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+        let mute: UInt32? = output?.read(kAudioDevicePropertyMute)
+        muted = mute.map { $0 != 0 }
+        if let pending, output?.id == pending.device, ProcessInfo.processInfo.systemUptime - pending.time < 0.25 { return }
+        percent = level.flatMap { (0...1).contains($0) ? Int(($0 * 100).rounded()) : nil }
+    }
+
+    func adjust(by points: Int) {
+        guard let output = SystemOutput() else { refresh(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let volume = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+        // Some wireless outputs acknowledge changes more slowly than the trackpad.
+        let base: Float32
+        if let pending, pending.device == output.id, now - pending.time < 0.25 {
+            base = pending.level
+        } else if let current: Float32 = output.read(volume), (0...1).contains(current) {
+            base = current
+        } else {
+            percent = nil
+            return
+        }
+        let target = max(0, min(1, base + Float32(points) / 100))
+        guard output.write(volume, target) else { pending = nil; percent = nil; return }
+        pending = (output.id, target, now)
+        percent = Int((target * 100).rounded())
+    }
+
+    func toggleMute() {
+        guard let output = SystemOutput(), let current: UInt32 = output.read(kAudioDevicePropertyMute),
+              output.write(kAudioDevicePropertyMute, UInt32(current == 0 ? 1 : 0)) else { muted = nil; return }
+        muted = current == 0
+    }
 }
 
 // The system's selected Bluetooth audio output is a reliable, public indication
@@ -686,55 +1159,90 @@ final class IslandShelfPanel: ObservableObject {
     @Published var iconHovered = false
     @Published var rowHovered = false
     @Published var pinned = false
+
+    func isVisible(in model: Model) -> Bool {
+        model.dropOn || (!model.shelf.isEmpty && (hoverOpen || pinned))
+    }
 }
 
 // MARK: - Island
+private struct AlbumGlass<S: InsettableShape>: View {
+    let shape: S
+    let tint: Color
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+
+    var body: some View {
+        ZStack {
+            if opaque {
+                shape.fill(.black)
+            } else if #available(macOS 26, *) {
+                Color.clear.glassEffect(.regular.tint(tint.opacity(0.24)), in: shape)
+            } else {
+                shape.fill(.regularMaterial)
+            }
+            shape.fill(Color.black.opacity(0.38))
+            shape.fill(RadialGradient(colors: [tint.opacity(0.46), tint.opacity(0.10), .clear],
+                                      center: UnitPoint(x: 0.12, y: 0.28),
+                                      startRadius: 0, endRadius: 340))
+            shape.fill(LinearGradient(colors: [.clear, .black.opacity(0.36)],
+                                      startPoint: .top, endPoint: .bottom))
+            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.26), .clear, .white.opacity(0.14)],
+                                              startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
+        }
+        .environment(\.colorScheme, .dark)
+        .animation(.easeInOut(duration: 0.65), value: tint)
+        .allowsHitTesting(false)
+    }
+}
+
 struct IslandView: View {
     @ObservedObject var m: Model
     @ObservedObject var study: IslandStudy
-    let g: Geo
+    var g: Geo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var ns
     @StateObject private var timer = IslandTimer()
     @StateObject private var sound = IslandSoundPanel()
-    @StateObject private var shelf = IslandShelfPanel()
-
-    private var shelfVisible: Bool {
-        m.dropOn || (!m.shelf.isEmpty && (shelf.hoverOpen || shelf.pinned))
-    }
+    @ObservedObject var shelf: IslandShelfPanel
     @StateObject private var headphones = HeadphoneMonitor()
 
-    private var controlsExpanded: Bool { timer.hovered || timer.pinned || sound.hovered || sound.pinned }
-    private var expandedWidth: CGFloat { m.musicAppOpen ? g.ow : min(g.ow, 360) }
+    private var shelfVisible: Bool { shelf.isVisible(in: m) && study.page == nil }
+    private var wide: Bool { m.musicAppOpen || study.page != nil }
+    private var expandedWidth: CGFloat { wide ? g.ow : g.idleWidth }
     private var expandedHeight: CGFloat {
-        if study.page != nil { return g.oh }
-        return (m.musicAppOpen ? g.oh : g.notchH + 42) + (shelfVisible ? 40 : 0)
+        (wide ? g.oh : g.idleHeight) + (shelfVisible ? g.shelfHeight : 0)
     }
 
-    private let openSpring = Animation.spring(response: 0.46, dampingFraction: 0.7)
+    private let openSpring = Animation.spring(response: 0.36, dampingFraction: 0.87)
     private let closeSpring = Animation.spring(response: 0.38, dampingFraction: 0.88)
 
     private var preview: StudyPreview? {
-        m.expanded || m.dropOn || m.fullScreen ? nil : study.preview
+        m.expanded || m.dropOn || m.hidesIndicators ? nil : study.preview
     }
     private var islandWidth: CGFloat { m.expanded ? expandedWidth : preview != nil ? g.previewWidth : g.cw }
-    private var islandHeight: CGFloat { m.expanded ? expandedHeight : preview != nil ? g.previewHeight : g.notchH }
-    private var cornerRadius: CGFloat { m.expanded ? 32 : preview != nil ? 26 : 12 }
+    private var islandHeight: CGFloat {
+        if m.expanded { return expandedHeight }
+        return preview.map { g.previewHeight + $0.extraHeight } ?? g.notchH
+    }
+    private var cornerRadius: CGFloat { m.expanded ? (wide ? 27 : 22) : preview != nil ? 26 : 12 }
     private var previewAnimation: Animation? {
         if reduceMotion || !study.available { return nil }
-        return preview == nil ? .easeInOut(duration: 0.23).delay(0.04) : .spring(response: 0.44, dampingFraction: 0.82)
+        if m.expanded { return .spring(response: 0.40, dampingFraction: 0.91) }
+        return preview == nil ? .easeInOut(duration: 0.23).delay(0.035) : .spring(response: 0.42, dampingFraction: 0.88)
     }
     private var previewTransition: AnyTransition {
         guard study.available else { return .identity }
         if reduceMotion { return .opacity.animation(.easeOut(duration: 0.15)) }
-        let slide = AnyTransition.opacity.combined(with: .offset(y: -12))
-        return .asymmetric(insertion: slide.animation(.easeOut(duration: 0.22).delay(0.075)),
-                           removal: slide.animation(.easeOut(duration: 0.16)))
+        let slide = AnyTransition.opacity.combined(with: .offset(y: -8))
+        return .asymmetric(insertion: slide.animation(.easeOut(duration: 0.20).delay(0.055)),
+                           removal: .opacity.animation(.easeOut(duration: 0.13)))
     }
 
     var body: some View {
         ZStack(alignment: .top) {
-            if m.expanded || preview != nil { Color.black.zIndex(-2) }
+            if preview != nil || (m.expanded && study.page != nil) {
+                Color.black.zIndex(-2)
+            }
             if m.expanded && study.page != nil {
                 LinearGradient(colors: [Color(red: 0.045, green: 0.14, blue: 0.115), .black],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -745,19 +1253,20 @@ struct IslandView: View {
                                center: .bottomLeading, startRadius: 0, endRadius: 240)
                     .zIndex(-1)
                     .transition(.opacity)
-            } else if m.expanded && m.musicAppOpen && m.art != nil {
-                LinearGradient(colors: [m.tint.opacity(0.5), .black],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            } else if m.expanded {
+                AlbumGlass(shape: UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius,
+                                                          bottomTrailingRadius: cornerRadius, style: .continuous),
+                           tint: m.musicAppOpen && m.art != nil ? m.tint : .black)
                     .zIndex(-1)
                     .transition(.opacity)
             }
             if m.expanded {
                 expandedBody.transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .top)))
-            } else {
+            } else if !m.hidesIndicators {
                 collapsedBody.transition(.opacity)
                 if let preview {
                     StudyPreviewRow(preview: preview, open: study.openPreview, dismiss: study.close)
-                        .frame(width: g.previewWidth, height: g.previewHeight - g.notchH)
+                        .frame(width: g.previewWidth, height: g.previewHeight + preview.extraHeight - g.notchH)
                         .padding(.top, g.notchH)
                         .id(preview.id)
                         .transition(previewTransition)
@@ -834,13 +1343,15 @@ struct IslandView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .strokeBorder(.white.opacity(0.16), lineWidth: 0.75))
         .matchedGeometryEffect(id: "art", in: ns)
     }
 
     var collapsedBody: some View {
         HStack(spacing: 0) {
             if m.musicAppOpen && m.hasTrack {
-                artView(size: 30, radius: 8)
+                artView(size: 27, radius: 7)
                     .frame(width: g.side, height: g.notchH)
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
             } else if timer.remaining > 0 || timer.completed {
@@ -864,9 +1375,9 @@ struct IslandView: View {
             Color.clear.frame(width: g.notchW, height: g.notchH)
 
             if m.musicAppOpen && m.hasTrack {
-                HStack(spacing: 5) {
+                HStack(spacing: 3) {
                     if m.playing {
-                        EQ(active: true)
+                        EQ(tint: m.art == nil ? .white : m.tint)
                     } else {
                         Image(systemName: "pause.fill")
                             .font(.system(size: 10, weight: .bold))
@@ -898,54 +1409,75 @@ struct IslandView: View {
             }
         }
         .frame(width: g.cw, height: g.notchH)
+        // Outline just the artwork and digits so they stay legible on light menu bars.
+        .shadow(color: .black.opacity(preview == nil ? 0.92 : 0), radius: 0.75, y: 0.45)
+        .shadow(color: .black.opacity(preview == nil ? 0.46 : 0), radius: 1.5, y: 0.3)
         .animation(.spring(response: 0.35, dampingFraction: 0.78), value: m.hasTrack)
         .animation(.spring(response: 0.35, dampingFraction: 0.78), value: m.musicAppOpen)
         .animation(.easeInOut(duration: 0.2), value: m.playing)
     }
 
-    var expandedBody: some View {
-        VStack(spacing: 0) {
-            // Top strip: left and right of the physical notch
-            HStack {
+    @ViewBuilder private var headphoneStatus: some View {
+        if let name = headphones.name {
+            HStack(spacing: 3) {
+                Image(systemName: "headphones")
+                if let level = headphones.battery { Text("\(level)%") }
+            }
+            .help(name)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Bluetooth audio output: \(name)" + (headphones.battery.map { ", battery \($0) percent" } ?? ""))
+        }
+    }
+
+    private var statusStrip: some View {
+        // Reserve the real camera width even for longer clock formats.
+        HStack(spacing: 0) {
+            HStack(spacing: 10) {
                 HStack(spacing: 4) {
-                    Image(systemName: m.charging ? "bolt.fill" : "battery.75percent")
+                    Image(systemName: m.charging ? "bolt.fill" : "battery.\(min(100, max(0, (m.battery + 12) / 25 * 25)))percent")
                     Text("\(m.battery)%")
                 }
-                .foregroundColor(m.charging ? .green : .white.opacity(0.7))
-                if m.musicAppOpen, let name = headphones.name {
-                    HStack(spacing: 4) {
-                        Image(systemName: "headphones")
-                        if let level = headphones.battery { Text("\(level)%") }
-                    }
-                    .foregroundColor(.white.opacity(0.75))
-                    .help("Bluetooth audio output: \(name)" + (headphones.battery == nil ? " (battery unavailable)" : ""))
-                    .accessibilityLabel("Bluetooth audio output: \(name)" + (headphones.battery.map { ", battery \($0) percent" } ?? ", battery unavailable"))
-                }
-                Spacer()
-                HStack(spacing: 12) {
-                    if m.musicAppOpen {
-                        Button { m.onFullscreen?() } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        }
-                        .buttonStyle(PressStyle()).foregroundColor(.white.opacity(0.8))
-                    }
-                    Text(m.now, style: .time).monospacedDigit().foregroundColor(.white.opacity(0.9))
-                }
+                .foregroundStyle(m.charging ? .green : .white.opacity(0.8))
+                if wide { headphoneStatus }
             }
-            .font(.system(size: 12, weight: .semibold))
-            .padding(.horizontal, m.musicAppOpen ? 28 : 16)
-            .frame(height: g.notchH)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Color.clear.frame(width: g.notchW)
+            HStack(spacing: 4) {
+                if m.musicAppOpen && study.page == nil {
+                    Button { m.onFullscreen?() } label: {
+                        Image(systemName: m.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressStyle())
+                    .help(m.fullScreen ? "Close full-screen lyrics" : "Open full-screen lyrics")
+                    .accessibilityLabel(m.fullScreen ? "Close full-screen lyrics" : "Open full-screen lyrics")
+                }
+                Text(m.now, style: .time)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+        .lineLimit(1).minimumScaleFactor(0.8)
+        .foregroundStyle(.white.opacity(0.8))
+        .padding(.horizontal, wide ? 22 : 15)
+        .frame(height: g.notchH)
+    }
 
+    var expandedBody: some View {
+        VStack(spacing: 0) {
+            statusStrip
             if let page = study.page {
-                IslandStudyView(page: page, open: study.openApplication, refresh: study.open, close: study.close)
+                IslandStudyView(page: page, open: study.openApplication, close: study.close)
                     .transition(.opacity)
             } else if m.musicAppOpen {
                 musicBody
             } else {
                 idleBody
             }
-            if shelfVisible && study.page == nil {
-                shelfRow.padding(.horizontal, 28).padding(.top, 6)
+            if shelfVisible {
+                shelfRow.padding(.horizontal, 22).padding(.top, 6)
                     .onHover { shelf.rowHovered = $0; updateShelfHover($0) }
             }
             Spacer(minLength: 0)
@@ -956,39 +1488,37 @@ struct IslandView: View {
 
     var musicBody: some View {
         VStack(spacing: 0) {
-            // Now playing: art | (title + controls) over progress
-            HStack(alignment: .top, spacing: 16) {
-                artView(size: 88, radius: 16).shadow(color: .black.opacity(0.45), radius: 10, y: 5)
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .center, spacing: 12) {
+            HStack(spacing: 14) {
+                artView(size: 72, radius: 14)
+                    .shadow(color: .black.opacity(0.32), radius: 7, y: 3)
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(m.hasTrack ? m.title : "Nothing playing")
-                                .font(.system(size: 16, weight: .bold)).lineLimit(1)
-                            Text(m.artist.isEmpty ? "Open Spotify or Music" : m.artist)
+                                .font(.system(size: 16, weight: .bold))
+                            Text(m.artist.isEmpty ? "Resume in " + m.defaultPlayer.label : m.artist)
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(.white.opacity(0.55)).lineLimit(1)
+                                .foregroundStyle(.white.opacity(0.7))
                         }
-                        Spacer(minLength: 8)
-                        controls
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        controls.fixedSize()
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
                     progress
                 }
-                .frame(height: 88)
+                .padding(.vertical, 4)
+                .frame(height: 72)
             }
-            .padding(.horizontal, 28)
             .padding(.top, 4)
-
-            LyricsView(m: m).padding(.horizontal, 28).padding(.top, 12)
-            utilityRow.padding(.horizontal, 28).padding(.top, 8)
+            LyricsView(m: m).padding(.top, 8)
+            utilityRow.padding(.top, 8)
         }
+        .padding(.horizontal, 22)
     }
 
-    // The utility row remains the same size as its controls change.
     var idleBody: some View {
-        utilityRow
-            .padding(.horizontal, 20)
-            .padding(.top, 3)
+        utilityRow.padding(.horizontal, 15)
     }
 
     // The controls replace the middle of the row, keeping the island's size
@@ -1002,8 +1532,8 @@ struct IslandView: View {
             } label: {
                 Image(systemName: timer.completed ? "timer.circle.fill" : "timer")
                     .symbolEffect(.pulse, options: .repeating, isActive: timer.completed)
-                    .foregroundColor(timer.completed ? .orange : .white.opacity(timer.timers.isEmpty ? 0.65 : 1))
-                    .frame(width: 24, height: 28)
+                    .foregroundColor(timer.completed ? .orange : .white.opacity(timer.timers.isEmpty && !timer.hovered && !timer.pinned ? 0.8 : 1))
+                    .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
             .help("Timer controls")
@@ -1023,27 +1553,31 @@ struct IslandView: View {
                     soundControls
                 } else {
                     HStack(spacing: 14) {
-                        if study.available {
-                            StudyBook(open: study.open)
+                        if !m.musicAppOpen {
+                            Button { m.control("playpause") } label: {
+                                Image(systemName: m.startingPlayer ? "ellipsis" : "play.fill")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .frame(width: 28, height: 28).contentShape(Rectangle())
+                            }
+                            .help("Resume in " + m.defaultPlayer.label)
+                            .accessibilityLabel("Resume in " + m.defaultPlayer.label)
+                            if headphones.name != nil {
+                                headphoneStatus
+                            } else if m.shelf.isEmpty {
+                                Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                                    .foregroundStyle(.white.opacity(0.72))
+                                    .lineLimit(1)
+                            }
                         }
                         if !m.shelf.isEmpty {
                             Button { shelf.pinned.toggle() } label: {
                                 Image(systemName: "tray.full")
-                                    .frame(width: 24, height: 28)
+                                    .frame(width: 28, height: 28)
                                     .contentShape(Rectangle())
                             }
                             .help("Show saved files")
                             .accessibilityLabel("Show saved files")
                             .onHover { shelf.iconHovered = $0; updateShelfHover($0) }
-                        }
-                        if !m.musicAppOpen, let name = headphones.name {
-                            HStack(spacing: 4) {
-                                Image(systemName: "headphones")
-                                if let level = headphones.battery { Text("\(level)%") }
-                            }
-                            .foregroundColor(.white.opacity(0.7))
-                            .help("Bluetooth audio output: \(name)" + (headphones.battery == nil ? " (battery unavailable)" : ""))
-                            .accessibilityLabel("Bluetooth audio output: \(name)" + (headphones.battery.map { ", battery \($0) percent" } ?? ", battery unavailable"))
                         }
                     }
                 }
@@ -1056,19 +1590,32 @@ struct IslandView: View {
                 timer.pinned = false
                 timer.hovered = false
             } label: {
-                Image(systemName: "speaker.wave.2")
-                    .foregroundColor(.white.opacity(0.65))
-                    .frame(width: 24, height: 28)
+                Image(systemName: "speaker.wave.2.fill")
+                    .foregroundColor(.white.opacity(sound.hovered || sound.pinned ? 1 : 0.8))
+                    .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
-            .help("Sound controls")
-            .accessibilityLabel("Sound controls")
-            .onHover { inside in
-                if inside {
-                    sound.hovered = true
-                    timer.hovered = false
-                    timer.pinned = false
+            .background {
+                SpeakerScrollInput { points in
+                    guard m.expanded, study.page == nil else { return }
+                    showSoundControls()
+                    sound.adjust(by: points)
                 }
+                .allowsHitTesting(false)
+            }
+            .help("Scroll to adjust volume · Click to pin sound controls")
+            .accessibilityLabel("Sound controls")
+            .accessibilityValue(sound.percent.map { "\($0)%" } ?? "")
+            .accessibilityAdjustableAction { direction in
+                showSoundControls()
+                switch direction {
+                case .increment: sound.adjust(by: 2)
+                case .decrement: sound.adjust(by: -2)
+                @unknown default: break
+                }
+            }
+            .onHover { inside in
+                if inside { showSoundControls() }
             }
         }
         .font(.system(size: 12, weight: .semibold))
@@ -1099,18 +1646,43 @@ struct IslandView: View {
         }
     }
 
+    private func showSoundControls() {
+        guard !sound.hovered else { return }
+        sound.hovered = true
+        timer.hovered = false
+        timer.pinned = false
+    }
+
     var soundControls: some View {
-        HStack(spacing: 18) {
-            Button { adjustSystemVolume("down") } label: { Image(systemName: "speaker.minus") }
-                .help("Lower system volume")
-                .accessibilityLabel("Lower system volume")
-            Button { adjustSystemVolume("mute") } label: { Image(systemName: "speaker.slash") }
-                .help("Toggle system mute")
-                .accessibilityLabel("Toggle system mute")
-            Button { adjustSystemVolume("up") } label: { Image(systemName: "speaker.plus") }
-                .help("Raise system volume")
-                .accessibilityLabel("Raise system volume")
+        HStack(spacing: 8) {
+            Button { sound.adjust(by: -10) } label: {
+                Image(systemName: "speaker.minus").frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .disabled(sound.percent == nil || sound.percent == 0)
+            .help("Lower system volume")
+            .accessibilityLabel("Lower system volume")
+            Text(sound.percent.map { "\($0)%" } ?? "—")
+                .monospacedDigit()
+                .frame(width: 40)
+                .help(sound.percent == nil ? "Volume unavailable on this output" : "System volume")
+            Button { sound.adjust(by: 10) } label: {
+                Image(systemName: "speaker.plus").frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .disabled(sound.percent == nil || sound.percent == 100)
+            .help("Raise system volume")
+            .accessibilityLabel("Raise system volume")
+            Divider().frame(height: 14)
+            Button { sound.toggleMute() } label: {
+                Image(systemName: "speaker.slash.fill")
+                    .foregroundStyle(sound.muted == true ? .orange : .white)
+                    .frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .disabled(sound.muted == nil)
+            .help(sound.muted == true ? "Unmute system audio" : "Mute system audio")
+            .accessibilityLabel(sound.muted == true ? "Unmute system audio" : "Mute system audio")
         }
+        .onAppear { sound.refresh() }
+        .onChange(of: m.now) { _, _ in sound.refresh() }
     }
 
     private func timerWheel(value: Int, unit: String, upperBound: Int,
@@ -1202,18 +1774,27 @@ struct IslandView: View {
     }
 
     var controls: some View {
-        HStack(spacing: 18) {
-            Button { m.control("previous track") } label: { Image(systemName: "backward.fill") }
-            Button { m.control("playpause") } label: {
-                Image(systemName: m.playing ? "pause.fill" : "play.fill").font(.system(size: 20))
-                    .id(m.playing)
-                    .transition(.scale.combined(with: .opacity))
+        HStack(spacing: 6) {
+            Button { m.control("previous track") } label: {
+                Image(systemName: "backward.fill").frame(width: 28, height: 32).contentShape(Rectangle())
             }
-            Button { m.control("next track") } label: { Image(systemName: "forward.fill") }
+            .accessibilityLabel("Previous track")
+            Button { m.control("playpause") } label: {
+                Image(systemName: m.playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 20, weight: .medium))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            }
+            .accessibilityLabel(m.playing ? "Pause" : "Play")
+            Button { m.control("next track") } label: {
+                Image(systemName: "forward.fill").frame(width: 28, height: 32).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Next track")
         }
         .buttonStyle(PressStyle())
-        .font(.system(size: 16))
-        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: m.playing)
+        .font(.system(size: 15, weight: .semibold))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: m.playing)
     }
 
     var shelfRow: some View {
@@ -1272,218 +1853,381 @@ final class FullWindow: NSWindow {
 
 struct FullLyricsView: View {
     @ObservedObject var m: Model
+    var topInset: CGFloat = 0
     let onClose: () -> Void
-    private let rowH: CGFloat = 76
 
     var body: some View {
         GeometryReader { geo in
-            let horizontalPadding = min(60, max(16, geo.size.width * 0.04))
-            let gap = min(60, max(16, geo.size.width * 0.04))
-            let artSize = max(70, min(380, geo.size.width * 0.32, geo.size.height - 240))
+            let size = geo.size
+            let margin = min(150, max(22, size.width * 0.075))
+            let top = max(geo.safeAreaInsets.top, topInset) + 14
+            let compact = size.width < 760 || size.height < 490 || size.width < size.height * 1.12
             ZStack(alignment: .topTrailing) {
-                background
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .clipped()
-                HStack(spacing: gap) {
-                    leftPanel(artSize: artSize).frame(width: artSize)
-                    lyricsColumn.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .padding(.horizontal, horizontalPadding)
-                .padding(.top, min(100, max(55, geo.size.height * 0.12)))
-                .padding(.bottom, 24)
-                .frame(width: geo.size.width, height: geo.size.height)
-                Button(action: onClose) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "xmark").font(.system(size: 15, weight: .bold))
-                        Text("Close").font(.system(size: 16, weight: .semibold))
+                if compact {
+                    VStack(spacing: 14) {
+                        LyricsView(m: m, full: true)
+                        FullPlayer(m: m, compact: true, width: size.width - 2 * margin)
                     }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .background(Capsule().fill(Color.black.opacity(0.8)))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.7), lineWidth: 1))
+                    .padding(.top, top + 38)
+                    .padding(.bottom, 26)
+                    .padding(.horizontal, margin)
+                } else {
+                    let width = min(464, size.width * 0.30, size.height * 0.47)
+                    HStack(spacing: min(154, size.width * 0.078)) {
+                        FullPlayer(m: m, compact: false, width: width)
+                        LyricsView(m: m, full: true)
+                    }
+                    .padding(.leading, margin + size.width * 0.015)
+                    .padding(.trailing, margin)
+                    .padding(.vertical, max(top + 32, size.height * 0.075))
+                }
+
+                Button(action: onClose) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "xmark").font(.system(size: 12, weight: .bold))
+                        Text("Close").font(.system(size: 14, weight: .semibold))
+                    }
+                    .padding(.horizontal, 16).frame(height: 36)
+                    .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(PressStyle())
                 .keyboardShortcut(.escape, modifiers: [])
                 .accessibilityLabel("Close full-screen lyrics")
-                // Keep the button inside the display, below the notch/menu bar.
-                .padding(.top, max(16, geo.safeAreaInsets.top + 12))
-                .padding(.trailing, 24)
+                .help("Close (Esc)")
+                .padding(.top, top).padding(.trailing, 24)
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(width: size.width, height: size.height)
+            .background(AlbumBackdrop(art: m.art, tint: m.tint))
             .clipped()
         }
-        .foregroundColor(.white)
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
         .ignoresSafeArea()
     }
+}
 
-    var background: some View {
-        ZStack {
-            Color.black
-            if let a = m.art {
-                Image(nsImage: a).resizable().scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .blur(radius: 90).saturation(1.5).scaleEffect(1.5).opacity(0.85)
-                    .transition(.opacity)
-            } else {
-                LinearGradient(colors: [Color.gray.opacity(0.35), .black], startPoint: .top, endPoint: .bottom)
+// Keep the artwork's aspect ratio out of the player's layout calculation.
+private struct AlbumBackdrop: View {
+    let art: NSImage?
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            ZStack {
+                Color(red: 0.075, green: 0.077, blue: 0.115)
+                if let art {
+                    Image(nsImage: art).resizable().scaledToFill()
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                        .saturation(1.65)
+                        .blur(radius: min(115, size.height * 0.12), opaque: true)
+                        .scaleEffect(1.12)
+                        .id(ObjectIdentifier(art)).transition(.opacity)
+                }
+                RadialGradient(colors: [tint.opacity(0.74), .clear],
+                               center: UnitPoint(x: 0.22, y: 0.32),
+                               startRadius: 0, endRadius: size.width * 0.58)
+                LinearGradient(colors: [.black.opacity(0.24), .black.opacity(0.53), .black.opacity(0.61)],
+                               startPoint: .leading, endPoint: .trailing)
+                LinearGradient(colors: [.black.opacity(0.19), .clear, .black.opacity(0.53)],
+                               startPoint: .top, endPoint: .bottom)
             }
-            Color.black.opacity(0.32)
+            .frame(width: size.width, height: size.height)
+            .clipped()
+            .animation(.easeInOut(duration: 0.75), value: art)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
-        .animation(.easeInOut(duration: 0.8), value: m.title)
-        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
+}
 
-    func leftPanel(artSize: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Spacer(minLength: 0)
-            Group {
-                if let a = m.art {
-                    Image(nsImage: a).resizable().scaledToFill()
-                } else {
-                    ZStack {
-                        Color.white.opacity(0.12)
-                        Image(systemName: "music.note").font(.system(size: 90)).foregroundColor(.gray)
-                    }
-                }
-            }
-            .frame(width: artSize, height: artSize)
-            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .shadow(color: .black.opacity(0.5), radius: 30, y: 18)
-            .scaleEffect(m.playing ? 1 : 0.9)
-            .animation(.spring(response: 0.5, dampingFraction: 0.7), value: m.playing)
+private struct FullPlayer: View {
+    @ObservedObject var m: Model
+    let compact: Bool
+    let width: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(m.hasTrack ? m.title : "Nothing playing")
-                    .font(.system(size: 26, weight: .bold)).lineLimit(1)
-                Text(m.artist).font(.system(size: 18, weight: .medium))
-                    .foregroundColor(.white.opacity(0.6)).lineLimit(1)
-            }
-            HStack(spacing: 10) {
-                TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                    Text(fmt(Int(m.livePos(at: timeline.date))))
-                        .font(.system(size: 12).monospacedDigit())
-                }
-                SeekBar(model: m, height: 5)
-                TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                    Text(fmt(Int(max(m.dur - m.livePos(at: timeline.date), 0))))
-                        .font(.system(size: 12).monospacedDigit())
-                }
-            }
-            .foregroundColor(.white.opacity(0.75))
-            HStack(spacing: 40) {
-                Button { m.control("previous track") } label: { Image(systemName: "backward.fill") }
-                Button { m.control("playpause") } label: {
-                    Image(systemName: m.playing ? "pause.fill" : "play.fill").font(.system(size: 34))
-                }
-                Button { m.control("next track") } label: { Image(systemName: "forward.fill") }
-            }
-            .buttonStyle(PressStyle()).font(.system(size: 26))
-            .frame(maxWidth: .infinity)
-            Spacer(minLength: 0)
-        }
-    }
-
-    var lyricsColumn: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { tl in
-            let idx = m.lineIndex(at: tl.date)
-            if m.lyrics.isEmpty {
-                Text(m.hasTrack ? (m.lyricsStatus.isEmpty ? "No lyrics" : m.lyricsStatus) : "Play a song in Spotify or Music")
-                    .font(.system(size: 28, weight: .semibold)).foregroundColor(.white.opacity(0.5))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(m.lyrics.indices, id: \.self) { i in
-                                Button { m.seek(to: m.lyrics[i].time) } label: {
-                                    row(i, idx, tl.date)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help("Play from this lyric")
-                                .accessibilityLabel("Play from lyric: \(m.lyrics[i].text.isEmpty ? "instrumental" : m.lyrics[i].text)")
-                                .id(i)
-                            }
-                        }
-                        .padding(.vertical, 180)
-                    }
-                    .onAppear { proxy.scrollTo(max(idx, 0), anchor: .center) }
-                    .onChange(of: idx) { _, newIndex in
-                        guard newIndex >= 0 else { return }
-                        withAnimation(.spring(response: 0.6, dampingFraction: 0.85)) {
-                            proxy.scrollTo(newIndex, anchor: .center)
-                        }
-                    }
-                    .onChange(of: m.title) { proxy.scrollTo(0, anchor: .center) }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder func row(_ i: Int, _ idx: Int, _ date: Date) -> some View {
-        let d = abs(i - idx)
-        let raw = m.lyrics[i].text
-        let txt = raw.isEmpty ? "♪" : raw
+    var body: some View {
+        let scale = compact ? min(1, width / 420) : min(1.16, width / 380)
         Group {
-            if i == idx {
-                KaraokeText(text: txt, progress: m.lineProgress(at: date, idx: idx), size: 38, minScale: 0.45)
+            if compact {
+                VStack(spacing: 10) {
+                    HStack(spacing: 14) {
+                        cover(side: 54)
+                        trackInfo(size: 19)
+                        if m.hasTrack { controls(scale: 0.77 * scale) }
+                    }
+                    if m.hasTrack { timeline }
+                }
             } else {
-                Text(txt).font(.system(size: 38, weight: .bold)).lineLimit(1).minimumScaleFactor(0.45)
-                    .foregroundColor(.white.opacity(max(0.35, 0.6 - 0.04 * Double(max(d - 1, 0)))))
+                VStack(alignment: .leading, spacing: 23 * scale) {
+                    cover(side: width)
+                    HStack(spacing: 14) {
+                        trackInfo(size: 26 * scale)
+                        if m.playing { EQ(tint: m.tint).scaleEffect(1.22).padding(.trailing, 5) }
+                    }
+                    if m.hasTrack {
+                        VStack(spacing: 12 * scale) {
+                            timeline
+                            controls(scale: scale)
+                        }
+                    }
+                }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(minHeight: rowH)
+        .frame(width: width)
     }
 
+    private func cover(side: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: min(30, side * 0.085 + 5), style: .continuous)
+        return ZStack {
+            if let art = m.art {
+                Image(nsImage: art).resizable().scaledToFill()
+                    .id(ObjectIdentifier(art)).transition(.opacity)
+            } else {
+                LinearGradient(colors: [m.tint.opacity(0.74), .black.opacity(0.45)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Image(systemName: "music.note").font(.system(size: side * 0.32))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(.white.opacity(0.22), lineWidth: 0.9))
+        .shadow(color: .black.opacity(0.40), radius: side * 0.085, y: side * 0.052)
+        .scaleEffect(compact || m.playing || reduceMotion ? 1 : 0.94)
+        .animation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.84), value: m.playing)
+        .animation(.easeInOut(duration: 0.45), value: m.art)
+        .accessibilityHidden(true)
+    }
+
+    private func trackInfo(size: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(m.hasTrack ? m.title : "Nothing playing")
+                .font(.system(size: size, weight: .bold, design: .rounded))
+            if !m.artist.isEmpty {
+                Text(m.artist)
+                    .font(.system(size: max(14, size * 0.72), weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(0.78)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var timeline: some View {
+        VStack(spacing: 4) {
+            SeekBar(model: m, height: 5)
+            TimelineView(.periodic(from: .now, by: 1)) { tl in
+                let elapsed = m.scrubProgress.map { $0 * m.dur } ?? m.livePos(at: tl.date)
+                HStack {
+                    Text(fmt(Int(elapsed)))
+                    Spacer()
+                    Text("−" + fmt(Int(m.dur - elapsed)))
+                }
+                .font(.system(size: compact ? 11 : 13, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.72))
+            }
+        }
+    }
+
+    private func controls(scale: CGFloat) -> some View {
+        HStack(spacing: 25 * scale) {
+            transport("backward.fill", "Previous track", command: "previous track", scale: scale)
+            transport(m.playing ? "pause.fill" : "play.fill", m.playing ? "Pause" : "Play",
+                      command: "playpause", scale: scale)
+                .keyboardShortcut(.space, modifiers: [])
+            transport("forward.fill", "Next track", command: "next track", scale: scale)
+        }
+        .buttonStyle(PressStyle())
+        .padding(.horizontal, 16 * scale)
+        .padding(.vertical, 5 * scale)
+        .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+        .frame(maxWidth: compact ? nil : .infinity)
+    }
+
+    private func transport(_ symbol: String, _ label: String, command: String, scale: CGFloat) -> some View {
+        Button { m.control(command) } label: {
+            Image(systemName: symbol)
+                .font(.system(size: (command == "playpause" ? 31 : 23) * scale, weight: .semibold))
+                .frame(width: 49 * scale, height: 48 * scale)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+        .help(label)
+    }
 }
 
 // MARK: - Panel + App
 final class NotchPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+    var keepLyricsKey = false
+    override var canBecomeKey: Bool { !keepLyricsKey }
+}
+
+// Presentation options cover native full-screen Spaces. Borderless video and
+// games can instead fill a display without changing the active app's options.
+private enum FullScreenDisplay {
+    static func covers(_ screen: CGRect, inset: CGFloat, window: CGRect) -> Bool {
+        // Borderless players can reserve just the camera strip. Don't round
+        // away the additional one-point divider of a desktop menu bar.
+        let tolerance: CGFloat = 0.5
+        return abs(window.minX - screen.minX) <= tolerance &&
+               abs(window.maxX - screen.maxX) <= tolerance &&
+               abs(window.maxY - screen.maxY) <= tolerance &&
+               (abs(window.minY - screen.minY) <= tolerance ||
+                abs(window.minY - screen.minY - inset) <= tolerance)
+    }
+
+    @MainActor static func isActive(on screen: NSScreen) -> Bool {
+        let options = NSApp.currentSystemPresentationOptions
+        if NSScreen.screens.count == 1 &&
+            (options.contains(.fullScreen) || options.contains([.hideDock, .hideMenuBar])) {
+            return true
+        }
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+                    as? [[String: Any]] else { return false }
+        let display = CGDisplayBounds(number.uint32Value)
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let desktop = Int(CGWindowLevelForKey(.desktopWindow))
+        var hasDesktop = false
+        var hasBackdrop = false
+        var hasFullHeightWindow = false
+        for info in windows {
+            guard let layer = info[kCGWindowLayer as String] as? Int,
+                  layer == 0 || layer == desktop || layer == desktop + 1,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds),
+                  display.contains(CGPoint(x: rect.midX, y: rect.midY)) else { continue }
+            // A native full-screen Space replaces the desktop with a backdrop.
+            // With an always-visible menu bar its app frame can be identical
+            // to an ordinary maximized window, even down to the divider.
+            if layer == desktop { hasDesktop = true; continue }
+            if layer == desktop + 1 {
+                if covers(display, inset: 0, window: rect) { hasBackdrop = true }
+                continue
+            }
+            guard let pid = info[kCGWindowOwnerPID as String] as? Int32, pid != ownPID,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
+            if covers(display, inset: screen.safeAreaInsets.top, window: rect) { return true }
+            // Also handle a pair of tiled apps in a single full-screen Space.
+            if abs(rect.maxY - display.maxY) <= 1 && rect.minY <= display.minY + max(40, screen.safeAreaInsets.top + 1) {
+                hasFullHeightWindow = true
+            }
+        }
+        return hasFullHeightWindow && hasBackdrop && !hasDesktop
+    }
+}
+
+private enum IslandHover {
+    static let delay: TimeInterval = 0.1
+
+    case idle
+    case waiting(origin: NSPoint, since: TimeInterval)
+    case clicked
+
+    mutating func shouldOpen(at point: NSPoint, in target: NSRect, dragTarget: NSRect,
+                             event: NSEvent.EventType?, buttons: Int, now: TimeInterval,
+                             hasFile: @autoclosure () -> Bool) -> Bool {
+        guard dragTarget.contains(point) else {
+            self = .idle
+            return false
+        }
+        // A press that starts here is a click, even if the drag pasteboard is stale.
+        if event == .leftMouseDown || event == .rightMouseDown || event == .otherMouseDown {
+            self = .clicked
+        }
+        if case .clicked = self {
+            if buttons == 0 && !target.contains(point) { self = .idle }
+            return false
+        }
+        // File drags get the full width immediately, even when music is closed.
+        if buttons & 1 != 0 && hasFile() { return true }
+        guard buttons == 0, target.contains(point) else {
+            self = .idle
+            return false
+        }
+        if case let .waiting(origin, since) = self,
+           hypot(point.x - origin.x, point.y - origin.y) <= 6 {
+            return now >= since + Self.delay
+        }
+        self = .waiting(origin: point, since: now)
+        return false
+    }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
     let study = IslandStudy()
+    let shelf = IslandShelfPanel()
     var panel: NotchPanel!
     var statusItem: NSStatusItem!
     var fullWindow: FullWindow?
+    private var closingLyrics = false
+    private var presentationObservation: NSKeyValueObservation?
+    private var displayRecheck: DispatchWorkItem?
+    private var hover = IslandHover.idle
     var collapsedRect = NSRect.zero
+    var dragRect = NSRect.zero
     var previewRect = NSRect.zero
     var idleHoverRect = NSRect.zero
     var openRect = NSRect.zero
     var idleOpenRect = NSRect.zero
+    var shelfHeight: CGFloat = 0
 
-    func applicationDidFinishLaunching(_ n: Notification) {
-        guard let s = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
+    private var islandScreen: NSScreen? {
+        NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? panel?.screen ?? NSScreen.main
+    }
+
+    private func layout(on s: NSScreen) -> (Geo, NSRect) {
         let notchH = max(s.safeAreaInsets.top, 32)
         var notchW: CGFloat = 190
         if let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea {
             notchW = s.frame.width - l.width - r.width
         }
-        let side: CGFloat = 52
-        let g = Geo(notchH: notchH, notchW: notchW, side: side,
-                    cw: notchW + side * 2, ow: 560, oh: notchH + 202)
+        let g = Geo(notchH: notchH, notchW: notchW)
+        shelfHeight = g.shelfHeight
 
         let top = s.frame.maxY, mid = s.frame.midX
-        collapsedRect = NSRect(x: mid - g.cw / 2, y: top - g.notchH - 4, width: g.cw, height: g.notchH + 6)
-        // Keep the idle target narrow, but let it reach the top of the screen
-        // so approaching the island from above opens it too.
+        // Only the topmost screen point triggers hover. Include maxY itself.
+        collapsedRect = NSRect(x: mid - g.cw / 2, y: top - 1, width: g.cw, height: 2)
+        dragRect = NSRect(x: mid - g.cw / 2, y: top - g.notchH - 4, width: g.cw, height: g.notchH + 6)
         let idleWidth = min(g.notchW, 100)
-        idleHoverRect = NSRect(x: mid - idleWidth / 2, y: top - g.notchH - 10,
-                               width: idleWidth, height: g.notchH + 12)
-        openRect = NSRect(x: mid - g.ow / 2 - 10, y: top - g.oh - 50, width: g.ow + 20, height: g.oh + 52)
-        let idleHeight = g.notchH + 42 + 40 // include the optional shelf row
-        idleOpenRect = NSRect(x: mid - min(g.ow, 360) / 2 - 10, y: top - idleHeight - 10,
-                              width: min(g.ow, 360) + 20, height: idleHeight + 12)
+        idleHoverRect = NSRect(x: mid - idleWidth / 2, y: collapsedRect.minY,
+                               width: idleWidth, height: collapsedRect.height)
+        openRect = NSRect(x: mid - g.ow / 2 - 8, y: top - g.oh - 8, width: g.ow + 16, height: g.oh + 10)
+        idleOpenRect = NSRect(x: mid - g.idleWidth / 2 - 8, y: top - g.idleHeight - 8,
+                              width: g.idleWidth + 16, height: g.idleHeight + 10)
 
-        // One fixed, transparent panel: SwiftUI animates the island inside it.
+        previewRect = NSRect(x: mid - g.previewWidth / 2, y: top - g.previewHeight,
+                             width: g.previewWidth, height: g.previewHeight)
         let pw = g.ow + 60, ph = g.oh + 80
-        panel = NotchPanel(contentRect: NSRect(x: mid - pw / 2, y: top - ph, width: pw, height: ph),
+        return (g, NSRect(x: mid - pw / 2, y: top - ph, width: pw, height: ph))
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        guard let panel, let s = islandScreen else { return }
+        let (g, frame) = layout(on: s)
+        if let host = panel.contentView as? NSHostingView<IslandView>,
+           host.rootView.g.notchH != g.notchH || host.rootView.g.notchW != g.notchW {
+            host.rootView.g = g
+        }
+        panel.setFrame(frame, display: true)
+        if let w = fullWindow, let host = w.contentView as? NSHostingView<FullLyricsView> {
+            host.rootView.topInset = s.safeAreaInsets.top
+            w.setFrame(s.frame, display: true)
+        }
+        displayChanged()
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        guard let s = islandScreen else { return }
+        let (g, frame) = layout(on: s)
+        // One fixed, transparent panel: SwiftUI animates the island inside it.
+        panel = NotchPanel(contentRect: frame,
                            styleMask: [.borderless, .nonactivatingPanel],
                            backing: .buffered, defer: false)
         panel.level = .mainMenu + 1
@@ -1492,15 +2236,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.hasShadow = false
         panel.ignoresMouseEvents = true      // click-through while collapsed
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
-        configureStudy(g, mid: mid, top: top)
-        panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, g: g))
+        model.otherAppFullScreen = FullScreenDisplay.isActive(on: s)
+        configureStudy()
+        panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, g: g, shelf: shelf))
         panel.orderFrontRegardless()
+        observeFullScreen()
 
         model.onFullscreen = { [weak self] in self?.toggleFull() }
 
-        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
-        NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in self?.update() }
-        NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in self?.update(); return e }
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] e in self?.update(event: e.type) }
+        NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in self?.update(event: e.type); return e }
         // Drag sessions can run their own event loop, so also track the pointer in
         // common modes to make the normally click-through island accept a drop.
         let pointerTimer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
@@ -1514,21 +2260,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fi = NSMenuItem(title: "Full-screen Lyrics", action: #selector(toggleFull), keyEquivalent: "l")
         fi.target = self
         menu.addItem(fi)
+        let players = NSMenu(title: "Default Music App")
+        for player in MusicPlayer.allCases {
+            let item = NSMenuItem(title: player.label, action: #selector(choosePlayer(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = player.rawValue
+            item.state = model.defaultPlayer == player ? .on : .off
+            players.addItem(item)
+        }
+        menu.addItem(withTitle: players.title, action: nil, keyEquivalent: "").submenu = players
+        let load = menu.addItem(withTitle: "Load LRC for Current Song…", action: #selector(loadLyrics), keyEquivalent: "")
+        load.target = self
         let previews = NSMenuItem(title: "Show Answer Previews", action: #selector(togglePreviews(_:)), keyEquivalent: "")
         previews.target = self
         previews.state = study.previewsEnabled ? .on : .off
         menu.addItem(previews)
+        let timing = NSMenu(title: "Preview duration")
+        for option in StudyPreviewTiming.allCases {
+            let item = timing.addItem(withTitle: option.rawValue, action: #selector(setPreviewTiming(_:)), keyEquivalent: "")
+            item.target = self
+            item.state = study.timing == option ? .on : .off
+        }
+        menu.addItem(withTitle: "Preview duration", action: nil, keyEquivalent: "").submenu = timing
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit NotchIsland", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
 
-    func configureStudy(_ g: Geo, mid: CGFloat, top: CGFloat) {
-        previewRect = NSRect(x: mid - g.previewWidth / 2, y: top - g.previewHeight,
-                             width: g.previewWidth, height: g.previewHeight)
+    private func observeFullScreen() {
+        presentationObservation = NSApp.observe(\.currentSystemPresentationOptions) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.displayChanged() }
+        }
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification,
+                     NSWorkspace.screensDidWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayChanged),
+                                                              name: name, object: nil)
+        }
+        // Some players resize the same window in place without switching Spaces.
+        let fallback = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshFullScreen() }
+        }
+        fallback.tolerance = 0.25
+        RunLoop.main.add(fallback, forMode: .common)
+    }
+
+    @objc private func displayChanged() {
+        refreshFullScreen()
+        // Window bounds can still be moving during the Space transition.
+        displayRecheck?.cancel()
+        let check = DispatchWorkItem { [weak self] in self?.refreshFullScreen() }
+        displayRecheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: check)
+    }
+
+    private func refreshFullScreen() {
+        guard let screen = panel.screen else { return }
+        let active = FullScreenDisplay.isActive(on: screen)
+        guard model.otherAppFullScreen != active else { return }
+        model.otherAppFullScreen = active
+        if active && study.preview != nil {
+            study.close()
+            panel.ignoresMouseEvents = true
+        }
+    }
+
+    func configureStudy() {
         study.canPreview = { [weak model] in
             guard let model else { return false }
-            return !model.expanded && !model.dropOn && !model.fullScreen
+            return !model.expanded && !model.dropOn && !model.hidesIndicators
         }
         study.expandIsland = { [weak self] in self?.setOpen(true) }
         study.start()
@@ -1539,9 +2338,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.state = study.previewsEnabled ? .on : .off
     }
 
+    @objc func setPreviewTiming(_ item: NSMenuItem) {
+        guard let choice = StudyPreviewTiming(rawValue: item.title) else { return }
+        study.timing = choice
+        item.menu?.items.forEach { $0.state = $0 === item ? .on : .off }
+    }
+
+    @objc func choosePlayer(_ item: NSMenuItem) {
+        guard let name = item.representedObject as? String, let player = MusicPlayer(rawValue: name) else { return }
+        guard NSWorkspace.shared.urlForApplication(withBundleIdentifier: player.bundleID) != nil else {
+            let alert = NSAlert()
+            alert.messageText = "Install " + player.label + " first"
+            alert.informativeText = "Your default music app is still " + model.defaultPlayer.label + "."
+            alert.runModal()
+            return
+        }
+        model.defaultPlayer = player
+        item.menu?.items.forEach { $0.state = $0 === item ? .on : .off }
+    }
+
+    @objc func loadLyrics() {
+        if model.hasTrack { model.importLyrics() } else { NSSound.beep() }
+    }
+
     @objc func toggleFull() {
-        if let w = fullWindow, w.isVisible { closeFull(); return }
-        guard let s = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
+        if fullWindow != nil { closeFull(); return }
+        guard let s = panel.screen ?? NSScreen.main else { return }
         let w = FullWindow(contentRect: s.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         w.level = .popUpMenu
         w.isOpaque = true
@@ -1549,67 +2371,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.hasShadow = false
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         w.onClose = { [weak self] in self?.closeFull() }
-        let view = FullLyricsView(m: model, onClose: { [weak self] in self?.closeFull() })
-            .frame(width: s.frame.width, height: s.frame.height)
-        w.contentView = NSHostingView(rootView: view)
+        let view = FullLyricsView(m: model, topInset: s.safeAreaInsets.top, onClose: { [weak self] in self?.closeFull() })
+        let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
+        w.contentView = host
         w.alphaValue = 0
         fullWindow = w
         model.fullScreen = true
         model.readMusic()
         setOpen(false)
+        panel.keepLyricsKey = true
+        panel.level = w.level + 1
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.35
+            ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.30
             w.animator().alphaValue = 1
         }
     }
 
     func closeFull() {
-        guard let w = fullWindow else { return }
-        model.fullScreen = false
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.3
+        guard let w = fullWindow, !closingLyrics else { return }
+        closingLyrics = true
+        setOpen(false)
+        let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.0 : 0.22
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = duration
             w.animator().alphaValue = 0
-        }, completionHandler: {
-            MainActor.assumeIsolated {
-                w.orderOut(nil)
-                self.fullWindow = nil
-            }
-        })
+        }
+        // Always release the transparent window, even if the fade is interrupted.
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+            guard self.fullWindow === w else { return }
+            w.orderOut(nil)
+            self.fullWindow = nil
+            self.panel.level = .mainMenu + 1
+            self.panel.keepLyricsKey = false
+            self.displayChanged()
+            self.model.fullScreen = false
+            self.closingLyrics = false
+        }
     }
 
-    func update(at p: NSPoint = NSEvent.mouseLocation) {
-        if model.fullScreen { return }
+    func update(at p: NSPoint = NSEvent.mouseLocation, event: NSEvent.EventType? = nil) {
+        if closingLyrics { return }
 
-        if !model.expanded, study.preview != nil, !model.dropOn {
-            let inside = previewRect.contains(p)
+        if !model.expanded, !model.hidesIndicators, let preview = study.preview, !model.dropOn {
+            hover = .idle
+            let rect = previewRect.union(previewRect.offsetBy(dx: 0, dy: -preview.extraHeight))
+            let inside = rect.contains(p)
             if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
             study.hoverPreview(inside)
             return
         }
         if !model.expanded && !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
-        let musicAppOpen = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty
-            || !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
-        // Keep the original larger target during drags, so the hidden file shelf
-        // remains easy to reach even when neither music player is running.
-        let dragging = NSEvent.pressedMouseButtons & 1 != 0
-        let hoverRect = (musicAppOpen || dragging) ? collapsedRect : idleHoverRect
-        if !model.expanded && (hoverRect.contains(p) || model.dropOn) { setOpen(true) }
-        else if model.expanded {
-            var activeRect = musicAppOpen ? openRect : idleOpenRect
-            if study.page != nil && !musicAppOpen {
-                activeRect = NSRect(x: idleOpenRect.minX, y: openRect.minY, width: idleOpenRect.width, height: openRect.height)
+        let musicAppOpen = model.musicAppOpen
+        if !model.expanded {
+            let target = musicAppOpen ? collapsedRect : idleHoverRect
+            let now = ProcessInfo.processInfo.systemUptime
+            if model.dropOn || hover.shouldOpen(
+                at: p, in: target, dragTarget: dragRect, event: event,
+                buttons: NSEvent.pressedMouseButtons, now: now,
+                hasFile: NSPasteboard(name: .drag).types?.contains(.fileURL) == true
+            ) {
+                setOpen(true)
+            } else if case .waiting(_, now) = hover {
+                // Recheck a new hover at its deadline, even if the mouse stops between polls.
+                DispatchQueue.main.asyncAfter(deadline: .now() + IslandHover.delay) { [weak self] in
+                    guard let self, case .waiting(_, now) = self.hover else { return }
+                    self.update()
+                }
+            }
+        } else {
+            var activeRect = musicAppOpen || study.page != nil ? openRect : idleOpenRect
+            if study.page == nil && shelf.isVisible(in: model) {
+                activeRect = activeRect.union(activeRect.offsetBy(dx: 0, dy: -shelfHeight))
             }
             if !activeRect.contains(p) { setOpen(false) }
         }
     }
 
     func setOpen(_ open: Bool) {
+        hover = .idle
         if !open { study.close() }
         model.expanded = open
         panel.ignoresMouseEvents = !open
-        if open { model.readMusic() }
+        if open {
+            panel.orderFrontRegardless()
+            model.readMusic()
+        }
     }
 }
 

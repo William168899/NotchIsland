@@ -62,10 +62,33 @@ private final class StudyInbox: NSObject, NotchStudyDisplay {
     }
 }
 
-enum StudyPage: Equatable {
-    case loading, offline, empty, review, retry, missing
-    case working(String)
-    case result(title: String, detail: String, hint: Bool)
+// The reader is only entered from an answer. Keep its headline visible while
+// the explanation loads; all other messages return to the normal island.
+struct StudyPage: Equatable {
+    let title: String
+    let detail: String?
+    var waitingForBook: Bool { detail == nil }
+
+    init?(kind: String, title: String, detail: String?) {
+        guard kind == "answer", !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        self.title = title
+        self.detail = detail
+    }
+}
+
+enum StudyPreviewTiming: String, CaseIterable {
+    case quick = "Quick"
+    case automatic = "Automatic"
+    case extended = "Extended"
+
+    func interval(for count: Int) -> TimeInterval {
+        let normal = min(8.0, 3.6 + Double(max(0, count - 15)) * 0.055)
+        switch self {
+        case .quick: return 2.5
+        case .automatic: return normal
+        case .extended: return max(8.0, normal + 3)
+        }
+    }
 }
 
 // Use the same monotonic clock for the progress indicator and the timeout.
@@ -74,12 +97,26 @@ struct StudyPreview: Identifiable, Equatable {
     let id = UUID()
     let title: String
     let duration: TimeInterval
+    let textSize: CGFloat
+    let lineCount: Int
+    var extraHeight: CGFloat { CGFloat(max(0, lineCount - 2)) * 20 }
     private var remaining: TimeInterval
     private var started: TimeInterval?
 
-    init(title: String) {
+    init(title: String, timing: StudyPreviewTiming = .automatic) {
         self.title = title
-        duration = title.count > 30 ? 5 : 3.6
+        duration = timing.interval(for: title.count)
+        textSize = title.count > 22 ? 15 : title.count > 14 ? 19 : 23
+        // Measure once at the minimum available width. Keep the compact width
+        // fixed and add only the height needed for the next line or two.
+        let system = NSFont.systemFont(ofSize: textSize, weight: .semibold)
+        let font = system.fontDescriptor.withDesign(.rounded).flatMap {
+            NSFont(descriptor: $0, size: system.pointSize)
+        } ?? system
+        let rect = (title as NSString).boundingRect(with: NSSize(width: 218, height: 180),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        let height = ceil(font.ascender - font.descender + font.leading)
+        lineCount = min(4, max(1, Int((rect.height / height).rounded())))
         remaining = duration
         started = ProcessInfo.processInfo.systemUptime
     }
@@ -104,6 +141,10 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
     @Published private(set) var available = true
     var canPreview: () -> Bool = { false }
     var expandIsland: () -> Void = {}
+    var timing: StudyPreviewTiming {
+        get { StudyPreviewTiming(rawValue: UserDefaults.standard.string(forKey: "studyPreviewTiming") ?? "") ?? .automatic }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "studyPreviewTiming") }
+    }
     var previewsEnabled: Bool {
         get { UserDefaults.standard.object(forKey: "showStudyPreviews") as? Bool ?? true }
         set {
@@ -164,29 +205,25 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         }
     }
 
-    func open() {
+    func openPreview() {
+        guard let preview, acceptsPreview, StudyLink.allowed,
+              let answer = StudyPage(kind: "answer", title: preview.title, detail: nil) else { return }
         close()
         refreshAvailability()
-        guard available else { return }
-        guard running else { page = .offline; return }
+        guard available, running else { return }
+        page = answer
+        expandIsland()
         let token = "\(getpid())/\(UUID().uuidString)"
         request = token
-        page = .loading
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, self.page == .loading else { return }
-            self.disconnected()
+            guard let self, self.page?.waitingForBook == true else { return }
+            self.close()
         }
         // Only a one-use ID is distributed. No question, reply or screenshot is broadcast.
         DistributedNotificationCenter.default().postNotificationName(
             StudyLink.request, object: token, userInfo: nil, deliverImmediately: true
         )
-    }
-
-    func openPreview() {
-        guard preview != nil, acceptsPreview, StudyLink.allowed else { return }
-        expandIsland()
-        open()
     }
 
     func hoverPreview(_ inside: Bool) {
@@ -224,11 +261,12 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         guard StudyLink.allowed else { close(); return }
         guard Bundle(url: studyApplication)?.bundleIdentifier == "com.local.marginstudy" else {
             close()
-            page = .missing
             return
         }
         close()
-        NSWorkspace.shared.openApplication(at: studyApplication, configuration: .init()) { _, error in
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.arguments = ["--show-study-window"]
+        NSWorkspace.shared.openApplication(at: studyApplication, configuration: configuration) { _, error in
             if error != nil { DispatchQueue.main.async { NSSound.beep() } }
         }
     }
@@ -244,7 +282,7 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         let finished: @Sendable () -> Void = { [weak self] in
             Task { @MainActor in
                 guard let self, self.channelID == id else { return }
-                self.disconnected()
+                self.close()
             }
         }
         incoming.interruptionHandler = finished
@@ -253,7 +291,7 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         DispatchQueue.main.async { [weak self] in
             let incoming = pending.connection
             guard let self, self.available, StudyLink.allowed,
-                  (self.page == .loading && self.request != nil) || self.acceptsPreview else {
+                  (self.page?.waitingForBook == true && self.request != nil) || self.acceptsPreview else {
                 incoming.invalidate()
                 return
             }
@@ -269,7 +307,7 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     fileprivate func accept(_ token: String, id: UUID) -> Bool {
         guard id == channelID, !accepted, available, StudyLink.allowed else { return false }
-        if page == .loading, request == token {
+        if page?.waitingForBook == true, request == token {
             request = nil
         } else {
             guard acceptsPreview, token.hasPrefix("preview/"),
@@ -284,25 +322,15 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         guard available, StudyLink.allowed else { refreshAvailability(); return }
         timeout?.cancel()
         timeout = nil
+        guard let answer = StudyPage(kind: kind, title: title, detail: detail) else { close(); return }
         if page == nil {
-            guard acceptsPreview, kind == "answer", detail.isEmpty, !title.isEmpty else { close(); return }
-            let current = StudyPreview(title: title)
+            guard acceptsPreview, detail.isEmpty else { close(); return }
+            let current = StudyPreview(title: answer.title, timing: timing)
             preview = current
             scheduleDismissal(for: current)
-            return
+        } else {
+            page = answer
         }
-        switch kind {
-        case "empty": page = .empty
-        case "working": page = .working(title)
-        case "answer", "hint": page = .result(title: title, detail: detail, hint: kind == "hint")
-        default: page = .review
-        }
-    }
-
-    private func disconnected() {
-        let wasReading = page != nil
-        close()
-        if wasReading && available && StudyLink.allowed { page = running ? .retry : .offline }
     }
 }
 
@@ -375,10 +403,11 @@ struct StudyPreviewRow: View {
                         .rotationEffect(.degrees(-90))
                 }
             }
-            Image(systemName: "book.fill")
+            Image(systemName: preview.paused && !overClose ? "book.fill" : "book.closed.fill")
                 .font(.system(size: 17, weight: .medium))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .foregroundStyle(studyMint)
-                .scaleEffect(appeared || reduceMotion ? 1 : 0.68)
+                .scaleEffect(reduceMotion ? 1 : appeared ? (preview.paused && !overClose ? 1.06 : 1) : 0.76)
                 .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.73).delay(0.08),
                            value: appeared)
         }
@@ -387,45 +416,25 @@ struct StudyPreviewRow: View {
     }
 
     private var answer: some View {
-        let size: CGFloat = preview.title.count > 22 ? 15 : preview.title.count > 14 ? 19 : 23
+        let size = preview.textSize
         return Text(formatted(preview.title, size: size))
             .font(.system(size: size, weight: .semibold, design: .rounded))
             .foregroundStyle(.white)
-            .lineLimit(2)
-            .minimumScaleFactor(0.88)
+            .lineLimit(max(2, preview.lineCount))
+            .minimumScaleFactor(0.90)
             .multilineTextAlignment(.leading)
             .opacity(appeared ? 1 : 0)
-            .offset(y: appeared || reduceMotion ? 0 : -5)
-            .animation(.easeOut(duration: 0.2).delay(reduceMotion ? 0 : 0.09), value: appeared)
-    }
-}
-
-struct StudyBook: View {
-    let open: () -> Void
-    @BookState private var hover = false
-    var body: some View {
-        Button(action: open) {
-            Image(systemName: hover ? "book.fill" : "book.closed.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(studyMint)
-                .frame(width: 32, height: 28)
-                .background(studyMint.opacity(hover ? 0.23 : 0.12), in: RoundedRectangle(cornerRadius: 9))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PressStyle())
-        .accessibilityLabel("Margin Study")
-        .accessibilityHint("Show the latest answer and explanation")
-        .help("Margin Study · Latest answer")
-        .onHover { hover = $0 }
-        .animation(.easeInOut(duration: 0.14), value: hover)
+            .offset(y: appeared || reduceMotion ? 0 : -3)
+            .animation(.easeOut(duration: 0.18).delay(reduceMotion ? 0 : 0.045), value: appeared)
     }
 }
 
 struct IslandStudyView: View {
     let page: StudyPage
     let open: () -> Void
-    let refresh: () -> Void
     let close: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @BookState private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -433,6 +442,25 @@ struct IslandStudyView: View {
                 Image(systemName: "book.fill").foregroundStyle(studyMint)
                 Text("Margin Study").font(.system(size: 13, weight: .semibold))
                 Spacer(minLength: 4)
+                if !page.waitingForBook {
+                    Button {
+                        guard StudyLink.allowed else { return }
+                        let clipboard = NSPasteboard.general
+                        clipboard.clearContents()
+                        copied = clipboard.setString(page.title, forType: .string)
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .foregroundStyle(copied ? studyMint : .white)
+                            .frame(width: 26, height: 26).contentShape(Rectangle())
+                    }
+                    .help(copied ? "Copied" : "Copy answer")
+                    .accessibilityLabel(copied ? "Copied" : "Copy answer")
+                    .task(id: copied) {
+                        guard copied else { return }
+                        do { try await Task.sleep(for: .seconds(1.4)) } catch { return }
+                        copied = false
+                    }
+                }
                 Button(action: open) {
                     Image(systemName: "arrow.up.forward.square").frame(width: 26, height: 26).contentShape(Rectangle())
                 }
@@ -452,68 +480,29 @@ struct IslandStudyView: View {
         }
         .padding(.horizontal, 22)
         .padding(.bottom, 18)
+        .onChange(of: page) { _, _ in copied = false }
     }
 
-    @ViewBuilder private var content: some View {
-        switch page {
-        case .result(let title, let detail, let hint):
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(hint ? "HINT" : "ANSWER")
-                        .font(.system(size: 10, weight: .bold)).tracking(1.1)
-                        .foregroundStyle(studyMint)
-                    let size: CGFloat = title.count > 55 || hint ? 16 : 22
-                    Text(formatted(title, size: size))
-                        .font(.system(size: size, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
-                    if !detail.isEmpty {
-                        Text(formatted(detail, size: 13)).font(.system(size: 13))
-                            .foregroundStyle(.white.opacity(0.77)).lineSpacing(3)
-                    }
+    private var content: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 7) {
+                let size: CGFloat = page.title.count > 55 ? 16 : 22
+                Text(formatted(page.title, size: size))
+                    .font(.system(size: size, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                if let detail = page.detail, !detail.isEmpty {
+                    Text(formatted(detail, size: 13)).font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.82)).lineSpacing(3)
+                        .transition(.opacity)
                 }
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 6)
             }
-            .id(title)
-        case .loading, .working:
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                if case .working(let label) = page { Text(label) } else { Text("Reading the latest answer…") }
-            }
-            .font(.system(size: 13)).foregroundStyle(.white.opacity(0.8))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .empty:
-            message("No answer yet", "Ask a practice question in Margin Study to see it here.")
-        case .offline:
-            message("Margin Study is closed", "Open it to start a practice question.")
-        case .review:
-            message("Check Margin Study", "Click its menu bar icon to see what needs attention.")
-        case .retry:
-            message("Connection interrupted", "Try reconnecting to the study window.")
-        case .missing:
-            message("Margin Study is missing", "Check your Applications folder.")
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.trailing, 6)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: page.waitingForBook)
         }
+        .id(page.title)
     }
-
-    private func message(_ title: String, _ detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.system(size: 16, weight: .semibold))
-            Text(detail).font(.system(size: 13)).foregroundStyle(.white.opacity(0.72))
-                .fixedSize(horizontal: false, vertical: true)
-            if page != .missing {
-                Button(action: page == .retry ? refresh : open) {
-                    Label(page == .retry ? "Reconnect" : "Open Margin Study",
-                          systemImage: page == .retry ? "arrow.clockwise" : "arrow.up.forward")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 12).frame(height: 28)
-                        .foregroundStyle(studyMint).background(studyMint.opacity(0.13), in: Capsule())
-                }
-                .buttonStyle(PressStyle()).padding(.top, 4)
-            }
-        }
-    }
-
 }
 
 // Preserve the same math layout as Margin Study in both the preview and book.
