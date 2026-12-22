@@ -1,43 +1,82 @@
 #!/bin/bash
-# Usage: ./install.sh          -> build + start now + auto-start at login
-#        ./install.sh remove   -> stop + remove auto-start
-set -e
+# Source install: bash install.sh. The downloadable Setup app supplies a built executable.
+set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN="$HOME/Applications/NotchIsland"
 LABEL="com.local.notchisland"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-UID_NUM="$(id -u)"
+DOMAIN="gui/$(id -u)"
 
-if [ "$1" = "remove" ]; then
-  launchctl bootout "gui/$UID_NUM" "$PLIST" 2>/dev/null || true
-  rm -f "$PLIST" "$BIN"
-  echo "Removed. NotchIsland will no longer start at login."
-  exit 0
+fail() { echo "$*" >&2; exit 1; }
+
+# Do not replace unrelated files or follow a symlink at either destination.
+if [[ -e "$PLIST" || -L "$PLIST" || -e "$BIN" || -L "$BIN" ]]; then
+    [[ -f "$PLIST" && ! -L "$PLIST" && ! -L "$BIN" && ! -d "$BIN" ]] &&
+        [[ "$(plutil -extract Label raw -o - "$PLIST")" == "$LABEL" ]] &&
+        [[ "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$BIN" ]] ||
+        fail "An existing file conflicts with NotchIsland. Check $BIN and $PLIST before continuing."
 fi
 
-mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
+case "${1:-}" in
+    remove)
+        if [[ -f "$PLIST" ]]; then
+            launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
+            rm -f "$PLIST" "$BIN"
+        fi
+        echo "NotchIsland removed."
+        exit 0 ;;
+    --prebuilt)
+        [[ -x "${2:-}" ]] || fail "The installer is incomplete. Download a fresh copy."
+        codesign --verify --strict "$2" ;;
+    "") ;;
+    *) fail "Usage: bash install.sh [remove]" ;;
+esac
 
-echo "Building..."
+mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
 STAGING="$(mktemp -d "$HOME/Applications/.notchisland.XXXXXXXX")"
 trap 'rm -rf -- "$STAGING"' EXIT
-swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" -o "$STAGING/NotchIsland"
-mv -f "$STAGING/NotchIsland" "$BIN"
+if [[ "${1:-}" == --prebuilt ]]; then
+    cp "$2" "$STAGING/NotchIsland"
+    chmod 755 "$STAGING/NotchIsland"
+    codesign --verify --strict "$STAGING/NotchIsland"
+else
+    echo "Building..."
+    swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" -o "$STAGING/NotchIsland"
+fi
 
-cat > "$PLIST" <<EOF
+cat > "$STAGING/job.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$BIN</string></array>
+  <key>Label</key><string>com.local.notchisland</string>
+  <key>ProgramArguments</key><array><string></string></array>
   <key>MachServices</key><dict><key>com.local.notchisland.study</key><true/></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><false/>
 </dict>
 </plist>
-EOF
+PLIST
+plutil -replace ProgramArguments.0 -string "$BIN" "$STAGING/job.plist"
 
-launchctl bootout "gui/$UID_NUM" "$PLIST" 2>/dev/null || true
-launchctl bootstrap "gui/$UID_NUM" "$PLIST"
-
-echo "Done. NotchIsland is running and will start at every login."
+# Keep the previous installation until the new login job starts successfully.
+if [[ -f "$PLIST" ]]; then
+    cp "$PLIST" "$STAGING/previous.plist"
+    if [[ -f "$BIN" ]]; then cp -p "$BIN" "$STAGING/previous"; fi
+    launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
+fi
+restore_previous() {
+    rm -f "$PLIST" "$BIN"
+    if [[ -f "$STAGING/previous" ]]; then
+        mv "$STAGING/previous" "$BIN"
+        mv "$STAGING/previous.plist" "$PLIST"
+        launchctl bootstrap "$DOMAIN" "$PLIST" || true
+    fi
+}
+if ! mv -f "$STAGING/NotchIsland" "$BIN" ||
+   ! mv -f "$STAGING/job.plist" "$PLIST" ||
+   ! launchctl bootstrap "$DOMAIN" "$PLIST"; then
+    restore_previous
+    fail "Could not start NotchIsland. Check Login Items in System Settings and try again."
+fi
+echo "NotchIsland is running and will start at login."

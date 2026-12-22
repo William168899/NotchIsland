@@ -1,0 +1,29 @@
+name: Publish Mac installer
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and check both Mac architectures
+        run: bash packaging/build.sh "${GITHUB_REF_NAME#v}"
+      - name: Test setup and recovery in a temporary home
+        run: bash packaging/test.sh
+      - name: Publish the verified installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "NotchIsland ${GITHUB_REF_NAME#v} for Mac" \
+            --notes-file packaging/release.md \
+            Release/NotchIsland-Setup.zip Release/NotchIsland-Setup.zip.sha256
