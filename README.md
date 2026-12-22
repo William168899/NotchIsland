@@ -1,5 +1,7 @@
 # NotchIsland
 
+**[Download for Mac ↓](https://github.com/William168899/NotchIsland/releases/latest/download/NotchIsland-Setup.zip)** · macOS 15 or later · Apple silicon and Intel · [Releases](https://github.com/William168899/NotchIsland/releases)
+
 Move the pointer to the top center of your Mac to control music, follow synced lyrics, set timers or drop a file for later. Move away and the controls fold back into the menu bar.
 
 <p align="center">
@@ -8,17 +10,17 @@ Move the pointer to the top center of your Mac to control music, follow synced l
 
 ## Install
 
-Use a Mac with macOS 15 or later and Apple’s Command Line Tools with the macOS 26 SDK or newer. Run `xcode-select --install` if the tools are missing. The panel prefers a display with a notch and falls back to the main display.
+1. **[Download NotchIsland Setup](https://github.com/William168899/NotchIsland/releases/latest/download/NotchIsland-Setup.zip)** and double-click the ZIP if your browser hasn’t opened it.
+2. Open **NotchIsland Setup** and click **Install**. It starts now and at login for your account. You can keep Setup in Downloads for updates or removal.
+3. Look for the capsule in the menu bar. Move your pointer all the way to the top center of your screen and pause briefly to open the island.
 
-```sh
-git clone https://github.com/William168899/NotchIsland.git
-cd NotchIsland
-bash install.sh
-```
+No Terminal or Xcode required. Setup installs for the current user.
 
-The [installer](install.sh) compiles the Swift files, places the executable at `~/Applications/NotchIsland` and starts it. A LaunchAgent at `~/Library/LaunchAgents/com.local.notchisland.plist` starts it again at login and registers the local connection for Margin Study.
+**If macOS can’t verify the developer**
 
-**Try it without a music player.** Find the capsule icon in the menu bar, then move the pointer all the way to the top center of the screen. Hover over the timer, scroll the minutes and seconds, and press play. Move away to see the countdown.
+This build is ad-hoc signed and hasn’t been notarized by Apple. Only if you trust this download, follow [Apple’s instructions](https://support.apple.com/en-us/102445) for **System Settings → Privacy & Security → Open Anyway** after the first attempt. Stop if macOS reports malware or a damaged file.
+
+**Try it without a music player.** Hover over the timer, scroll the minutes and seconds, and press play. Move away to see the countdown.
 
 ## Resume music
 
@@ -59,7 +61,26 @@ With **Show Answer Previews** enabled and the panel collapsed outside full scree
 
 [StudyReader.swift](StudyReader.swift) and [IslandLink.swift](https://github.com/William168899/Margin-Study/blob/main/Sources/IslandLink.swift) use a local XPC connection. Both sides check the user and executable paths. A preview carries only the short answer. Opening the answer requests more detail. The connection closes with the view. The link excludes screenshots, the original question and account credentials. Study features pause when a supported restricted exam browser is open.
 
-## Build and troubleshoot
+## Update or uninstall
+
+- **Update** by downloading the latest Setup and selecting **Update and Restart**. Restarting clears timers and temporary shelf entries.
+- **Quit NotchIsland** in the capsule menu stops this session. It will start at the next login. Run Setup again to restart it sooner.
+- **Uninstall** by opening Setup again, choosing **Uninstall…** and confirming. This removes the executable and login item. Preferences, your original files and Margin Study stay on the Mac.
+
+## Build from source
+
+Developers can build with Apple’s Command Line Tools and the macOS 26 SDK or later.
+
+```sh
+git clone https://github.com/William168899/NotchIsland.git
+cd NotchIsland
+bash install.sh
+```
+
+Both installation methods put the executable at `~/Applications/NotchIsland`. The LaunchAgent at `~/Library/LaunchAgents/com.local.notchisland.plist` starts it at login and registers the local Margin Study connection. Run `bash install.sh remove` to uninstall from the command line.
+
+To build the universal installer, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The test uses a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/`.
+
 
 To check compilation without installing or changing login items, run the following from the repository folder.
 
@@ -68,10 +89,8 @@ mkdir -p build
 swiftc -O main.swift StudyReader.swift -o build/NotchIsland
 ```
 
+## Troubleshooting
+
 - **Panel seems missing?** With no player open the idle target is narrow. Move to the very top center. Check the login job with `launchctl print "gui/$(id -u)/com.local.notchisland"`.
 - **No music or lyrics?** Start playback in a supported desktop app and check its Automation permission. Lyrics also need a network connection and a timed match.
 - **No study preview?** Use the installed copies in your home Applications folder. Leave the island collapsed, exit full-screen lyrics and check **Show Answer Previews**. Hints and errors don’t trigger a preview.
-
-## Quit or uninstall
-
-**Quit NotchIsland** stops the current session and leaves login startup enabled. Run `bash install.sh remove` from this repository to stop the job and remove both the LaunchAgent and executable. This leaves Margin Study and your files in place.
