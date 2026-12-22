@@ -2122,7 +2122,7 @@ private enum FullScreenDisplay {
 }
 
 private enum IslandHover {
-    static let delay: TimeInterval = 0.1
+    static let delay: TimeInterval = 0.25
 
     case idle
     case waiting(origin: NSPoint, since: TimeInterval)

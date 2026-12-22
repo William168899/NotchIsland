@@ -22,7 +22,7 @@ The [installer](install.sh) compiles the Swift files, places the executable at `
 
 ## Resume music
 
-Click the capsule in the menu bar and choose **Default Music App → Apple Music** or **Spotify**. Apple Music is the initial default. With both players closed, hover at the top center for 0.1 seconds and click **Play**. A paused track in an open player can resume directly.
+Click the capsule in the menu bar and choose **Default Music App → Apple Music** or **Spotify**. Apple Music is the initial default. With both players closed, hover at the top center for 0.25 seconds and click **Play**. A paused track in an open player can resume directly.
 
 NotchIsland stores the player preference and the latest track identifier and position for each player in local preferences. It tries the player’s current queue first and only restores a saved position for the matching track. Availability depends on the player, library and sign-in state.
 
