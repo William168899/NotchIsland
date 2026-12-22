@@ -9,6 +9,11 @@ final class Setup: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Allow AppKit to finish launching before starting the modal event loop.
+        DispatchQueue.main.async { self.presentSetup() }
+    }
+
+    private func presentSetup() {
         NSApp.activate(ignoringOtherApps: true)
         let updating = installed
         let prompt = NSAlert()

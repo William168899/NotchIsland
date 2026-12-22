@@ -50,14 +50,14 @@ cat > "$STAGING/job.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.local.notchisland</string>
-  <key>ProgramArguments</key><array><string></string></array>
+  <key>ProgramArguments</key><array/>
   <key>MachServices</key><dict><key>com.local.notchisland.study</key><true/></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><false/>
 </dict>
 </plist>
 PLIST
-plutil -replace ProgramArguments.0 -string "$BIN" "$STAGING/job.plist"
+plutil -insert ProgramArguments.0 -string "$BIN" "$STAGING/job.plist"
 
 # Keep the previous installation until the new login job starts successfully.
 if [[ -f "$PLIST" ]]; then
@@ -78,5 +78,12 @@ if ! mv -f "$STAGING/NotchIsland" "$BIN" ||
    ! launchctl bootstrap "$DOMAIN" "$PLIST"; then
     restore_previous
     fail "Could not start NotchIsland. Check Login Items in System Settings and try again."
+fi
+# launchctl can accept a job even when its executable immediately crashes.
+sleep 1
+if ! launchctl print "$DOMAIN/$LABEL" | grep -Eq '^[[:space:]]*pid = [0-9]+'; then
+    launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
+    restore_previous
+    fail "NotchIsland exited during startup. Check Login Items in System Settings before trying again."
 fi
 echo "NotchIsland is running and will start at login."

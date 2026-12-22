@@ -95,7 +95,12 @@ enum MusicPlayer: String, CaseIterable {
 
     var label: String { self == .music ? "Apple Music" : rawValue }
     var bundleID: String { self == .music ? "com.apple.Music" : "com.spotify.client" }
-    static let preferences = UserDefaults(suiteName: "com.local.notchisland")!
+    // The packaged executable already uses this domain as its standard defaults.
+    static let preferences: UserDefaults = {
+        let domain = "com.local.notchisland"
+        if Bundle.main.bundleIdentifier == domain { return .standard }
+        return UserDefaults(suiteName: domain) ?? .standard
+    }()
     static var preferred: MusicPlayer {
         get { MusicPlayer(rawValue: preferences.string(forKey: "defaultPlayer") ?? "") ?? .music }
         set { preferences.set(newValue.rawValue, forKey: "defaultPlayer") }
@@ -2460,6 +2465,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.readMusic()
         }
     }
+}
+
+// Check the packaged preferences domain without starting playback or a second panel.
+if CommandLine.arguments.contains("--check-preferences") {
+    print(MusicPlayer.preferred.rawValue)
+    exit(0)
 }
 
 let app = NSApplication.shared
