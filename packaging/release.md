@@ -8,15 +8,10 @@ For Apple silicon and Intel Macs running macOS 15 or later. No Terminal or devel
 
 The installer starts NotchIsland now and at login for your account. Reopen Setup to update or uninstall. Restarting clears timers, temporary shelf entries and the open island chat.
 
-## What’s new in 1.1.1
+## What’s new in 1.1.2
 
-- Album colors show through a lighter glass finish.
-- NotchIsland reads lyrics that Music makes available. Plain lyrics scroll manually while the island searches LRCLIB for synced lyrics. Searches also try simpler artist credits. Some Apple Music songs still have no accessible lyrics.
-- Old file drags no longer trigger AirDrop when you click a control. The shelf now waits briefly before opening on hover.
-
-- The plain Play icon sits at the bottom center when idle. Playback controls sit beside the title in Now Playing. ChatGPT has its own spot at the upper left.
-- The top right shows current conditions and °F. Click the location arrow to set up weather or the reading to refresh. Right-click for city search and other settings. Weather data comes from [Open-Meteo](https://open-meteo.com/).
-- The installer migrates the standalone executable to a Mac app bundle for Location Services. If you already selected **Use My Location**, macOS may ask for permission after the update.
-- Location and forecast requests now time out. A late permission response can still finish the update.
+- The glass catches light as your pointer moves. Album art and playback controls have more depth without moving any controls.
+- To use Apple Weather, create a shortcut named **NotchIsland Weather** with one **Get Current Weather** action at **Current Location**. Run it once, then right-click the weather badge and select **Use Apple Weather via Shortcuts**. Check the shortcut first because it runs about every 15 minutes. English condition names are supported.
+- Open-Meteo remains available for city searches and as the default for Macs without the shortcut. Right-click the badge to open Apple’s Weather app.
 
 This community build is ad-hoc signed and has no Apple notarization. macOS may block it. Review [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445) before deciding whether to proceed. Only approve a copy you trust.

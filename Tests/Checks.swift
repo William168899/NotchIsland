@@ -6,6 +6,11 @@ import Combine
 // volume, actual location, network weather request or AirDrop recipient.
 @MainActor func runIslandChecks() {
     do {
+        precondition(IslandWeather.appleReading("52°F and Sunny", hour: 11)?.symbol == "sun.max.fill")
+        let apple = IslandWeather.appleReading("10°C and Partly Cloudy", hour: 22)
+        precondition(apple?.degrees == "50°F" && apple?.symbol == "cloud.moon.fill")
+        precondition(IslandWeather.appleReading("−4°F, Snow", hour: 13)?.degrees == "-4°F")
+        precondition(IslandWeather.appleReading("Unavailable", hour: 12) == nil)
         let queries = Model.lyricQueries(title: "Song (feat. Guest)", artist: "Artist & Guest")
         precondition(queries.first?.first?.value == "Song (feat. Guest)")
         precondition(queries.last?.first?.value == "Artist Song")

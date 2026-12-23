@@ -608,10 +608,17 @@ final class Model: ObservableObject {
 
 // MARK: - Small views
 struct PressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.78 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.55), value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.80 : 1)
+            .shadow(color: .black.opacity(configuration.isPressed ? 0 : 0.36), radius: 1.2, y: 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.91 : 1)
+            .animation(reduceMotion ? nil : configuration.isPressed
+                       ? .easeOut(duration: 0.075)
+                       : .spring(response: 0.29, dampingFraction: 0.81),
+                       value: configuration.isPressed)
     }
 }
 
@@ -1234,6 +1241,7 @@ final class IslandShelfPanel: ObservableObject {
 private struct AlbumGlass<S: InsettableShape>: View {
     let shape: S
     let tint: Color
+    var reflection: CGFloat? = nil
     @Environment(\.accessibilityReduceTransparency) private var opaque
 
     var body: some View {
@@ -1249,10 +1257,39 @@ private struct AlbumGlass<S: InsettableShape>: View {
             shape.fill(RadialGradient(colors: [tint.opacity(0.46), tint.opacity(0.10), .clear],
                                       center: UnitPoint(x: 0.12, y: 0.28),
                                       startRadius: 0, endRadius: 340))
-            shape.fill(LinearGradient(colors: [.white.opacity(opaque ? 0 : 0.055), .clear, .black.opacity(0.33)],
+            shape.fill(LinearGradient(colors: [.clear, .black.opacity(0.08), .black.opacity(0.34)],
                                       startPoint: .top, endPoint: .bottom))
-            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.34), .clear, .white.opacity(0.19)],
+            if !opaque {
+                // A soft reflection across the glass, with the brightest edge near the artwork.
+                shape.fill(LinearGradient(stops: [
+                    .init(color: .white.opacity(0.035), location: 0),
+                    .init(color: .white.opacity(0.085), location: 0.24),
+                    .init(color: .clear, location: 0.58),
+                    .init(color: tint.opacity(0.13), location: 1)
+                ], startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
+            if let reflection {
+                // Keep the bevel inside the silhouette so the pointer target stays fixed.
+                shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.23), .clear,
+                                                           .black.opacity(0.52)],
+                                                  startPoint: .top, endPoint: .bottom), lineWidth: 5)
+                    .blur(radius: 2.5)
+                    .clipShape(shape)
+                if !opaque {
+                    shape.fill(RadialGradient(colors: [.white.opacity(0.15), .clear],
+                                              center: UnitPoint(x: reflection, y: -0.12),
+                                              startRadius: 0, endRadius: 175))
+                        .animation(.easeOut(duration: 0.22), value: reflection)
+                    shape.strokeBorder(RadialGradient(colors: [.white.opacity(0.48), .clear],
+                                                      center: UnitPoint(x: 1 - reflection, y: 1),
+                                                      startRadius: 0, endRadius: 120), lineWidth: 1.3)
+                        .animation(.easeOut(duration: 0.22), value: reflection)
+                }
+            }
+            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.48), .white.opacity(0.07),
+                                                        .white.opacity(0.045), .white.opacity(0.29)],
                                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
+            shape.inset(by: 0.9).stroke(.black.opacity(0.23), lineWidth: 0.6)
         }
         .environment(\.colorScheme, .dark)
         .animation(.easeInOut(duration: 0.65), value: tint)
@@ -1265,6 +1302,7 @@ struct IslandView: View {
     @ObservedObject var study: IslandStudy
     var g: Geo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @LyricState private var lightX: CGFloat = 0.28
     @Namespace private var ns
     @StateObject private var timer = IslandTimer()
     @StateObject private var sound = IslandSoundPanel()
@@ -1327,12 +1365,24 @@ struct IslandView: View {
             } else if m.expanded {
                 AlbumGlass(shape: UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius,
                                                           bottomTrailingRadius: cornerRadius, style: .continuous),
-                           tint: m.musicAppOpen && m.art != nil ? m.tint : .black)
+                           tint: m.musicAppOpen && m.art != nil ? m.tint : .black,
+                           reflection: reduceMotion ? 0.28 : lightX)
                     .zIndex(-1)
                     .transition(.opacity)
             }
             if m.expanded {
-                expandedBody.transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .top)))
+                expandedBody
+                    .onContinuousHover { phase in
+                        guard !reduceMotion else { return }
+                        switch phase {
+                        case .active(let point):
+                            let x = min(1, max(0, point.x / expandedWidth))
+                            let next = 0.18 + (x * 32).rounded() * 0.02
+                            if lightX != next { lightX = next }
+                        case .ended: lightX = 0.28
+                        }
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .top)))
             } else if !m.hidesIndicators {
                 collapsedBody.transition(.opacity)
                 if let preview {
@@ -1349,7 +1399,8 @@ struct IslandView: View {
         .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius,
                                           bottomTrailingRadius: cornerRadius,
                                           style: .continuous))
-        .shadow(color: .black.opacity(m.expanded ? 0.5 : preview != nil ? 0.34 : 0), radius: 14, y: 8)
+        .shadow(color: .black.opacity(m.expanded ? 0.36 : preview != nil ? 0.34 : 0), radius: 14, y: 8)
+        .shadow(color: .black.opacity(m.expanded ? 0.22 : 0), radius: 3, y: 2)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? nil : m.expanded ? openSpring : closeSpring, value: m.expanded)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.17), value: study.page != nil)
@@ -1411,7 +1462,8 @@ struct IslandView: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .strokeBorder(.white.opacity(0.16), lineWidth: 0.75))
+            .strokeBorder(LinearGradient(colors: [.white.opacity(0.32), .white.opacity(0.055), .white.opacity(0.15)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.75))
         .matchedGeometryEffect(id: "art", in: ns)
     }
 
@@ -1615,7 +1667,8 @@ struct IslandView: View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 artView(size: 68, radius: 13)
-                    .shadow(color: .black.opacity(0.32), radius: 7, y: 3)
+                    .shadow(color: .black.opacity(0.52), radius: 1.6, y: 2)
+                    .shadow(color: .black.opacity(0.38), radius: 7, x: 2, y: 5)
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 3) {

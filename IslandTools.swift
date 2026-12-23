@@ -199,6 +199,7 @@ final class IslandWeather: ObservableObject {
     @Published private(set) var searching = false
     @Published private(set) var searchError = ""
     @Published private(set) var city: City?
+    @Published private(set) var apple = false
     @Published private(set) var automatic = false
 
     init(prefs: UserDefaults = MusicPlayer.preferences, location: WeatherLocationSource? = nil,
@@ -213,13 +214,14 @@ final class IslandWeather: ObservableObject {
         config.urlCache = nil
         self.session = session ?? URLSession(configuration: config)
         automatic = prefs.bool(forKey: "weather.current")
+        apple = automatic && prefs.bool(forKey: "weather.apple")
         if !automatic, let data = prefs.data(forKey: "weather.city") {
             city = try? JSONDecoder().decode(City.self, from: data)
         }
         self.location.onEvent = { [weak self] event in self?.handle(event) }
     }
 
-    var label: String { automatic ? "Current location" : city?.label ?? "Local weather" }
+    var label: String { apple ? "Apple Weather" : automatic ? "Current location" : city?.label ?? "Local weather" }
     var status: String {
         switch phase {
         case .idle: return ""
@@ -229,7 +231,7 @@ final class IslandWeather: ObservableObject {
         case .updating: return "Updating weather…"
         case .blocked: return "Allow NotchIsland in Location Services or choose a city."
         case .locationFailed: return "Couldn’t find your location. Check Wi-Fi and try again."
-        case .networkFailed: return "Couldn’t update weather. Check your connection and retry."
+        case .networkFailed: return apple ? "Check the NotchIsland Weather shortcut and retry." : "Couldn’t update weather. Check your connection and retry."
         }
     }
     var contentHeight: CGFloat {
@@ -246,8 +248,10 @@ final class IslandWeather: ObservableObject {
         refresh(force: resume)
     }
 
-    func select(_ place: City?) {
+    func select(_ place: City?, useApple: Bool = false) {
         reset()
+        apple = useApple && place == nil
+        prefs.set(apple, forKey: "weather.apple")
         automatic = place == nil
         city = place
         prefs.set(true, forKey: "weather.bundlePromptHandled")
@@ -259,6 +263,8 @@ final class IslandWeather: ObservableObject {
     func disable() {
         reset()
         city = nil
+        apple = false
+        prefs.removeObject(forKey: "weather.apple")
         automatic = false
         prefs.removeObject(forKey: "weather.city")
         prefs.removeObject(forKey: "weather.current")
@@ -280,6 +286,7 @@ final class IslandWeather: ObservableObject {
         }
         guard automatic || city != nil, !phase.busy, force || Date() >= nextUpdate else { return }
         nextUpdate = .distantFuture
+        if apple { fetchApple(); return }
         if let city, !automatic { fetch(city.latitude, city.longitude); return }
         switch location.authorization {
         case .authorizedAlways: beginLocating()
@@ -319,7 +326,7 @@ final class IslandWeather: ObservableObject {
     }
 
     private func handle(_ event: WeatherLocationEvent) {
-        guard automatic else { return }
+        guard automatic, !apple else { return }
         switch event {
         case .permissionChanged:
             switch location.authorization {
@@ -345,6 +352,60 @@ final class IslandWeather: ObservableObject {
                 blocked(); return
             }
             fetch(value.coordinate.latitude, value.coordinate.longitude)
+        }
+    }
+
+    // Run only after explicit selection. No coordinates are passed to Shortcuts.
+    static func appleReading(_ raw: String, hour: Int) -> Conditions? {
+        let text = raw.lowercased().replacingOccurrences(of: "−", with: "-")
+        guard let match = text.firstMatch(of: #/(-?[0-9]+(?:[.,][0-9]+)?)\s*°\s*([fc])?/#),
+              let temp = Double(match.1.replacingOccurrences(of: ",", with: ".")) else { return nil }
+        let celsius = match.2.map { $0 == "c" } ?? (Locale.current.measurementSystem != .us)
+        let degrees = celsius ? temp * 1.8 + 32 : temp
+        guard (-200...200).contains(degrees) else { return nil }
+        let codes = [("thunder",95),("storm",95),("hail",96),("freezing",66),("sleet",66),
+                     ("snow",71),("flurr",71),("blizzard",71),("heavy rain",65),("drizzle",51),
+                     ("shower",80),("rain",61),("fog",45),("haze",45),("mist",45),("smok",45),
+                     ("partly",2),("mostly clear",1),("mostly sunny",1),("cloud",3),("overcast",3),
+                     ("clear",0),("sunny",0)]
+        let code = codes.first { text.contains($0.0) }?.1 ?? -1
+        return Conditions(temperature_2m: degrees, weather_code: code, is_day: (6..<18).contains(hour) ? 1 : 0)
+    }
+
+    private nonisolated static func readShortcut() -> String? {
+        let task = Process()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
+        defer { try? FileManager.default.removeItem(at: file) }
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+        task.arguments = ["run", "NotchIsland Weather", "--output-type", "public.plain-text", "-o", file.path]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
+        do { try task.run() } catch { return nil }
+        guard done.wait(timeout: .now() + 20) == .success else {
+            if task.isRunning { task.terminate() }
+            return nil
+        }
+        guard task.terminationStatus == 0 else { return nil }
+        return try? String(contentsOf: file, encoding: .utf8)
+    }
+
+    private func fetchApple() {
+        phase = .updating
+        lookup?.cancel()
+        lookup = Task { [weak self] in
+            let raw = await Task.detached(priority: .utility) { Self.readShortcut() }.value
+            guard let self, !Task.isCancelled, self.apple else { return }
+            if let raw, let reading = Self.appleReading(raw, hour: Calendar.current.component(.hour, from: Date())) {
+                self.conditions = reading
+                self.lastReading = Date()
+                self.phase = .idle
+                self.nextUpdate = Date().addingTimeInterval(900)
+            } else {
+                self.phase = .networkFailed
+                self.nextUpdate = .distantFuture
+            }
         }
     }
 
@@ -464,16 +525,22 @@ struct WeatherBadge: View {
         .buttonStyle(PressStyle())
         .accessibilityLabel(summary)
         .accessibilityHint(weather.phase.busy ? weather.status : action)
-        .help([summary, weather.status, weather.phase.busy ? "" : action, "Right-click for settings · Open-Meteo"]
+        .help([summary, weather.status, weather.phase.busy ? "" : action, weather.apple ? "Apple Weather via Shortcuts" : "Right-click for settings · Open-Meteo"]
             .filter { !$0.isEmpty }.joined(separator: "\n"))
         .contextMenu {
             if !weather.status.isEmpty { Text(weather.status) }
             Button(action, action: refresh).disabled(weather.phase.busy)
-            if weather.city != nil { Button("Use My Location") { weather.select(nil) } }
+            Button("Use Apple Weather via Shortcuts") { weather.select(nil, useApple: true) }
+            Button("Use Open-Meteo at My Location") { weather.select(nil) }
+            Button("Open Weather") { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Weather.app")) }
             Button("Weather Settings…", action: open)
             if weather.automatic || weather.city != nil { Button("Turn Off Weather") { weather.disable() } }
             Divider()
-            Link("Weather by Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
+            if weather.apple {
+                Link("Apple Weather sources", destination: URL(string: "https://weatherkit.apple.com/legal-attribution.html")!)
+            } else {
+                Link("Weather by Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
+            }
         }
     }
 }
@@ -538,7 +605,7 @@ struct WeatherPage: View {
             }
             Spacer(minLength: 0)
             HStack(spacing: 4) {
-                Text("Approximate location or city search sent to")
+                Text(weather.apple ? "City search uses" : "Approximate location or city search sent to")
                 Link("Open-Meteo", destination: URL(string: "https://open-meteo.com/")!).underline()
                 Spacer()
                 if weather.automatic || weather.city != nil {

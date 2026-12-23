@@ -45,6 +45,12 @@ The shelf holds references to the original files in memory. Removing an item lea
 
 ## Local weather
 
+**Apple Weather on your Mac** — In Shortcuts, create a shortcut named **NotchIsland Weather** with just the **Get Current Weather** action set to **Current Location**. Run it once and allow location access. Right-click the island’s weather icon and choose **Use Apple Weather via Shortcuts**. Only select this after checking the named shortcut, since it runs automatically about every 15 minutes. Choose **Open Weather** to see the full forecast.
+
+Apple mode uses the shortcut’s temperature and English condition text. Sun and moon icons use an approximate local daytime window from 6 AM to 6 PM. If the shortcut fails, click the badge to retry. The island never silently switches providers. City searches and manually selected cities use Open-Meteo.
+
+**Open-Meteo (default)**
+
 Each Mac uses its own location after you opt in. If you selected **Use My Location** in 1.1.0 and macOS never responded, the new app retries that request once on upgrade. A location arrow with **—°F** means your Mac has no reading yet. Click it to request access. A crossed-out arrow opens Location Services settings. If a request times out, click the retry icon or right-click and choose **Weather Settings…** to enter a city.
 
 [IslandTools.swift](IslandTools.swift) requests a one-time location fix roughly every 15 minutes and rounds coordinates to the nearest tenth of a degree before requesting the current conditions in Fahrenheit from [Open-Meteo](https://open-meteo.com/). The island does not save your device coordinates. Manual search sends the city or postal code to Open-Meteo and saves the selected place on this Mac. Right-click the temperature and choose **Turn Off Weather** to stop updates and forget the selection.
