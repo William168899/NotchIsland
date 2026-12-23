@@ -2,6 +2,7 @@
 # Exercise the packaged installer in an isolated home. No real jobs are loaded.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+bash Tests/run.sh
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchTest.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 export HOME="$work/Space & Test"

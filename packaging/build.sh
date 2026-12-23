@@ -2,8 +2,8 @@
 # Build a universal, ad-hoc signed setup app on macOS with the macOS 26 SDK or later.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.0.1}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.0.1" >&2; exit 1; }
+VERSION="${1:-1.1.0}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.1.0" >&2; exit 1; }
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchIsland.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 app="$work/NotchIsland Setup.app"
@@ -16,7 +16,7 @@ for key in CFBundleVersion CFBundleShortVersionString; do
 done
 cp install.sh "$contents/Resources/"
 for arch in arm64 x86_64; do
-    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift \
+    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandChat.swift ChatLogin.swift \
         -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker packaging/Player.plist \
         -o "$work/NotchIsland-$arch"
     swiftc -O -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"

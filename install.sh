@@ -41,7 +41,7 @@ if [[ "${1:-}" == --prebuilt ]]; then
     codesign --verify --strict "$STAGING/NotchIsland"
 else
     echo "Building..."
-    swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" -o "$STAGING/NotchIsland"
+    swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" "$DIR/IslandTools.swift" "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$DIR/packaging/Player.plist" -o "$STAGING/NotchIsland"
 fi
 
 cat > "$STAGING/job.plist" <<'PLIST'

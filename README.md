@@ -2,10 +2,10 @@
 
 **[Download for Mac ↓](https://github.com/William168899/NotchIsland/releases/latest/download/NotchIsland-Setup.zip)** · macOS 15 or later · Apple silicon and Intel · [Releases](https://github.com/William168899/NotchIsland/releases)
 
-Move the pointer to the top center of your Mac to control music, follow synced lyrics, set timers or drop a file for later. Move away and the controls fold back into the menu bar.
+Pause at the very top center of your screen to control music, check the weather, ask ChatGPT or start a timer. Drag files there to save them for later or send them with AirDrop.
 
 <p align="center">
-  <img src="docs/island.png" width="570" alt="NotchIsland expanded around a sample track, with a playback slider, two lines of lyrics, timer and volume controls">
+  <img src="docs/island.png" width="570" alt="NotchIsland expanded around a sample track, with a playback slider, two lines of lyrics, a weather reading, ChatGPT, timer and volume controls">
 </p>
 
 ## Install
@@ -20,7 +20,7 @@ No Terminal or Xcode required. Setup installs for the current user.
 
 This build is ad-hoc signed and hasn’t been notarized by Apple. Only if you trust this download, follow [Apple’s instructions](https://support.apple.com/en-us/102445) for **System Settings → Privacy & Security → Open Anyway** after the first attempt. Stop if macOS reports malware or a damaged file.
 
-**Try it without a music player.** Hover over the timer, scroll the minutes and seconds, and press play. Move away to see the countdown.
+**Try it without a music player.** Scroll over the timer icon to change the minutes, then press play. Move away to see the countdown.
 
 ## Resume music
 
@@ -34,11 +34,28 @@ NotchIsland stores the player preference and the latest track identifier and pos
 | --- | --- |
 | Play music | Hover over the island for previous, play/pause, next and the seek bar. |
 | Follow lyrics | Click a line to jump to its timestamp. Choose **Full-screen Lyrics** from the capsule menu or click the expand icon. Scroll to browse, then click **Follow lyrics** or wait five seconds. Exit with **Escape** or **Close**. |
-| Run several timers | Hover over the timer to adjust the duration. Use **+** for another countdown, the arrows to switch timers and **×** to remove the selected one. Backing out of the duration picker resets it to one minute and keeps existing timers. |
+| Run several timers | Scroll over the timer icon to set minutes, even while a timer is running or paused. Scroll over seconds for finer control. Use **+** for another countdown, the arrows to switch timers and **×** to remove the selected one. Backing out of the duration picker resets it to one minute and keeps existing timers. |
 | Change the volume | Scroll over the speaker to adjust volume or hover for audio controls. Click the speaker or timer icon to keep that row open while using the panel. |
+| Check local weather | Click the weather icon, then **Use My Location**. Allow location access to see a weather symbol and °F. You can also enter a city and press Return. |
+| Ask ChatGPT | Click the ChatGPT logo and **Continue with ChatGPT**. After signing in, type a question and press Return. **Back** or Escape returns to the island. |
+| AirDrop files | Drag one or more files to the island and drop on the blue **AirDrop** target. Pick a recipient in the macOS window. You can also click **AirDrop** on the shelf or right-click one item. |
 | Hold a file | Drag a file from Finder to the top center, even if the tray is hidden. Drop it, then hover over the tray to open the file or drag it to another app. Right-click to remove one item or choose **Clear**. |
 
 The shelf holds references to the original files in memory. Removing an item leaves the file on disk. Moving the original can break its reference. Quitting clears the shelf and timers.
+
+## Local weather
+
+Each Mac uses its own location after you opt in. [IslandTools.swift](IslandTools.swift) requests a one-time location fix roughly every 15 minutes and rounds coordinates to the nearest tenth of a degree before requesting the current conditions in Fahrenheit from [Open-Meteo](https://open-meteo.com/). The island does not save your device coordinates. Manual search sends the city or postal code to Open-Meteo and saves the selected place on this Mac. Choose **Turn Off** in Weather to stop updates and forget the selection.
+
+## ChatGPT in the island
+
+1. Click the ChatGPT logo in the expanded island and choose **Continue with ChatGPT**. Finish sign-in in your browser and allow ChatGPT plan usage if available on your account. Return to the island and click the logo again if the panel closed.
+2. Press Return or click the arrow to send a question. Replies appear here as they arrive. Use the stop button to cancel a reply. **Back** preserves this chat while NotchIsland runs.
+3. Click the pencil for a new chat. The **…** menu lets you choose a model, manage plan usage or sign out.
+
+[Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) uses an eligible ChatGPT plan and its usage limits. You don’t need an API key. This conversation is separate from your existing ChatGPT history. [ChatLogin.swift](ChatLogin.swift) uses browser sign-in, a temporary callback on this Mac and macOS Keychain for the sign-in credentials. To disconnect, choose **Sign Out** before uninstalling.
+
+[IslandChat.swift](IslandChat.swift) requests the models available to your account. When you send a question, it sends your text and up to four recent exchanges to OpenAI with response storage disabled. It does not attach files, music, location or clipboard contents. New chat, sign-out and quitting clear the conversation from memory.
 
 ## Full screen
 
@@ -49,7 +66,7 @@ In full-screen apps, the cover, countdown and answer previews disappear. Hover a
 ## How it works
 
 - **Panel and pointer.** [main.swift](main.swift) hosts SwiftUI in a transparent AppKit panel. The collapsed panel lets clicks pass through. Mouse movement and drag tracking tell it when to expand. The trigger gets wider while you drag a file.
-- **Now playing.** The app asks running Spotify and Music instances for playback state through AppleScript. It prefers a playing track and reads the artwork when the track changes. Allow Automation access for the player if macOS asks.
+- **Now playing.** The app asks running Spotify and Music instances for playback state through AppleScript. It prefers a playing track and reads the artwork when the track changes. Allow Automation access for the player if macOS asks. A separate countdown clock follows the track’s end time and updates the collapsed display at second boundaries between player samples.
 - **Synced lyrics.** On a track change, the app sends the artist and title to [LRCLIB](https://lrclib.net/) and picks the timed result closest to the track’s duration. It uses word timestamps when available and estimates timing for lyrics with only line timestamps. Spotify artwork also loads from the URL supplied by Spotify. Some songs have no matching lyrics.
 - **Timers and audio.** Each countdown has its own deadline. When one finishes, the island shows **Done** and plays the system alert sound. Core Audio controls the selected output device. A Bluetooth battery percentage appears only when macOS supplies a matching reading.
 
@@ -63,9 +80,9 @@ With **Show Answer Previews** enabled and the panel collapsed outside full scree
 
 ## Update or uninstall
 
-- **Update** by downloading the latest Setup and selecting **Update and Restart**. Restarting clears timers and temporary shelf entries.
+- **Update** by downloading the latest Setup and selecting **Update and Restart**. Restarting clears timers, temporary shelf entries and the open island chat.
 - **Quit NotchIsland** in the capsule menu stops this session. It will start at the next login. Run Setup again to restart it sooner.
-- **Uninstall** by opening Setup again, choosing **Uninstall…** and confirming. This removes the executable and login item. Preferences, your original files and Margin Study stay on the Mac.
+- **Uninstall** by opening Setup again, choosing **Uninstall…** and confirming. This removes the executable and login item. Preferences, your original files, any saved ChatGPT sign-in and Margin Study stay on the Mac.
 
 ## Build from source
 
@@ -79,14 +96,16 @@ bash install.sh
 
 Both installation methods put the executable at `~/Applications/NotchIsland`. The LaunchAgent at `~/Library/LaunchAgents/com.local.notchisland.plist` starts it at login and registers the local Margin Study connection. Run `bash install.sh remove` to uninstall from the command line.
 
-To build the universal installer, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The test uses a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/`.
+To build the universal installer, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/`.
 
 
-To check compilation without installing or changing login items, run the following from the repository folder.
+To check compilation and run the feature tests without installing or changing login items, run these commands from the repository folder.
 
 ```sh
-mkdir -p build
-swiftc -O main.swift StudyReader.swift -o build/NotchIsland
+swiftc -typecheck main.swift StudyReader.swift IslandTools.swift IslandChat.swift ChatLogin.swift
+bash Tests/run.sh
+# Optional local sign-in callback test with sample data
+bash Tests/run.sh --loopback
 ```
 
 ## Troubleshooting

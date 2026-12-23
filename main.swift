@@ -18,6 +18,7 @@ struct Geo {
     var idleWidth: CGFloat { max(332, notchW + 148) }
     var idleHeight: CGFloat { notchH + 38 }
     let shelfHeight: CGFloat = 40
+    var pageHeight: CGFloat { notchH + 312 }
 
     var previewWidth: CGFloat { min(ow, max(cw, 348)) }
     var previewHeight: CGFloat { notchH + 70 }
@@ -179,7 +180,14 @@ final class Model: ObservableObject {
         didSet { MusicPlayer.preferred = defaultPlayer }
     }
     @Published var startingPlayer = false
+    let clock = PlaybackClock()
     @Published var expanded = false
+    @Published var page: IslandPage = .home
+    @Published var fileDrag = false
+    @Published var airDropOn = false
+    var visiblePageHeight: CGFloat = 0
+    var onPageChange: ((IslandPage) -> Void)?
+    var receivingFiles: Bool { dropOn || fileDrag || airDropOn }
     @Published var title = ""
     @Published var artist = ""
     @Published var playing = false
@@ -343,6 +351,7 @@ final class Model: ObservableObject {
 
     private func apply(_ t: Track?) {
         guard let t = t else {
+            clock.stop()
             title = ""; artist = ""; playing = false; pos = 0; dur = 0; art = nil; activeApp = ""
             lyrics = []; lyricsStatus = ""; lyricsKey = ""
             return
@@ -351,6 +360,7 @@ final class Model: ObservableObject {
         title = t.title; artist = t.artist; playing = t.playing
         pos = t.pos; dur = t.dur; activeApp = t.app
         posStamp = t.sampledAt
+        clock.sync(remaining: dur - pos, at: posStamp, playing: playing, force: t.key != lyricsKey)
         if t.key != lyricsKey {
             lyricsKey = t.key
             lyrics = []
@@ -457,6 +467,7 @@ final class Model: ObservableObject {
         let app = activeApp
         pos = target
         posStamp = Date()
+        clock.sync(remaining: dur - target, at: posStamp, playing: playing, force: true)
 
         queue.async {
             var err: NSDictionary?
@@ -527,19 +538,7 @@ final class Model: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.readMusic() }
     }
 
-    func addFiles(_ providers: [NSItemProvider]) -> Bool {
-        for p in providers {
-            _ = p.loadObject(ofClass: URL.self) { url, _ in
-                guard let url = url else { return }
-                DispatchQueue.main.async {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-                        if !self.shelf.contains(url) { self.shelf.append(url) }
-                    }
-                }
-            }
-        }
-        return true
-    }
+
 }
 
 // MARK: - Small views
@@ -656,7 +655,7 @@ struct KaraokeText: View {
     }
 }
 
-private typealias LyricState<Value> = SwiftUI.State<Value>
+typealias LyricState<Value> = SwiftUI.State<Value>
 
 struct LyricsView: View {
     @ObservedObject var m: Model
@@ -830,36 +829,6 @@ private struct LyricScroller: View {
     }
 }
 
-// Captures wheel and trackpad scrolling over a compact duration field.
-struct TimerScrollInput: NSViewRepresentable {
-    var onStep: (Int) -> Void
-
-    func makeNSView(context: Context) -> WheelView { WheelView() }
-    func updateNSView(_ view: WheelView, context: Context) { view.onStep = onStep }
-
-    final class WheelView: NSView {
-        var onStep: ((Int) -> Void)?
-        private var accumulated: CGFloat = 0
-
-        override func scrollWheel(with event: NSEvent) {
-            // Ignore trackpad inertia so the selected time stops when the fingers stop.
-            guard event.momentumPhase.isEmpty else { return }
-            if event.phase == .began { accumulated = 0 }
-            let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY
-            let threshold: CGFloat = event.hasPreciseScrollingDeltas ? 6 : 1
-            accumulated += delta
-            let steps = max(-10, min(10, Int(accumulated / threshold)))
-            if steps != 0 {
-                accumulated -= CGFloat(steps) * threshold
-                onStep?(steps)
-            }
-            if event.phase == .ended || event.phase == .cancelled { accumulated = 0 }
-        }
-
-        override func isAccessibilityElement() -> Bool { false }
-    }
-}
-
 // Each countdown has its own deadline so several timers stay accurate across sleep.
 struct IslandCountdown: Identifiable {
     let id = UUID()
@@ -900,6 +869,19 @@ final class IslandTimer: ObservableObject {
         selected = timers.count - 1
         adding = false
         resetDuration()
+    }
+
+    func scrollMinutes(_ change: Int, now: Date = Date()) {
+        if adding {
+            customMinutes = min(180, max(0, customMinutes + change))
+            return
+        }
+        guard let item = current, !item.completed else { return }
+        let old = item.deadline?.timeIntervalSince(now) ?? Double(item.remaining)
+        guard old > 0 else { return }
+        let adjusted = min(180 * 60 + 59, max(1, old + Double(change * 60)))
+        timers[selected].remaining = Int(ceil(adjusted))
+        if item.running { timers[selected].deadline = now.addingTimeInterval(adjusted) }
     }
 
     func resetDuration() {
@@ -948,16 +930,16 @@ final class IslandTimer: ObservableObject {
     }
 }
 
-// Only a gesture that starts on the speaker can change volume. Never carry
+// Only handle a gesture that starts on the intended control. Never carry
 // momentum or unused movement from the lyrics, timer, or an earlier gesture.
-private struct VolumeScroll {
+struct ControlScroll {
     private var tracking = false
     private var remainder: CGFloat = 0
 
     mutating func change(inside: Bool, phase: NSEvent.Phase, momentum: Bool,
                          precise: Bool, x: CGFloat, y: CGFloat) -> Int {
         guard inside, !momentum, phase.isDisjoint(with: [.mayBegin, .ended, .cancelled]) else {
-            self = VolumeScroll()
+            self = ControlScroll()
             return 0
         }
         if phase.contains(.began) {
@@ -975,21 +957,23 @@ private struct VolumeScroll {
 }
 
 // A passive marker gives the exact button bounds without taking its clicks.
-private struct SpeakerScrollInput: NSViewRepresentable {
+private struct ControlScrollInput: NSViewRepresentable {
+    var wheelStep = 2
     let onChange: (Int) -> Void
 
     func makeNSView(context: Context) -> Marker { Marker() }
-    func updateNSView(_ view: Marker, context: Context) { view.onChange = onChange }
+    func updateNSView(_ view: Marker, context: Context) { view.onChange = onChange; view.wheelStep = wheelStep }
     static func dismantleNSView(_ view: Marker, coordinator: ()) { view.stop() }
 
     final class Marker: NSView {
         var onChange: ((Int) -> Void)?
         private var monitor: Any?
-        private var scroll = VolumeScroll()
+        var wheelStep = 2
+        private var scroll = ControlScroll()
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-        func containsSpeaker(_ locationInWindow: NSPoint) -> Bool {
+        func containsControl(_ locationInWindow: NSPoint) -> Bool {
             // AppKit's visibleRect can extend beyond a non-clipping view's bounds.
             bounds.intersection(visibleRect).contains(convert(locationInWindow, from: nil))
         }
@@ -997,7 +981,7 @@ private struct SpeakerScrollInput: NSViewRepresentable {
         func stop() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            scroll = VolumeScroll()
+            scroll = ControlScroll()
         }
 
         override func viewDidMoveToWindow() {
@@ -1007,7 +991,7 @@ private struct SpeakerScrollInput: NSViewRepresentable {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self, let window = self.window, event.window === window,
                       !window.ignoresMouseEvents, !self.isHiddenOrHasHiddenAncestor else { return event }
-                let inside = self.containsSpeaker(event.locationInWindow)
+                let inside = self.containsControl(event.locationInWindow)
                     && event.modifierFlags.isDisjoint(with: [.control, .command])
                 // Up raises volume even when natural scrolling reverses document motion.
                 let y = event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY
@@ -1016,7 +1000,7 @@ private struct SpeakerScrollInput: NSViewRepresentable {
                                                 precise: event.hasPreciseScrollingDeltas,
                                                 x: event.scrollingDeltaX, y: y)
                 guard change != 0 else { return event }
-                self.onChange?(change)
+                self.onChange?(event.hasPreciseScrollingDeltas ? change : change.signum() * self.wheelStep)
                 return nil
             }
         }
@@ -1166,7 +1150,7 @@ final class IslandShelfPanel: ObservableObject {
     @Published var pinned = false
 
     func isVisible(in model: Model) -> Bool {
-        model.dropOn || (!model.shelf.isEmpty && (hoverOpen || pinned))
+        model.receivingFiles || (!model.shelf.isEmpty && (hoverOpen || pinned))
     }
 }
 
@@ -1211,18 +1195,24 @@ struct IslandView: View {
     @ObservedObject var shelf: IslandShelfPanel
     @StateObject private var headphones = HeadphoneMonitor()
 
-    private var shelfVisible: Bool { shelf.isVisible(in: m) && study.page == nil }
-    private var wide: Bool { m.musicAppOpen || study.page != nil }
+    @StateObject private var weather = IslandWeather()
+    @StateObject private var files = IslandFiles()
+    @StateObject private var chat = IslandChat()
+
+    private var shelfVisible: Bool { shelf.isVisible(in: m) && study.page == nil && m.page == .home }
+    private var wide: Bool { m.page != .home || m.musicAppOpen || study.page != nil }
     private var expandedWidth: CGFloat { wide ? g.ow : g.idleWidth }
     private var expandedHeight: CGFloat {
-        (wide ? g.oh : g.idleHeight) + (shelfVisible ? g.shelfHeight : 0)
+        if m.page == .weather { return g.notchH + weather.contentHeight }
+        if m.page == .chat { return g.pageHeight }
+        return (wide ? g.oh : g.idleHeight) + (shelfVisible ? g.shelfHeight : 0)
     }
 
     private let openSpring = Animation.spring(response: 0.36, dampingFraction: 0.87)
     private let closeSpring = Animation.spring(response: 0.38, dampingFraction: 0.88)
 
     private var preview: StudyPreview? {
-        m.expanded || m.dropOn || m.hidesIndicators ? nil : study.preview
+        m.expanded || m.receivingFiles || m.hidesIndicators ? nil : study.preview
     }
     private var islandWidth: CGFloat { m.expanded ? expandedWidth : preview != nil ? g.previewWidth : g.cw }
     private var islandHeight: CGFloat {
@@ -1293,31 +1283,18 @@ struct IslandView: View {
         // The island itself is the drop target; an empty shelf has no visible UI.
         .contentShape(Rectangle())
         .onDrop(of: [UTType.fileURL], isTargeted: $m.dropOn) { providers in
-            for provider in providers {
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    let url: URL?
-                    if let data = item as? Data {
-                        url = URL(dataRepresentation: data, relativeTo: nil)
-                    } else if let value = item as? URL {
-                        url = value
-                    } else if let value = item as? NSURL {
-                        url = value as URL
-                    } else if let value = item as? String {
-                        url = URL(string: value)
-                    } else {
-                        url = nil
-                    }
-                    guard let file = url, file.isFileURL else { return }
-                    DispatchQueue.main.async {
-                        if !m.shelf.contains(file) { m.shelf.append(file) }
-                    }
-                }
+            files.receive(providers) { urls in
+                for file in urls where !m.shelf.contains(file) { m.shelf.append(file) }
+                shelf.pinned = m.expanded
             }
-            return !providers.isEmpty
         }
-        .onChange(of: m.dropOn) { _, dropping in
-            if dropping { study.close() }
+        .onChange(of: m.receivingFiles) { _, dropping in
+            if dropping { study.close(); m.page = .home }
         }
+        .onChange(of: expandedHeight, initial: true) { _, height in m.visiblePageHeight = height }
+        .onChange(of: m.page) { _, page in m.onPageChange?(page) }
+        .onAppear { weather.refresh() }
+        .onChange(of: m.now) { _, _ in weather.refresh() }
         .onChange(of: m.expanded) { _, expanded in
             if !expanded {
                 timer.hovered = false
@@ -1331,7 +1308,9 @@ struct IslandView: View {
                 shelf.rowHovered = false
             }
         }
-        .contextMenu { Button("Quit NotchIsland") { NSApp.terminate(nil) } }
+        .contextMenu {
+            if m.page == .home { Button("Quit NotchIsland") { NSApp.terminate(nil) } }
+        }
     }
 
     // Album art, shared between collapsed and expanded states (it flies between them).
@@ -1387,13 +1366,18 @@ struct IslandView: View {
                         Image(systemName: "pause.fill")
                             .font(.system(size: 10, weight: .bold))
                     }
-                    TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                        Text(timer.completed ? "Done" : timer.remaining > 0 ? fmt(timer.remaining) : fmt(Int(max(m.dur - m.livePos(at: timeline.date), 0))))
-                            .foregroundColor(timer.completed ? .orange : .white)
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                    Group {
+                        if timer.completed || timer.remaining > 0 {
+                            Text(timer.completed ? "Done" : fmt(timer.remaining))
+                                .foregroundColor(timer.completed ? .orange : .white)
+                        } else {
+                            RemainingLabel(clock: m.clock)
+                        }
                     }
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .frame(width: 31, alignment: .center)
+                    .transaction { $0.animation = nil }
                 }
                 .foregroundColor(.white)
                 .frame(width: g.side, height: g.notchH)
@@ -1448,7 +1432,7 @@ struct IslandView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(width: g.notchW)
             HStack(spacing: 4) {
-                if m.musicAppOpen && study.page == nil {
+                if m.musicAppOpen && study.page == nil && m.page == .home {
                     Button { m.onFullscreen?() } label: {
                         Image(systemName: m.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 12, weight: .semibold))
@@ -1473,7 +1457,11 @@ struct IslandView: View {
     var expandedBody: some View {
         VStack(spacing: 0) {
             statusStrip
-            if let page = study.page {
+            if m.page == .chat {
+                ChatPage(chat: chat) { m.page = .home }
+            } else if m.page == .weather {
+                WeatherPage(weather: weather) { m.page = .home }
+            } else if let page = study.page {
                 IslandStudyView(page: page, open: study.openApplication, close: study.close)
                     .transition(.opacity)
             } else if m.musicAppOpen {
@@ -1488,6 +1476,7 @@ struct IslandView: View {
             Spacer(minLength: 0)
         }
         .foregroundColor(.white)
+        .environment(\.colorScheme, .dark)
         .frame(width: expandedWidth, height: expandedHeight, alignment: .top)
     }
 
@@ -1541,14 +1530,26 @@ struct IslandView: View {
                     .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
-            .help("Timer controls")
+            .background {
+                ControlScrollInput(wheelStep: 1) { minutes in
+                    guard m.expanded, study.page == nil, m.page == .home else { return }
+                    showTimerControls()
+                    timer.scrollMinutes(minutes)
+                }.allowsHitTesting(false)
+            }
+            .help("Scroll to adjust minutes · Click to pin timer controls")
             .accessibilityLabel("Timer controls")
-            .onHover { inside in
-                if inside {
-                    timer.hovered = true
-                    sound.hovered = false
-                    sound.pinned = false
+            .accessibilityValue(timer.adding ? "\(timer.customMinutes) minutes" : fmt(timer.current?.remaining ?? 0))
+            .accessibilityAdjustableAction { direction in
+                showTimerControls()
+                switch direction {
+                case .increment: timer.scrollMinutes(1)
+                case .decrement: timer.scrollMinutes(-1)
+                @unknown default: break
                 }
+            }
+            .onHover { inside in
+                if inside { showTimerControls() }
             }
 
             Group {
@@ -1557,7 +1558,8 @@ struct IslandView: View {
                 } else if sound.hovered || sound.pinned {
                     soundControls
                 } else {
-                    HStack(spacing: 14) {
+                    HStack(spacing: m.musicAppOpen ? 18 : 10) {
+                        WeatherBadge(weather: weather) { m.page = .weather }
                         if !m.musicAppOpen {
                             Button { m.control("playpause") } label: {
                                 Image(systemName: m.startingPlayer ? "ellipsis" : "play.fill")
@@ -1574,6 +1576,11 @@ struct IslandView: View {
                                     .lineLimit(1)
                             }
                         }
+                        Button { m.page = .chat } label: {
+                            ChatMark().frame(width: 17, height: 17)
+                                .frame(width: 28, height: 28).contentShape(Rectangle())
+                        }
+                        .help("Ask ChatGPT").accessibilityLabel("Ask ChatGPT")
                         if !m.shelf.isEmpty {
                             Button { shelf.pinned.toggle() } label: {
                                 Image(systemName: "tray.full")
@@ -1601,7 +1608,7 @@ struct IslandView: View {
                     .contentShape(Rectangle())
             }
             .background {
-                SpeakerScrollInput { points in
+                ControlScrollInput { points in
                     guard m.expanded, study.page == nil else { return }
                     showSoundControls()
                     sound.adjust(by: points)
@@ -1649,6 +1656,12 @@ struct IslandView: View {
                 if !shelf.iconHovered && !shelf.rowHovered { shelf.hoverOpen = false }
             }
         }
+    }
+
+    private func showTimerControls() {
+        timer.hovered = true
+        sound.hovered = false
+        sound.pinned = false
     }
 
     private func showSoundControls() {
@@ -1701,7 +1714,7 @@ struct IslandView: View {
         }
         .frame(width: unit == "min" ? 68 : 58, height: 26)
         .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(TimerScrollInput(onStep: change))
+        .background { ControlScrollInput(wheelStep: 1, onChange: change).allowsHitTesting(false) }
         .help("Scroll to adjust \(unit == "min" ? "minutes" : "seconds")")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(unit == "min" ? "Minutes" : "Seconds")
@@ -1739,6 +1752,10 @@ struct IslandView: View {
                 }
                 Text(current.completed ? "Done" : fmt(current.remaining))
                     .monospacedDigit().foregroundColor(current.completed ? .orange : .white)
+                    .background {
+                        ControlScrollInput(wheelStep: 1) { timer.scrollMinutes($0) }.allowsHitTesting(false)
+                    }
+                    .help("Scroll to adjust minutes")
                     .lineLimit(1)
                 if !current.completed {
                     Button { timer.toggle() } label: { Image(systemName: current.running ? "pause.fill" : "play.fill") }
@@ -1804,9 +1821,9 @@ struct IslandView: View {
 
     var shelfRow: some View {
         HStack(spacing: 8) {
-            if m.shelf.isEmpty {
-                Image(systemName: "tray.and.arrow.down").font(.system(size: 11))
-                Text(m.dropOn ? "Release to add" : "Drop files here").font(.system(size: 11))
+            if m.receivingFiles || m.shelf.isEmpty {
+                Label("Save to shelf", systemImage: "tray.and.arrow.down")
+                    .font(.system(size: 12, weight: .medium))
                 Spacer()
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1825,7 +1842,10 @@ struct IslandView: View {
                             .buttonStyle(PressStyle())
                             .onDrag { NSItemProvider(object: u as NSURL) }
                             .help("Click to open, drag to another app, or right-click to remove")
-                            .contextMenu { Button("Remove") { m.shelf.removeAll { $0 == u } } }
+                            .contextMenu {
+                                Button("AirDrop…") { files.send([u]) }
+                                Button("Remove") { m.shelf.removeAll { $0 == u } }
+                            }
                             .transition(.scale.combined(with: .opacity))
                         }
                     }
@@ -1833,13 +1853,29 @@ struct IslandView: View {
                 Button("Clear") { withAnimation { m.shelf.removeAll() } }
                     .buttonStyle(PressStyle()).font(.system(size: 11)).foregroundColor(.red)
             }
+            Button { files.send(m.shelf) } label: {
+                HStack(spacing: 5) {
+                    AirDropGlyph().frame(width: 15, height: 15)
+                    Text("AirDrop")
+                }
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: m.receivingFiles ? 112 : 84, height: 26)
+                    .background(.blue.opacity(m.airDropOn ? 0.95 : 0.32), in: Capsule())
+                    .foregroundStyle(.white)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Drop here or click to AirDrop the shelf")
+            .onDrop(of: [UTType.fileURL], isTargeted: $m.airDropOn) { providers in
+                files.receive(providers) { files.send($0) }
+            }
         }
-        .foregroundColor(.white.opacity(0.6))
+        .foregroundColor(.white.opacity(0.75))
         .padding(.horizontal, 10)
         .frame(height: 30)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(m.dropOn ? 0.8 : 0.2),
+                .strokeBorder(Color.white.opacity(m.receivingFiles ? 0.8 : 0.2),
                               style: StrokeStyle(lineWidth: 1, dash: m.shelf.isEmpty ? [4] : []))
         )
         .animation(.easeOut(duration: 0.2), value: m.dropOn)
@@ -2175,12 +2211,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var presentationObservation: NSKeyValueObservation?
     private var displayRecheck: DispatchWorkItem?
     private var hover = IslandHover.idle
+    private var returnUntil: TimeInterval = 0
     var collapsedRect = NSRect.zero
     var dragRect = NSRect.zero
     var previewRect = NSRect.zero
     var idleHoverRect = NSRect.zero
     var openRect = NSRect.zero
     var idleOpenRect = NSRect.zero
+    var pageRect = NSRect.zero
     var shelfHeight: CGFloat = 0
 
     private var islandScreen: NSScreen? {
@@ -2209,7 +2247,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         previewRect = NSRect(x: mid - g.previewWidth / 2, y: top - g.previewHeight,
                              width: g.previewWidth, height: g.previewHeight)
-        let pw = g.ow + 60, ph = g.oh + 80
+        pageRect = NSRect(x: openRect.minX, y: top - g.pageHeight - 8, width: openRect.width, height: g.pageHeight + 10)
+        let pw = g.ow + 60, ph = g.pageHeight + 24
         return (g, NSRect(x: mid - pw / 2, y: top - ph, width: pw, height: ph))
     }
 
@@ -2246,6 +2285,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, g: g, shelf: shelf))
         panel.orderFrontRegardless()
         observeFullScreen()
+
+        model.onPageChange = { [weak self] page in
+            guard let self else { return }
+            self.panel.keepLyricsKey = self.model.fullScreen && page == .home
+            if page != .home {
+                self.panel.makeKey()
+            } else {
+                // Back on a wide page can land outside the narrow idle row.
+                if self.model.expanded && !self.model.receivingFiles {
+                    self.panel.ignoresMouseEvents = false
+                    self.returnUntil = ProcessInfo.processInfo.systemUptime + 0.85
+                }
+                self.panel.makeFirstResponder(nil)
+                self.panel.resignKey()
+                self.fullWindow?.makeKey()
+            }
+        }
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.model.page != .home, event.window === self.panel else { return event }
+            if event.keyCode == 53 { self.model.page = .home; return nil }
+            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+               let editor = self.panel.firstResponder as? NSTextView {
+                switch event.charactersIgnoringModifiers {
+                case "v": editor.paste(nil)
+                case "c": editor.copy(nil)
+                case "a": editor.selectAll(nil)
+                case "x": editor.cut(nil)
+                default: return event
+                }
+                return nil
+            }
+            return event
+        }
 
         model.onFullscreen = { [weak self] in self?.toggleFull() }
 
@@ -2332,7 +2404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func configureStudy() {
         study.canPreview = { [weak model] in
             guard let model else { return false }
-            return !model.expanded && !model.dropOn && !model.hidesIndicators
+            return !model.expanded && !model.receivingFiles && !model.hidesIndicators
         }
         study.expandIsland = { [weak self] in self?.setOpen(true) }
         study.start()
@@ -2419,8 +2491,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func update(at p: NSPoint = NSEvent.mouseLocation, event: NSEvent.EventType? = nil) {
         if closingLyrics { return }
+        let buttons = NSEvent.pressedMouseButtons
+        let dragging = buttons & 1 != 0 && (model.expanded || dragRect.contains(p))
+            && NSPasteboard(name: .drag).types?.contains(.fileURL) == true
+            && (event == .leftMouseDragged || model.fileDrag || (!model.expanded && event == nil))
+        if model.fileDrag != dragging { model.fileDrag = dragging }
 
-        if !model.expanded, !model.hidesIndicators, let preview = study.preview, !model.dropOn {
+        if !model.expanded, !model.hidesIndicators, let preview = study.preview, !model.receivingFiles {
             hover = .idle
             let rect = previewRect.union(previewRect.offsetBy(dx: 0, dy: -preview.extraHeight))
             let inside = rect.contains(p)
@@ -2433,7 +2510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !model.expanded {
             let target = musicAppOpen ? collapsedRect : idleHoverRect
             let now = ProcessInfo.processInfo.systemUptime
-            if model.dropOn || hover.shouldOpen(
+            if model.dropOn || model.airDropOn || hover.shouldOpen(
                 at: p, in: target, dragTarget: dragRect, event: event,
                 buttons: NSEvent.pressedMouseButtons, now: now,
                 hasFile: NSPasteboard(name: .drag).types?.contains(.fileURL) == true
@@ -2447,17 +2524,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         } else {
+            if model.page != .home {
+                // Keep the composer open while typing. Outside clicks, Escape
+                // and Back return to normal hover behavior.
+                let inside = pageRect.contains(p) && p.y >= pageRect.maxY - model.visiblePageHeight - 10
+                if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
+                if !inside && (event == .leftMouseDown || event == .rightMouseDown) { setOpen(false) }
+                return
+            }
             var activeRect = musicAppOpen || study.page != nil ? openRect : idleOpenRect
             if study.page == nil && shelf.isVisible(in: model) {
                 activeRect = activeRect.union(activeRect.offsetBy(dx: 0, dy: -shelfHeight))
             }
-            if !activeRect.contains(p) { setOpen(false) }
+            if activeRect.contains(p) {
+                returnUntil = 0
+            } else if !pageRect.contains(p) || ProcessInfo.processInfo.systemUptime >= returnUntil ||
+                        event == .leftMouseDown || event == .rightMouseDown {
+                setOpen(false)
+            }
         }
     }
 
     func setOpen(_ open: Bool) {
         hover = .idle
-        if !open { study.close() }
+        returnUntil = 0
+        if !open { study.close(); model.page = .home; model.fileDrag = false }
         model.expanded = open
         panel.ignoresMouseEvents = !open
         if open {
@@ -2467,6 +2558,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+#if ISLAND_CHECKS
+MainActor.assumeIsolated { runIslandChecks() }
+#else
 // Check the packaged preferences domain without starting playback or a second panel.
 if CommandLine.arguments.contains("--check-preferences") {
     print(MusicPlayer.preferred.rawValue)
@@ -2478,3 +2572,4 @@ let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
+#endif

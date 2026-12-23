@@ -19,7 +19,7 @@ final class Setup: NSObject, NSApplicationDelegate {
         let prompt = NSAlert()
         prompt.messageText = updating ? "Update NotchIsland?" : "Install NotchIsland?"
         prompt.informativeText = "NotchIsland starts now and at login for your account. It lives in your Applications folder and adds a capsule to the menu bar."
-            + (updating ? "\n\nRestarting clears running timers and temporary shelf entries." : "")
+            + (updating ? "\n\nRestarting clears timers, temporary shelf entries and the current island chat." : "")
         prompt.addButton(withTitle: updating ? "Update and Restart" : "Install")
         prompt.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         if updating { prompt.addButton(withTitle: "Uninstall…") }
@@ -28,7 +28,7 @@ final class Setup: NSObject, NSApplicationDelegate {
         if removing {
             let confirm = NSAlert()
             confirm.messageText = "Remove NotchIsland?"
-            confirm.informativeText = "This stops the app, clears timers and the shelf, and removes its login item. Your original files and preferences stay on this Mac."
+            confirm.informativeText = "This stops the app, clears timers and the shelf, and removes its login item. Your original files, preferences and any saved ChatGPT sign-in stay on this Mac. To revoke access first, cancel and sign out from the island."
             confirm.addButton(withTitle: "Cancel")
             confirm.addButton(withTitle: "Uninstall").hasDestructiveAction = true
             guard confirm.runModal() == .alertSecondButtonReturn else { return NSApp.terminate(nil) }

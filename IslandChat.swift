@@ -1,0 +1,454 @@
+import AppKit
+import SwiftUI
+
+struct ChatModel: Decodable, Identifiable {
+    let slug: String
+    let display_name: String?
+    let visibility: String?
+    var id: String { slug }
+    var label: String { display_name ?? slug }
+}
+
+struct ChatExchange: Identifiable {
+    let id = UUID()
+    let question: String
+    let answer: String
+}
+
+enum ChatAPI {
+    static func request(_ path: String, _ session: ChatSession) throws -> URLRequest {
+        guard session.allowsPlan else { throw ChatIssue.noPlan }
+        var request = URLRequest(url: URL(string: LoginAttempt.resource + path)!)
+        request.setValue("Bearer " + session.access, forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    static func models(_ session: ChatSession, transport: URLSession = ChatTransport.session) async throws -> [ChatModel] {
+        struct Catalog: Decodable { let models: [ChatModel] }
+        let (data, response) = try await transport.data(for: request("/models", session))
+        try ChatTransport.check(response)
+        let models = try JSONDecoder().decode(Catalog.self, from: data).models.filter { $0.visibility == "list" }
+        guard !models.isEmpty else { throw ChatIssue.noModels }
+        return models
+    }
+
+    static func payload(_ question: String, history: [ChatExchange], model: String) throws -> Data {
+        // The last few completed exchanges supply follow-up context. No other
+        // island state (files, track names, location or clipboard) enters chat.
+        var input = [[String: String]]()
+        for item in history.suffix(4) {
+            input.append(["role": "user", "content": String(item.question.prefix(4000))])
+            input.append(["role": "assistant", "content": String(item.answer.prefix(6000))])
+        }
+        input.append(["role": "user", "content": question])
+        return try JSONSerialization.data(withJSONObject: [
+            "model": model, "input": input, "stream": true, "store": false,
+            "instructions": "Reply concisely in plain text for a small Mac display unless asked for more detail."
+        ])
+    }
+
+    struct Stream {
+        private(set) var text = ""
+
+        mutating func consume(_ line: String) throws -> Bool {
+            guard line.hasPrefix("data:") else { return false }
+            let data = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            guard data != "[DONE]", let event = try JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any],
+                  let type = event["type"] as? String else { throw ChatIssue.badResponse }
+            switch type {
+            case "response.output_text.delta", "response.refusal.delta":
+                if let chunk = event["delta"] as? String { text += chunk }
+            case "response.completed":
+                if text.isEmpty, let response = event["response"] as? [String: Any],
+                   let items = response["output"] as? [[String: Any]] {
+                    text = items.flatMap { $0["content"] as? [[String: Any]] ?? [] }
+                        .compactMap { $0["text"] as? String ?? $0["refusal"] as? String }.joined(separator: "\n")
+                }
+                guard !text.isEmpty else { throw ChatIssue.badResponse }
+                return true
+            case "error", "response.failed", "response.incomplete":
+                let response = event["response"] as? [String: Any]
+                let error = response?["error"] as? [String: Any] ?? event
+                if ["rate_limit_exceeded", "usage_limit_reached"].contains(error["code"] as? String ?? "") {
+                    throw ChatIssue.limit
+                }
+                throw ChatIssue.badResponse
+            default: break
+            }
+            return false
+        }
+    }
+
+    static func reply(_ question: String, history: [ChatExchange], model: String, session: ChatSession,
+                      transport: URLSession = ChatTransport.session,
+                      update: @escaping @MainActor (String) -> Void) async throws -> String {
+        var request = try request("/responses", session)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.httpBody = try payload(question, history: history, model: model)
+        let (bytes, response) = try await transport.bytes(for: request)
+        defer { bytes.task.cancel() }
+        try ChatTransport.check(response)
+        var stream = Stream()
+        var lastUpdate = Date.distantPast
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            if try stream.consume(line) { return stream.text }
+            if !stream.text.isEmpty && Date().timeIntervalSince(lastUpdate) >= 0.06 {
+                await update(stream.text)
+                lastUpdate = Date()
+            }
+        }
+        throw ChatIssue.disconnected
+    }
+}
+
+@MainActor
+final class IslandChat: ObservableObject {
+    enum Activity { case idle, authorizing, loading, answering, signingOut }
+    @Published var draft = ""
+    @Published var selection = ""
+    @Published var models: [ChatModel] = []
+    @Published var history: [ChatExchange] = []
+    @Published var question = ""
+    @Published var incoming = ""
+    @Published var activity = Activity.idle
+    @Published var issue: ChatIssue?
+    @Published var welcome = false
+    @Published var revokeFailed = false
+    @Published private var session: ChatSession?
+    private var loaded = false
+    private var operation: Task<Void, Never>?
+    var connected: Bool { session != nil }
+    var ready: Bool { connected && !models.isEmpty && issue != .expired && issue != .noPlan && issue != .invalidLogin }
+    var busy: Bool { activity != .idle }
+    var canSend: Bool {
+        ready && !busy && !selection.isEmpty && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func run(_ state: Activity, work: @escaping () async throws -> Void) {
+        guard !busy else { return }
+        activity = state
+        issue = nil
+        operation = Task {
+            defer {
+                if !question.isEmpty && draft.isEmpty { draft = question }
+                question = ""
+                incoming = ""
+                operation = nil
+                activity = .idle
+            }
+            do { try await work() }
+            catch {
+                if !Task.isCancelled { issue = error as? ChatIssue ?? .disconnected }
+            }
+        }
+    }
+
+    func open() {
+        guard !loaded, !busy else { return }
+        do {
+            session = try ChatVault.load()
+            loaded = true
+            if connected { reload() }
+        } catch { issue = .keychain }
+    }
+
+    func retryKeychain() {
+        loaded = false
+        issue = nil
+        open()
+    }
+
+    private func currentSession() async throws -> ChatSession {
+        guard var value = session else { throw ChatIssue.expired }
+        if value.expires.timeIntervalSinceNow < 90 {
+            value = try await ChatLogin.renew(value)
+            session = value
+        }
+        try Task.checkCancellation()
+        return value
+    }
+
+    private func loadModels() async throws {
+        let choices = try await ChatAPI.models(currentSession())
+        try Task.checkCancellation()
+        models = choices
+        if !choices.contains(where: { $0.id == selection }) { selection = choices[0].id }
+        welcome = !MusicPlayer.preferences.bool(forKey: "chat.welcomed")
+    }
+
+    func acknowledge() {
+        MusicPlayer.preferences.set(true, forKey: "chat.welcomed")
+        welcome = false
+    }
+
+    func reload() { run(.loading) { try await self.loadModels() } }
+
+    func connect(newAccount: Bool = false) {
+        run(.authorizing) {
+            let login = try await ChatLogin.connect(previous: self.session, newAccount: newAccount)
+            if self.session?.subject != login.subject { self.clear() }
+            self.session = login
+            self.loaded = true
+            self.activity = .loading
+            self.models = []
+            self.selection = ""
+            try await self.loadModels()
+        }
+    }
+
+    func clear() {
+        history = []
+        draft = ""
+        issue = nil
+    }
+
+    func signOut(localOnly: Bool = false) {
+        guard let account = session else { return }
+        run(.signingOut) {
+            if !localOnly {
+                let revoked = await ChatLogin.revoke(account)
+                if !revoked { self.revokeFailed = true; return }
+            }
+            try ChatVault.clear()
+            self.revokeFailed = false
+            self.clear()
+            self.models = []
+            self.selection = ""
+            self.welcome = false
+            self.session = nil
+        }
+    }
+
+    func send() {
+        guard canSend else { return }
+        let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft = ""
+        question = prompt
+        run(.answering) {
+            let session = try await self.currentSession()
+            let answer = try await ChatAPI.reply(prompt, history: self.history, model: self.selection,
+                                                  session: session) { text in
+                if !Task.isCancelled { self.incoming = text }
+            }
+            try Task.checkCancellation()
+            self.history.append(ChatExchange(question: prompt, answer: answer))
+            self.question = ""
+        }
+    }
+
+    func stop() { operation?.cancel() }
+}
+
+// White mark from OpenAI's Sign in with ChatGPT button asset kit.
+// https://developers.openai.com/assets/siwc/sign-in-buttons/chatgpt-logo-white.svg
+struct ChatMark: View {
+    private static let mark = NSImage(data: Data(#"""
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="21" height="21" viewBox="0 0 21 21" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="ChatGPT logo &#226;&#128;&#148; original vector">
+<path id="Vector" d="M11.8102 19.1625C11.2327 19.1625 10.6841 19.0528 10.1643 18.8334C9.64459 18.6139 9.18259 18.3078 8.77834 17.9151C8.33944 18.0653 7.88322 18.1404 7.40967 18.1404C6.63582 18.1404 5.91972 17.9498 5.26137 17.5686C4.60302 17.1875 4.07172 16.6677 3.66747 16.0094C3.27477 15.351 3.07842 14.6176 3.07842 13.8091C3.07842 13.4742 3.12462 13.1103 3.21702 12.7176C2.75502 12.2903 2.39697 11.7994 2.14287 11.245C1.88877 10.679 1.76172 10.09 1.76172 9.47785C1.76172 8.85415 1.89454 8.25355 2.16019 7.67605C2.42584 7.09855 2.79544 6.6019 3.26899 6.1861C3.75409 5.75875 4.31427 5.46422 4.94952 5.30252C5.07657 4.64417 5.34222 4.05512 5.74647 3.53537C6.16227 3.00407 6.67047 2.58827 7.27107 2.28797C7.87167 1.98767 8.51269 1.83752 9.19414 1.83752C9.77164 1.83752 10.3203 1.94725 10.84 2.1667C11.3598 2.38615 11.8218 2.69222 12.226 3.08492C12.6649 2.93477 13.1211 2.8597 13.5947 2.8597C14.3685 2.8597 15.0846 3.05027 15.743 3.43142C16.4013 3.81257 16.9269 4.33232 17.3196 4.99067C17.7238 5.64902 17.9259 6.38245 17.9259 7.19095C17.9259 7.5259 17.8797 7.88973 17.7873 8.28242C18.2493 8.70977 18.6074 9.20643 18.8615 9.77238C19.1156 10.3268 19.2426 10.91 19.2426 11.5222C19.2426 12.1459 19.1098 12.7465 18.8442 13.324C18.5785 13.9015 18.2031 14.4039 17.718 14.8313C17.2445 15.2471 16.6901 15.5358 16.0548 15.6975C15.9278 16.3559 15.6564 16.9449 15.2406 17.4647C14.8363 17.996 14.3339 18.4118 13.7333 18.7121C13.1327 19.0124 12.4917 19.1625 11.8102 19.1625ZM7.53094 16.9969C8.10844 16.9969 8.61087 16.8756 9.03822 16.6331L12.2953 14.762C12.4108 14.6811 12.4686 14.5714 12.4686 14.4328V12.9429L8.27592 15.351C8.02182 15.5012 7.76772 15.5012 7.51362 15.351L4.23919 13.4626C4.23919 13.4973 4.23342 13.5377 4.22187 13.5839C4.22187 13.6301 4.22187 13.6994 4.22187 13.7918C4.22187 14.3808 4.36047 14.9237 4.63767 15.4203C4.92642 15.9054 5.32489 16.2866 5.83309 16.5638C6.34129 16.8525 6.90724 16.9969 7.53094 16.9969ZM7.70419 14.1729C7.77349 14.2076 7.83702 14.2249 7.89477 14.2249C7.95252 14.2249 8.01027 14.2076 8.06802 14.1729L9.36739 13.4279L5.19207 11.0024C4.93797 10.8523 4.81092 10.6271 4.81092 10.3268V6.56725C4.23342 6.82135 3.77142 7.21405 3.42492 7.74535C3.07842 8.2651 2.90517 8.8426 2.90517 9.47785C2.90517 10.0438 3.04954 10.5866 3.33829 11.1064C3.62704 11.6261 4.00242 12.0189 4.46442 12.2845L7.70419 14.1729ZM11.8102 18.0191C12.4224 18.0191 12.9768 17.8805 13.4734 17.6033C13.9701 17.3261 14.3628 16.9449 14.6515 16.4598C14.9403 15.9747 15.0846 15.4319 15.0846 14.8313V11.0891C15.0846 10.9505 15.0269 10.8465 14.9114 10.7772L13.5947 10.0149V14.8486C13.5947 15.1489 13.4676 15.3741 13.2135 15.5243L9.93912 17.4127C10.5051 17.817 11.1288 18.0191 11.8102 18.0191ZM12.4686 11.6781V9.32192L10.5108 8.21312L8.53579 9.32192V11.6781L10.5108 12.7869L12.4686 11.6781ZM7.40967 6.15145C7.40967 5.85115 7.53672 5.62592 7.79082 5.47577L11.0652 3.58735C10.4993 3.1831 9.87559 2.98097 9.19414 2.98097C8.58199 2.98097 8.02759 3.11957 7.53094 3.39677C7.03429 3.67397 6.64159 4.05512 6.35284 4.54022C6.07564 5.02532 5.93704 5.56817 5.93704 6.16878V9.89365C5.93704 10.0323 5.99479 10.142 6.11029 10.2228L7.40967 10.9851V6.15145ZM16.2108 14.4328C16.7883 14.1787 17.2445 13.786 17.5794 13.2547C17.9259 12.7234 18.0992 12.1459 18.0992 11.5222C18.0992 10.9562 17.9548 10.4134 17.6661 9.89365C17.3773 9.3739 17.0019 8.9812 16.5399 8.71555L13.3002 6.84445C13.2309 6.79825 13.1673 6.78092 13.1096 6.79248C13.0518 6.79248 12.9941 6.8098 12.9363 6.84445L11.637 7.5721L15.8296 10.0149C15.9567 10.0842 16.0491 10.1766 16.1068 10.2921C16.1761 10.3961 16.2108 10.5231 16.2108 10.6733V14.4328ZM12.7284 5.6317C12.9825 5.47 13.2366 5.47 13.4907 5.6317L16.7825 7.55477C16.7825 7.47393 16.7825 7.36997 16.7825 7.24292C16.7825 6.68852 16.6439 6.163 16.3667 5.66635C16.101 5.15815 15.7141 4.7539 15.2059 4.4536C14.7093 4.1533 14.1318 4.00315 13.4734 4.00315C12.8959 4.00315 12.3935 4.12442 11.9661 4.36697L8.70904 6.23808C8.59354 6.31892 8.53579 6.42865 8.53579 6.56725V8.0572L12.7284 5.6317Z" fill="white"/>
+</g>
+</svg>
+
+"""#.utf8))
+
+    var body: some View {
+        if let mark = Self.mark { Image(nsImage: mark).resizable().scaledToFit() }
+        else { Image(systemName: "sparkles").resizable().scaledToFit() }
+    }
+}
+
+struct ChatPage: View {
+    @ObservedObject var chat: IslandChat
+    let back: () -> Void
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        VStack(spacing: 10) {
+            header
+            if chat.activity == .authorizing || chat.activity == .signingOut || chat.activity == .loading {
+                waiting
+            } else if chat.revokeFailed {
+                VStack(spacing: 12) {
+                    Text("Couldn’t revoke this session online.").bold()
+                    Text("If you sign out locally, remove access in ChatGPT settings too.")
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    Button("Try Again") { chat.signOut() }.bold()
+                    Button("Sign Out on This Mac") { chat.signOut(localOnly: true) }
+                    Button("Cancel") { chat.revokeFailed = false }
+                }.frame(maxHeight: .infinity)
+            } else if !chat.ready {
+                signIn
+            } else if chat.welcome {
+                VStack(spacing: 13) {
+                    ChatMark().frame(width: 32, height: 32)
+                    Text("You’re connected").font(.title3.bold())
+                    Text("Questions you send here use your ChatGPT plan.")
+                    usageLink
+                    Button("Got It") { chat.acknowledge() }
+                        .bold().padding(.horizontal, 20).padding(.vertical, 9)
+                        .background(.white.opacity(0.16), in: Capsule())
+                }.frame(maxHeight: .infinity)
+            } else {
+                conversation
+                if let issue = chat.issue {
+                    Text(issue.message).foregroundStyle(.orange).font(.callout)
+                }
+                composer
+            }
+        }
+        .font(.system(size: 13, weight: .medium))
+        .buttonStyle(.plain)
+        .padding(.horizontal, 22).padding(.bottom, 16)
+        .onAppear { chat.open() }
+    }
+
+    private var header: some View {
+        HStack {
+            Button(action: back) { Label("Back", systemImage: "chevron.left").frame(height: 28) }
+            Spacer()
+            if chat.connected {
+                if chat.ready && !chat.welcome {
+                    Button { chat.clear(); typing = true } label: { Image(systemName: "square.and.pencil") }
+                        .help("New chat").accessibilityLabel("New chat").disabled(chat.busy)
+                }
+                Menu {
+                    if chat.ready {
+                        Picker("Model", selection: $chat.selection) {
+                            ForEach(chat.models) { model in Text(model.label).tag(model.id) }
+                        }
+                    }
+                    Button("Manage Usage") { NSWorkspace.shared.open(ChatLogin.settings) }
+                    Divider()
+                    Button("Sign Out") { chat.signOut() }
+                } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("ChatGPT settings").accessibilityLabel("ChatGPT settings").disabled(chat.busy)
+            }
+        }
+        .overlay {
+            HStack(spacing: 6) {
+                ChatMark().frame(width: 18, height: 18)
+                Text("ChatGPT").fontWeight(.bold)
+            }.allowsHitTesting(false)
+        }
+    }
+
+    private var waiting: some View {
+        VStack(spacing: 14) {
+            ProgressView().controlSize(.small)
+            switch chat.activity {
+            case .authorizing:
+                Text("Finish signing in with your browser.")
+                Button("Cancel") { chat.stop() }.foregroundStyle(.secondary)
+            case .signingOut: Text("Signing out…")
+            default: Text("Loading models…")
+            }
+        }.frame(maxHeight: .infinity)
+    }
+
+    private var signIn: some View {
+        VStack(spacing: 13) {
+            Image(systemName: "bubble.left.and.text.bubble.right")
+                .font(.system(size: 25, weight: .medium)).foregroundStyle(.secondary)
+            Text("Ask from the island").font(.system(size: 20, weight: .semibold))
+            Text(chat.issue?.message ?? "Use your ChatGPT plan. This chat stays separate\nfrom your ChatGPT history.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            if chat.connected && chat.issue != .expired && chat.issue != .invalidLogin && chat.issue != .noPlan {
+                Button("Reload Models") { chat.reload() }.bold()
+            } else if chat.issue == .keychain {
+                Button("Try Again") { chat.retryKeychain() }.bold()
+            } else {
+                Button { chat.connect() } label: {
+                    HStack(spacing: 8) {
+                        ChatMark().frame(width: 21, height: 21)
+                        Text("Continue with ChatGPT").font(.system(size: 15, weight: .semibold))
+                    }
+                    .padding(.horizontal, 18).frame(height: 42)
+                    .background(.black, in: Capsule()).overlay(Capsule().stroke(.white.opacity(0.36)))
+                }
+                if ChatLogin.client != nil && !chat.connected {
+                    Button("Use another account") { chat.connect(newAccount: true) }.foregroundStyle(.secondary)
+                }
+            }
+            if chat.issue == .limit || chat.issue == .noPlan { usageLink }
+        }.frame(maxHeight: .infinity)
+    }
+
+    private var conversation: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(chat.history) { item in
+                        prompt(item.question)
+                        Text(verbatim: item.answer).textSelection(.enabled)
+                    }
+                    if !chat.question.isEmpty {
+                        prompt(chat.question)
+                        if chat.incoming.isEmpty {
+                            HStack {
+                                ProgressView().controlSize(.mini)
+                                Text("Thinking…").foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text(verbatim: chat.incoming).textSelection(.enabled)
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("last")
+                }.padding(.horizontal, 2).padding(.top, 2)
+            }
+            .defaultScrollAnchor(.bottom)
+            .overlay {
+                if chat.history.isEmpty && chat.question.isEmpty {
+                    Text("What’s on your mind?").font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .onChange(of: chat.history.count) { _, _ in proxy.scrollTo("last") }
+            .onChange(of: chat.incoming) { _, _ in proxy.scrollTo("last") }
+            .onChange(of: chat.question) { _, _ in proxy.scrollTo("last") }
+        }
+    }
+
+    private func prompt(_ text: String) -> some View {
+        Text(verbatim: text).textSelection(.enabled)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            .frame(maxWidth: 380, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private var usageLink: some View {
+        Link("Manage usage", destination: ChatLogin.settings).foregroundStyle(.white).underline()
+    }
+
+    private var composer: some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 10) {
+                TextField("Ask ChatGPT", text: $chat.draft)
+                    .textFieldStyle(.plain).focused($typing).onSubmit { chat.send() }
+                Button {
+                    if chat.busy { chat.stop() } else { chat.send() }
+                    typing = true
+                } label: {
+                    Image(systemName: chat.busy ? "stop.circle.fill" : "arrow.up.circle.fill")
+                        .font(.system(size: 25)).opacity(chat.busy || chat.canSend ? 1 : 0.38)
+                }
+                .disabled(!chat.busy && !chat.canSend)
+                .accessibilityLabel(chat.busy ? "Stop" : "Send")
+            }
+            .padding(.leading, 14).padding(.trailing, 7).padding(.vertical, 7)
+            .background(.white.opacity(0.11), in: Capsule())
+            HStack(spacing: 8) {
+                Text("Using ChatGPT plan").foregroundStyle(.secondary)
+                usageLink
+                Spacer()
+                Text(chat.models.first { $0.id == chat.selection }?.label ?? "")
+                    .foregroundStyle(.secondary).lineLimit(1)
+            }.font(.system(size: 11)).padding(.horizontal, 5)
+        }
+        .onAppear { typing = true }
+    }
+}
