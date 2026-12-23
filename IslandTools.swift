@@ -53,8 +53,90 @@ struct RemainingLabel: View {
     var body: some View { Text(fmt(clock.remaining)) }
 }
 
+// Core Location belongs to the app's foreground session. Keep the delegate alive
+// across an authorization prompt, including a reply after the UI times out.
 @MainActor
-final class IslandWeather: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
+protocol WeatherLocationSource: AnyObject {
+    var authorization: CLAuthorizationStatus { get }
+    var onEvent: ((WeatherLocationEvent) -> Void)? { get set }
+    func askPermission()
+    func locate()
+    func stop()
+}
+
+enum WeatherLocationEvent {
+    case permissionChanged, unavailable
+    case position(CLLocation)
+
+    static func isRecent(_ location: CLLocation) -> Bool {
+        CLLocationCoordinate2DIsValid(location.coordinate) && location.horizontalAccuracy >= 0
+            && abs(location.timestamp.timeIntervalSinceNow) < 300
+    }
+}
+
+@MainActor
+private final class MacWeatherLocation: NSObject, WeatherLocationSource, @preconcurrency CLLocationManagerDelegate {
+    var onEvent: ((WeatherLocationEvent) -> Void)?
+    private var activation: Task<Void, Never>?
+    private lazy var manager: CLLocationManager = {
+        let manager = CLLocationManager()
+        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        manager.delegate = self
+        return manager
+    }()
+    var authorization: CLAuthorizationStatus { manager.authorizationStatus }
+
+    func askPermission() {
+        activation?.cancel()
+        // The island itself is a nonactivating NSPanel. Activation is asynchronous.
+        // Wait for the foreground before making the one system permission request.
+        NSApp.activate(ignoringOtherApps: true)
+        activation = Task { [weak self] in
+            for _ in 0..<30 {
+                guard !Task.isCancelled, let self else { return }
+                if self.authorization != .notDetermined { self.onEvent?(.permissionChanged); return }
+                if NSApp.isActive {
+                    self.manager.requestWhenInUseAuthorization()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            if !Task.isCancelled { self?.onEvent?(.unavailable) }
+        }
+    }
+
+    func locate() {
+        if let location = manager.location, WeatherLocationEvent.isRecent(location) {
+            onEvent?(.position(location))
+        } else {
+            // A one-shot request can finish immediately with a stale reading on
+            // wake. Wait for one recent fix, bounded by IslandWeather's deadline.
+            manager.startUpdatingLocation()
+        }
+    }
+
+    func stop() {
+        activation?.cancel()
+        activation = nil
+        manager.stopUpdatingLocation()
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        onEvent?(.permissionChanged)
+    }
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        if let location = locations.last(where: WeatherLocationEvent.isRecent) {
+            onEvent?(.position(location))
+        }
+    }
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        if (error as? CLError)?.code == .locationUnknown { return }
+        onEvent?(.unavailable)
+    }
+}
+
+@MainActor
+final class IslandWeather: ObservableObject {
     struct City: Codable, Identifiable {
         let id: Int
         let name: String
@@ -64,128 +146,206 @@ final class IslandWeather: NSObject, ObservableObject, @preconcurrency CLLocatio
         let longitude: Double
         var label: String { [name, admin1, country].compactMap { $0 }.joined(separator: ", ") }
     }
+
     struct Conditions: Decodable {
         let temperature_2m: Double
         let weather_code: Int
         let is_day: Int
-        var symbol: String {
+
+        // WMO current weather codes from Open-Meteo. Don't guess sunny
+        // conditions before a response, or show the sun at night.
+        private var description: (symbol: String, name: String) {
+            let day = is_day == 1
             switch weather_code {
-            case 0: return is_day == 1 ? "sun.max.fill" : "moon.stars.fill"
-            case 1, 2: return is_day == 1 ? "cloud.sun.fill" : "cloud.moon.fill"
-            case 45, 48: return "cloud.fog.fill"
-            case 51...57: return "cloud.drizzle.fill"
-            case 61...67, 80...82: return "cloud.rain.fill"
-            case 71...77, 85, 86: return "cloud.snow.fill"
-            case 95...99: return "cloud.bolt.rain.fill"
-            default: return "cloud.fill"
+            case 0: return (day ? "sun.max.fill" : "moon.stars.fill", "Clear")
+            case 1, 2: return (day ? "cloud.sun.fill" : "cloud.moon.fill", weather_code == 1 ? "Mostly clear" : "Partly cloudy")
+            case 3: return ("cloud.fill", "Overcast")
+            case 45, 48: return ("cloud.fog.fill", "Fog")
+            case 51, 53, 55: return ("cloud.drizzle.fill", "Drizzle")
+            case 56, 57, 66, 67: return ("cloud.sleet.fill", "Freezing precipitation")
+            case 61, 63: return ("cloud.rain.fill", "Rain")
+            case 65, 82: return ("cloud.heavyrain.fill", "Heavy rain")
+            case 71, 73, 75, 77, 85, 86: return ("cloud.snow.fill", "Snow")
+            case 80, 81: return (day ? "cloud.sun.rain.fill" : "cloud.moon.rain.fill", "Showers")
+            case 95: return ("cloud.bolt.rain.fill", "Thunderstorm")
+            case 96, 99: return ("cloud.hail.fill", "Thunderstorm with hail")
+            default: return ("questionmark.circle", "Unknown conditions")
             }
         }
+        var symbol: String { description.symbol }
+        var name: String { description.name }
         var degrees: String { "\(Int(temperature_2m.rounded()))°F" }
+    }
+
+    enum Phase: Equatable {
+        case idle, needsPermission, asking, locating, updating, blocked, locationFailed, networkFailed
+        var busy: Bool { self == .asking || self == .locating || self == .updating }
     }
     private struct Forecast: Decodable { let current: Conditions }
     private struct Matches: Decodable { let results: [City]? }
-    private let prefs = MusicPlayer.preferences
-    private var manager: CLLocationManager?
+    private let prefs: UserDefaults
+    private let location: WeatherLocationSource
+    private let session: URLSession
+    private let locationTimeout: Duration
+    private let promptTimeout: Duration
     private var lookup: Task<Void, Never>?
     private var search: Task<Void, Never>?
-    private var lastAttempt = Date.distantPast
+    private var timeout: Task<Void, Never>?
+    private var nextUpdate = Date.distantPast
+    private var lastReading: Date?
     @Published private(set) var conditions: Conditions?
-    @Published private(set) var status = ""
+    @Published private(set) var phase = Phase.idle
     @Published private(set) var matches: [City] = []
     @Published private(set) var searching = false
     @Published private(set) var searchError = ""
     @Published private(set) var city: City?
     @Published private(set) var automatic = false
-    private var waiting = false
-    private let session = URLSession(configuration: .ephemeral)
 
-    override init() {
-        super.init()
+    init(prefs: UserDefaults = MusicPlayer.preferences, location: WeatherLocationSource? = nil,
+         session: URLSession? = nil, locationTimeout: Duration = .seconds(10), promptTimeout: Duration = .seconds(18)) {
+        self.prefs = prefs
+        self.location = location ?? MacWeatherLocation()
+        self.locationTimeout = locationTimeout
+        self.promptTimeout = promptTimeout
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 12
+        config.urlCache = nil
+        self.session = session ?? URLSession(configuration: config)
         automatic = prefs.bool(forKey: "weather.current")
-        if let data = prefs.data(forKey: "weather.city") { city = try? JSONDecoder().decode(City.self, from: data) }
+        if !automatic, let data = prefs.data(forKey: "weather.city") {
+            city = try? JSONDecoder().decode(City.self, from: data)
+        }
+        self.location.onEvent = { [weak self] event in self?.handle(event) }
     }
 
     var label: String { automatic ? "Current location" : city?.label ?? "Local weather" }
+    var status: String {
+        switch phase {
+        case .idle: return ""
+        case .needsPermission: return "Click the location icon to allow weather access."
+        case .asking: return "Allow location access in the macOS prompt."
+        case .locating: return "Finding your location…"
+        case .updating: return "Updating weather…"
+        case .blocked: return "Allow NotchIsland in Location Services or choose a city."
+        case .locationFailed: return "Couldn’t find your location. Check Wi-Fi and try again."
+        case .networkFailed: return "Couldn’t update weather. Check your connection and retry."
+        }
+    }
     var contentHeight: CGFloat {
         if !matches.isEmpty { return 312 }
         return status.isEmpty && searchError.isEmpty && !searching ? 168 : 199
     }
 
+    func start() {
+        // 1.1.0 could save Use My Location but never get the system prompt.
+        // Resume that explicit request once after migration to the app bundle.
+        // A new install, a city choice or a denial never triggers a prompt.
+        let resume = automatic && !prefs.bool(forKey: "weather.bundlePromptHandled")
+        if resume { prefs.set(true, forKey: "weather.bundlePromptHandled") }
+        refresh(force: resume)
+    }
+
     func select(_ place: City?) {
-        lookup?.cancel()
-        waiting = false
-        manager?.stopUpdatingLocation()
+        reset()
         automatic = place == nil
         city = place
-        conditions = nil
+        prefs.set(true, forKey: "weather.bundlePromptHandled")
         prefs.set(automatic, forKey: "weather.current")
         prefs.set(place.flatMap { try? JSONEncoder().encode($0) }, forKey: "weather.city")
         refresh(force: true)
     }
 
     func disable() {
-        lookup?.cancel()
-        waiting = false
-        manager?.stopUpdatingLocation()
+        reset()
         city = nil
         automatic = false
-        status = ""
-        conditions = nil
         prefs.removeObject(forKey: "weather.city")
         prefs.removeObject(forKey: "weather.current")
     }
 
-    func refresh(force: Bool = false) {
-        guard automatic || city != nil, force || Date().timeIntervalSince(lastAttempt) > 900 else { return }
-        lastAttempt = Date()
+    private func reset() {
+        if automatic { location.stop() }
         lookup?.cancel()
-        if let city, !automatic { fetch(city.latitude, city.longitude); return }
-        status = "Finding your location…"
-        if manager == nil {
-            let location = CLLocationManager()
-            location.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-            manager = location
-            location.delegate = self
-        }
-        guard let manager else { return }
-        waiting = true
-        if manager.authorizationStatus == .notDetermined {
-            // The notch uses a nonactivating panel. Bring the app forward for
-            // the system prompt only after the user chooses Use My Location.
-            guard force else {
-                status = "Choose Use My Location to allow weather updates."
-                return
-            }
-            NSApp.activate(ignoringOtherApps: true)
-            manager.requestWhenInUseAuthorization()
-        } else {
-            locationManagerDidChangeAuthorization(manager)
-        }
+        timeout?.cancel()
+        conditions = nil
+        lastReading = nil
+        phase = .idle
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        guard automatic else { return }
-        switch manager.authorizationStatus {
-        case .authorizedAlways, .authorizedWhenInUse:
-            if waiting || conditions == nil { waiting = true; manager.requestLocation() }
-        case .denied, .restricted:
-            waiting = false
-            lookup?.cancel()
+    func refresh(force: Bool = false) {
+        if let lastReading, Date().timeIntervalSince(lastReading) >= 1800 {
+            self.lastReading = nil
             conditions = nil
-            status = "Location unavailable. Choose a city below."
-        default: break
+        }
+        guard automatic || city != nil, !phase.busy, force || Date() >= nextUpdate else { return }
+        nextUpdate = .distantFuture
+        if let city, !automatic { fetch(city.latitude, city.longitude); return }
+        switch location.authorization {
+        case .authorizedAlways: beginLocating()
+        case .notDetermined:
+            guard force else { phase = .needsPermission; return }
+            phase = .asking
+            deadline(after: promptTimeout)
+            location.askPermission()
+        default: blocked()
         }
     }
 
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard automatic, waiting, let value = locations.last, value.horizontalAccuracy >= 0 else { return }
-        waiting = false
-        fetch(value.coordinate.latitude, value.coordinate.longitude)
+    private func blocked() {
+        reset()
+        phase = .blocked
+        nextUpdate = .distantFuture
     }
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        guard automatic, waiting else { return }
-        waiting = false
-        status = "Location unavailable. Retry or choose a city."
+
+    private func beginLocating() {
+        guard phase != .locating && phase != .updating else { return }
+        phase = .locating
+        deadline(after: locationTimeout)
+        location.locate()
+    }
+
+    private func deadline(after limit: Duration) {
+        timeout?.cancel()
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(for: limit) } catch { return }
+            guard !Task.isCancelled, let self, self.automatic else { return }
+            if self.phase == .asking && self.location.authorization != .notDetermined {
+                self.handle(.permissionChanged)
+            } else {
+                self.handle(.unavailable)
+            }
+        }
+    }
+
+    private func handle(_ event: WeatherLocationEvent) {
+        guard automatic else { return }
+        switch event {
+        case .permissionChanged:
+            switch location.authorization {
+            case .authorizedAlways:
+                if phase == .asking || phase == .needsPermission || phase == .blocked { beginLocating() }
+            case .restricted, .denied: blocked()
+            case .notDetermined:
+                if phase != .asking { reset(); phase = .needsPermission }
+            @unknown default: blocked()
+            }
+        case .unavailable:
+            guard phase == .locating || phase == .asking else { return }
+            timeout?.cancel()
+            location.stop()
+            if location.authorization == .denied || location.authorization == .restricted { blocked() }
+            else if location.authorization == .notDetermined { phase = .needsPermission }
+            else { phase = .locationFailed; nextUpdate = Date().addingTimeInterval(90) }
+        case .position(let value):
+            guard phase == .locating, WeatherLocationEvent.isRecent(value) else { return }
+            timeout?.cancel()
+            location.stop()
+            guard location.authorization == .authorizedAlways else {
+                blocked(); return
+            }
+            fetch(value.coordinate.latitude, value.coordinate.longitude)
+        }
     }
 
     static func forecastURL(_ latitude: Double, _ longitude: Double) -> URL {
@@ -199,18 +359,23 @@ final class IslandWeather: NSObject, ObservableObject, @preconcurrency CLLocatio
     }
 
     private func fetch(_ latitude: Double, _ longitude: Double) {
-        status = "Updating weather…"
+        phase = .updating
         lookup?.cancel()
-        lookup = Task {
+        lookup = Task { [weak self, session] in
             do {
                 let (data, response) = try await session.data(from: Self.forecastURL(latitude, longitude))
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 let result = try JSONDecoder().decode(Forecast.self, from: data)
-                guard !Task.isCancelled else { return }
-                conditions = result.current
-                status = ""
+                guard (-200...200).contains(result.current.temperature_2m) else { throw URLError(.cannotParseResponse) }
+                guard !Task.isCancelled, let self else { return }
+                self.conditions = result.current
+                self.lastReading = Date()
+                self.phase = .idle
+                self.nextUpdate = Date().addingTimeInterval(900)
             } catch {
-                if !Task.isCancelled { status = "Couldn’t update weather. Try again." }
+                guard !Task.isCancelled, let self else { return }
+                self.phase = .networkFailed
+                self.nextUpdate = Date().addingTimeInterval(90)
             }
         }
     }
@@ -246,19 +411,70 @@ final class IslandWeather: NSObject, ObservableObject, @preconcurrency CLLocatio
 struct WeatherBadge: View {
     @ObservedObject var weather: IslandWeather
     let open: () -> Void
-    var body: some View {
-        Button(action: open) {
-            HStack(spacing: 4) {
-                Image(systemName: weather.conditions?.symbol ?? "cloud.sun.fill")
-                    .symbolRenderingMode(.multicolor)
-                    .font(.system(size: 14))
-                if let reading = weather.conditions {
-                    Text(reading.degrees).monospacedDigit()
-                }
-            }.frame(height: 28).contentShape(Rectangle())
+
+    private var summary: String {
+        if let reading = weather.conditions { return "\(reading.name), \(reading.degrees) · \(weather.label)" }
+        return "Local weather"
+    }
+
+    private var action: String {
+        switch weather.phase {
+        case .blocked: return "Open Location Services"
+        case .needsPermission: return "Use My Location"
+        case .locationFailed, .networkFailed: return "Retry"
+        default: return weather.city == nil && !weather.automatic ? "Use My Location" : "Refresh weather"
         }
-        .help(weather.label + (weather.status.isEmpty ? "" : " · " + weather.status))
-        .accessibilityLabel("Weather, " + (weather.conditions?.degrees ?? weather.label))
+    }
+
+    private func refresh() {
+        guard !weather.phase.busy else { return }
+        if weather.phase == .blocked {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!)
+        } else if weather.city == nil && !weather.automatic {
+            weather.select(nil)
+        } else {
+            weather.refresh(force: true)
+        }
+    }
+
+    var body: some View {
+        Button(action: refresh) {
+            HStack(spacing: 4) {
+                if let reading = weather.conditions {
+                    Image(systemName: reading.symbol)
+                        .symbolRenderingMode(.multicolor)
+                        .foregroundStyle(reading.symbol == "sun.max.fill" ? Color.yellow : .white)
+                        .font(.system(size: 14, weight: .medium))
+                } else if weather.phase.busy {
+                    ProgressView().controlSize(.mini).frame(width: 15, height: 15)
+                } else {
+                    Image(systemName: weather.phase == .blocked ? "location.slash.fill" :
+                            weather.phase == .locationFailed || weather.phase == .networkFailed ?
+                            "arrow.clockwise" : "location.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                Text(weather.conditions?.degrees ?? "—°F")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                    .lineLimit(1).minimumScaleFactor(0.84)
+            }
+            .frame(height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .accessibilityLabel(summary)
+        .accessibilityHint(weather.phase.busy ? weather.status : action)
+        .help([summary, weather.status, weather.phase.busy ? "" : action, "Right-click for settings · Open-Meteo"]
+            .filter { !$0.isEmpty }.joined(separator: "\n"))
+        .contextMenu {
+            if !weather.status.isEmpty { Text(weather.status) }
+            Button(action, action: refresh).disabled(weather.phase.busy)
+            if weather.city != nil { Button("Use My Location") { weather.select(nil) } }
+            Button("Weather Settings…", action: open)
+            if weather.automatic || weather.city != nil { Button("Turn Off Weather") { weather.disable() } }
+            Divider()
+            Link("Weather by Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
+        }
     }
 }
 
@@ -274,16 +490,22 @@ struct WeatherPage: View {
                 Spacer()
                 Button { weather.refresh(force: true) } label: { Image(systemName: "arrow.clockwise") }
                     .frame(width: 28).help("Refresh weather")
-                    .disabled(!weather.automatic && weather.city == nil)
+                    .disabled(weather.phase.busy || (!weather.automatic && weather.city == nil))
             }.overlay { Text("Weather").fontWeight(.bold) }
             HStack(spacing: 9) {
-                Image(systemName: weather.conditions?.symbol ?? "cloud.sun.fill")
+                Image(systemName: weather.conditions?.symbol ?? "location.circle")
                     .symbolRenderingMode(.multicolor).font(.title2)
                 if let reading = weather.conditions { Text(reading.degrees).font(.title2.bold()) }
                 Text(weather.label).lineLimit(1).help(weather.label)
                 Spacer(minLength: 0)
-                Button { weather.select(nil) } label: {
-                    Label(weather.automatic && weather.conditions != nil ? "Automatic" : "Use My Location",
+                Button {
+                    if weather.phase == .blocked {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")!)
+                    } else if weather.automatic { weather.refresh(force: true) }
+                    else { weather.select(nil) }
+                } label: {
+                    Label(weather.phase == .blocked ? "Location Services" :
+                          weather.automatic && weather.conditions != nil ? "Automatic" : "Use My Location",
                           systemImage: "location.fill")
                         .padding(.horizontal, 11).frame(height: 32)
                         .background(.white.opacity(0.13), in: Capsule())

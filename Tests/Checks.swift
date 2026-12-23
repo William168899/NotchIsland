@@ -1,10 +1,21 @@
 import AppKit
+import CoreLocation
 import Combine
 
 // These checks need no personal account, active players, preferences, system
 // volume, actual location, network weather request or AirDrop recipient.
 @MainActor func runIslandChecks() {
     do {
+        let queries = Model.lyricQueries(title: "Song (feat. Guest)", artist: "Artist & Guest")
+        precondition(queries.first?.first?.value == "Song (feat. Guest)")
+        precondition(queries.last?.first?.value == "Artist Song")
+        precondition(Model.lyricQueries(title: "Song", artist: "Artist").count == 2)
+        for width: CGFloat in [164, 185, 187, 210, 239] {
+            let geometry = Geo(notchH: 32, notchW: width)
+            precondition(geometry.idleWidth.truncatingRemainder(dividingBy: 2) == 0)
+            precondition(geometry.ow.truncatingRemainder(dividingBy: 2) == 0)
+            precondition((geometry.idleWidth - width) / 2 - 15 >= 68)
+        }
         let timer = IslandTimer()
         timer.scrollMinutes(3)
         precondition(timer.customMinutes == 4)
@@ -63,6 +74,7 @@ import Combine
         let sample = Data(#"{"temperature_2m":54.65,"weather_code":2,"is_day":0}"#.utf8)
         let weather = try JSONDecoder().decode(IslandWeather.Conditions.self, from: sample)
         precondition(weather.degrees == "55°F" && weather.symbol == "cloud.moon.fill")
+        checkWeather()
         let files = IslandFiles()
         let first = URL(fileURLWithPath: "/tmp/Example page.txt")
         let second = URL(fileURLWithPath: "/tmp/Music 🎧.mp3")
@@ -207,4 +219,112 @@ private final class SampleTransport: URLProtocol {
     operation.cancel()
     precondition(passed, "Model listing or response stream check failed")
     print("Passed offline model selection and fragmented streaming reply over URLSession.")
+}
+
+@MainActor private final class TestPosition: WeatherLocationSource {
+    var onEvent: ((WeatherLocationEvent) -> Void)?
+    var authorization: CLAuthorizationStatus = .notDetermined
+    var permissionRequests = 0
+    var fixes = 0
+    var observing = false
+    func askPermission() { permissionRequests += 1 }
+    func locate() { fixes += 1; observing = true }
+    func stop() { observing = false }
+}
+
+private final class TestForecast: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        precondition(url.host == "api.open-meteo.com")
+        precondition(url.absoluteString.contains("temperature_unit=fahrenheit"))
+        let status = url.absoluteString.contains("latitude=0.0") ? 500 : 200
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        let content = #"{"current":{"temperature_2m":31.8,"weather_code":73,"is_day":0}}"#
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(content.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor private func checkWeather() {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [TestForecast.self]
+    let transport = URLSession(configuration: config)
+    let name = "com.local.notchisland.tests." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: name)!
+    defer {
+        preferences.removePersistentDomain(forName: name)
+        transport.invalidateAndCancel()
+    }
+    let source = TestPosition()
+    let weather = IslandWeather(prefs: preferences, location: source, session: transport,
+                                locationTimeout: .milliseconds(60), promptTimeout: .milliseconds(60))
+    func waitFor(_ phase: IslandWeather.Phase) {
+        let limit = Date().addingTimeInterval(1.5)
+        while weather.phase != phase && Date() < limit {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(weather.phase == phase, "Expected \(phase), got \(weather.phase)")
+    }
+    weather.start()
+    precondition(!weather.automatic && source.permissionRequests == 0)
+    weather.select(nil)
+    weather.refresh(force: true)
+    precondition(weather.phase == .asking && source.permissionRequests == 1)
+    waitFor(.needsPermission)
+    // Accept a delayed permission callback even after the spinner has stopped.
+    source.authorization = .authorizedAlways
+    source.onEvent?(.permissionChanged)
+    source.onEvent?(.permissionChanged)
+    precondition(source.fixes == 1)
+    waitFor(.locationFailed)
+    precondition(!source.observing)
+    weather.refresh(force: true)
+    let old = CLLocation(coordinate: .init(latitude: 0, longitude: 0), altitude: 0,
+                         horizontalAccuracy: 100, verticalAccuracy: -1, timestamp: Date().addingTimeInterval(-600))
+    source.onEvent?(.position(old))
+    precondition(weather.phase == .locating && source.observing)
+    source.onEvent?(.position(CLLocation(latitude: 46.987, longitude: -121.732)))
+    precondition(!source.observing)
+    waitFor(.idle)
+    precondition(weather.conditions?.degrees == "32°F" && weather.conditions?.symbol == "cloud.snow.fill")
+    weather.refresh()
+    precondition(source.fixes == 2)
+    weather.refresh(force: true)
+    source.onEvent?(.position(CLLocation(latitude: 0, longitude: 0)))
+    waitFor(.networkFailed)
+    precondition(weather.conditions?.degrees == "32°F")
+    source.authorization = .denied
+    source.onEvent?(.permissionChanged)
+    precondition(weather.phase == .blocked && weather.conditions == nil)
+    weather.select(.init(id: 1, name: "Sample", admin1: nil, country: nil, latitude: 35, longitude: -102))
+    source.onEvent?(.permissionChanged)
+    waitFor(.idle)
+    precondition(!weather.automatic && weather.conditions?.degrees == "32°F")
+    weather.disable()
+    source.onEvent?(.position(CLLocation(latitude: 35, longitude: -102)))
+    precondition(weather.conditions == nil && weather.city == nil && preferences.object(forKey: "weather.current") == nil)
+
+    preferences.set(true, forKey: "weather.current")
+    preferences.removeObject(forKey: "weather.bundlePromptHandled")
+    let previous = TestPosition()
+    let migrated = IslandWeather(prefs: preferences, location: previous, session: transport)
+    migrated.start()
+    precondition(previous.permissionRequests == 1)
+    let reopened = IslandWeather(prefs: preferences, location: previous, session: transport)
+    reopened.start()
+    precondition(previous.permissionRequests == 1 && reopened.phase == .needsPermission)
+    migrated.disable()
+
+    for (code, day, symbol) in [(0, 0, "moon.stars.fill"), (0, 1, "sun.max.fill"), (2, 1, "cloud.sun.fill"),
+                                (3, 1, "cloud.fill"), (45, 1, "cloud.fog.fill"), (56, 0, "cloud.sleet.fill"),
+                                (63, 1, "cloud.rain.fill"), (65, 0, "cloud.heavyrain.fill"), (80, 0, "cloud.moon.rain.fill"),
+                                (95, 0, "cloud.bolt.rain.fill"), (99, 1, "cloud.hail.fill")] {
+        let reading = IslandWeather.Conditions(temperature_2m: 71, weather_code: code, is_day: day)
+        precondition(reading.symbol == symbol)
+    }
+    print("Passed permission and location timeouts, stale fix recovery, retry, late grant, forecast recovery, revocation, city fallback and weather icons.")
 }

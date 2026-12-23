@@ -5,7 +5,9 @@ import AppKit
 final class Setup: NSObject, NSApplicationDelegate {
     let home = FileManager.default.homeDirectoryForCurrentUser
     var installed: Bool {
-        FileManager.default.fileExists(atPath: home.appendingPathComponent("Applications/NotchIsland").path)
+        ["NotchIsland.app", "NotchIsland"].contains { name in
+            FileManager.default.fileExists(atPath: home.appendingPathComponent("Applications/" + name).path)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -55,10 +57,10 @@ final class Setup: NSObject, NSApplicationDelegate {
         guard let script = Bundle.main.url(forResource: "install", withExtension: "sh") else {
             throw CocoaError(.fileNoSuchFile)
         }
-        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/NotchIsland")
+        let player = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/NotchIsland.app")
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
-        task.arguments = [script.path] + (removing ? ["remove"] : ["--prebuilt", executable.path])
+        task.arguments = [script.path] + (removing ? ["remove"] : ["--prebuilt", player.path])
         task.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
         let errors = Pipe()
         task.standardError = errors

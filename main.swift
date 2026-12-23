@@ -13,10 +13,11 @@ struct Geo {
     let notchW: CGFloat
     let side: CGFloat = 49
     var cw: CGFloat { notchW + side * 2 }
-    var ow: CGFloat { max(504, notchW + 272) }
-    var oh: CGFloat { notchH + 174 }
-    var idleWidth: CGFloat { max(332, notchW + 148) }
-    var idleHeight: CGFloat { notchH + 38 }
+    // An even panel width keeps idle Play centered on odd-width camera cutouts.
+    var ow: CGFloat { max(504, ceil(notchW / 2) * 2 + 272) }
+    var oh: CGFloat { notchH + 180 }
+    var idleWidth: CGFloat { max(342, ceil(notchW / 2) * 2 + 166) }
+    var idleHeight: CGFloat { notchH + 46 }
     let shelfHeight: CGFloat = 40
     var pageHeight: CGFloat { notchH + 312 }
 
@@ -171,6 +172,7 @@ struct Track {
     var key: String
     let sampledAt = Date()
     var resumeID = ""
+    var musicLyrics = ""
     var artFetched = false
     var art: NSImage?
 }
@@ -207,6 +209,7 @@ final class Model: ObservableObject {
     @Published var musicAppOpen = musicPlayerIsOpen()
     var onFullscreen: (() -> Void)?
     @Published var lyrics: [LyricLine] = []
+    @Published var plainLyrics = ""
     @Published var lyricsStatus = ""
     private var lyricsKey = ""
     private var posStamp = Date()
@@ -330,6 +333,25 @@ final class Model: ObservableObject {
         var t = selected.track
         if t.key != lastKey {
             lastKey = t.key
+            if t.app == "Music" {
+                let script = """
+                with timeout of 2 seconds
+                    tell application "Music"
+                        set t to current track
+                        set wordsText to lyrics of t
+                        if wordsText is missing value then return ""
+                        set d to ASCII character 31
+                        return (name of t) & d & (artist of t) & d & wordsText
+                    end tell
+                end timeout
+                """
+                if let value = NSAppleScript(source: script)?.executeAndReturnError(nil).stringValue {
+                    let parts = value.components(separatedBy: "\u{1F}")
+                    if parts.count == 3, parts[0] == t.title, parts[1] == t.artist {
+                        t.musicLyrics = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
             t.artFetched = true
             t.art = t.app == "Spotify" ? urlArt(selected.artworkURL) : musicArt()
         }
@@ -353,7 +375,8 @@ final class Model: ObservableObject {
         guard let t = t else {
             clock.stop()
             title = ""; artist = ""; playing = false; pos = 0; dur = 0; art = nil; activeApp = ""
-            lyrics = []; lyricsStatus = ""; lyricsKey = ""
+            lyricsTask?.cancel()
+            plainLyrics = ""; lyrics = []; lyricsStatus = ""; lyricsKey = ""
             return
         }
         if !startingPlayer { MusicPlayer(rawValue: t.app)?.remember(t) }
@@ -363,8 +386,17 @@ final class Model: ObservableObject {
         clock.sync(remaining: dur - pos, at: posStamp, playing: playing, force: t.key != lyricsKey)
         if t.key != lyricsKey {
             lyricsKey = t.key
-            lyrics = []
-            fetchLyrics(title: t.title, artist: t.artist, dur: t.dur, key: t.key)
+            lyricsTask?.cancel()
+            let timed = t.musicLyrics.isEmpty ? [] : Model.parseLRC(t.musicLyrics, duration: t.dur)
+            if timed.contains(where: { !$0.text.isEmpty }) {
+                lyrics = timed
+                plainLyrics = ""
+                lyricsStatus = ""
+            } else {
+                lyrics = []
+                plainLyrics = t.musicLyrics
+                fetchLyrics(title: t.title, artist: t.artist, dur: t.dur, key: t.key)
+            }
         }
         if t.artFetched {
             art = t.art
@@ -373,35 +405,68 @@ final class Model: ObservableObject {
     }
 
     // Lyrics come from LRCLIB (free community database, no account needed).
+    private var lyricsTask: Task<Void, Never>?
+
+    static func lyricQueries(title: String, artist: String) -> [[URLQueryItem]] {
+        let original = "\(artist) \(title)"
+        let lead = artist.components(separatedBy: CharacterSet(charactersIn: ",&;")).first ?? artist
+        func clean(_ value: String) -> String {
+            value.replacingOccurrences(of: #"(?i)\s*[(\[]?\b(?:feat\.?|ft\.?|featuring)\s+.*$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+        }
+        let alternate = "\(clean(lead)) \(clean(title))"
+        var queries = [[URLQueryItem(name: "track_name", value: title),
+                        URLQueryItem(name: "artist_name", value: artist)],
+                       [URLQueryItem(name: "q", value: original)]]
+        if alternate != original && !clean(lead).isEmpty && !clean(title).isEmpty {
+            queries.append([URLQueryItem(name: "q", value: alternate)])
+        }
+        return queries
+    }
+
     private func fetchLyrics(title: String, artist: String, dur: Double, key: String) {
+        lyricsTask?.cancel()
         lyricsStatus = "Searching lyrics…"
-        var c = URLComponents(string: "https://lrclib.net/api/search")!
-        c.queryItems = [URLQueryItem(name: "q", value: "\(artist) \(title)")]
-        guard let url = c.url else { return }
-        var req = URLRequest(url: url)
-        req.setValue("NotchIsland/2.0", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 10
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            var lines: [LyricLine] = []
-            if let data = data,
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                func gap(_ d: [String: Any]) -> Double { abs((d["duration"] as? Double ?? 0) - dur) }
-                let synced = arr.filter { ($0["syncedLyrics"] as? String)?.isEmpty == false }
-                let best = synced.min { a, b in
-                    if gap(a) != gap(b) { return gap(a) < gap(b) }
-                    func timed(_ entry: [String: Any]) -> Bool {
-                        (entry["syncedLyrics"] as? String)?.range(of: #"<\d+:\d+"#, options: .regularExpression) != nil
+        lyricsTask = Task { @MainActor [weak self] in
+            var failed = false
+            for query in Model.lyricQueries(title: title, artist: artist) {
+                var c = URLComponents(string: "https://lrclib.net/api/search")!
+                c.queryItems = query
+                guard let url = c.url else { continue }
+                var req = URLRequest(url: url)
+                req.setValue("NotchIsland/2.0", forHTTPHeaderField: "User-Agent")
+                req.timeoutInterval = 8
+                do {
+                    let (data, response) = try await URLSession.shared.data(for: req)
+                    guard let self, self.lyricsKey == key, self.lyrics.isEmpty, !Task.isCancelled else { return }
+                    guard (response as? HTTPURLResponse)?.statusCode == 200,
+                          let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+                    else { failed = true; continue }
+                    func gap(_ row: [String: Any]) -> Double { abs((row["duration"] as? Double ?? 0) - dur) }
+                    let sorted = rows.sorted { a,b in
+                        if gap(a) != gap(b) { return gap(a) < gap(b) }
+                        func timed(_ row: [String: Any]) -> Bool {
+                            (row["syncedLyrics"] as? String)?.range(of: #"<\d+:\d+"#, options: .regularExpression) != nil
+                        }
+                        return timed(a) && !timed(b)
                     }
-                    return timed(a) && !timed(b)
+                    for row in sorted {
+                        guard let source = row["syncedLyrics"] as? String else { continue }
+                        let lines = Model.parseLRC(source, duration: dur)
+                        guard lines.contains(where: { !$0.text.isEmpty }) else { continue }
+                        self.lyrics = lines
+                        self.lyricsStatus = ""
+                        return
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    failed = true
+                    break
                 }
-                if let s = best?["syncedLyrics"] as? String { lines = Model.parseLRC(s, duration: dur) }
             }
-            DispatchQueue.main.async {
-                guard self.lyricsKey == key, self.lyrics.isEmpty else { return }
-                self.lyrics = lines
-                self.lyricsStatus = lines.isEmpty ? "No synced lyrics found" : ""
-            }
-        }.resume()
+            guard let self, self.lyricsKey == key, self.lyrics.isEmpty, !Task.isCancelled else { return }
+            self.lyricsStatus = failed ? "Lyrics service unavailable" : "No synced lyrics on LRCLIB"
+        }
     }
 
     static func parseLRC(_ s: String, duration: Double) -> [LyricLine] {
@@ -663,7 +728,18 @@ struct LyricsView: View {
 
     var body: some View {
         Group {
-            if m.lyrics.isEmpty {
+            if m.lyrics.isEmpty && !m.plainLyrics.isEmpty {
+                ScrollView(.vertical) {
+                    Text(verbatim: m.plainLyrics)
+                        .font(.system(size: full ? 30 : 14, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.91))
+                        .lineSpacing(full ? 10 : 3)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: full ? .leading : .center)
+                }
+                .id([m.title, m.artist])
+            } else if m.lyrics.isEmpty {
                 if full {
                     VStack(spacing: 16) {
                         Image(systemName: "quote.bubble")
@@ -1169,13 +1245,13 @@ private struct AlbumGlass<S: InsettableShape>: View {
             } else {
                 shape.fill(.regularMaterial)
             }
-            shape.fill(Color.black.opacity(0.38))
+            shape.fill(Color.black.opacity(0.31))
             shape.fill(RadialGradient(colors: [tint.opacity(0.46), tint.opacity(0.10), .clear],
                                       center: UnitPoint(x: 0.12, y: 0.28),
                                       startRadius: 0, endRadius: 340))
-            shape.fill(LinearGradient(colors: [.clear, .black.opacity(0.36)],
+            shape.fill(LinearGradient(colors: [.white.opacity(opaque ? 0 : 0.055), .clear, .black.opacity(0.33)],
                                       startPoint: .top, endPoint: .bottom))
-            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.26), .clear, .white.opacity(0.14)],
+            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.34), .clear, .white.opacity(0.19)],
                                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
         }
         .environment(\.colorScheme, .dark)
@@ -1292,8 +1368,15 @@ struct IslandView: View {
             if dropping { study.close(); m.page = .home }
         }
         .onChange(of: expandedHeight, initial: true) { _, height in m.visiblePageHeight = height }
-        .onChange(of: m.page) { _, page in m.onPageChange?(page) }
-        .onAppear { weather.refresh() }
+        .onChange(of: m.page) { _, page in
+            if page != .home {
+                timer.hovered = false
+                sound.hovered = false
+                if !timer.pinned { timer.resetDuration() }
+            }
+            m.onPageChange?(page)
+        }
+        .onAppear { weather.start() }
         .onChange(of: m.now) { _, _ in weather.refresh() }
         .onChange(of: m.expanded) { _, expanded in
             if !expanded {
@@ -1418,39 +1501,87 @@ struct IslandView: View {
         }
     }
 
-    private var statusStrip: some View {
-        // Reserve the real camera width even for longer clock formats.
-        HStack(spacing: 0) {
-            HStack(spacing: 10) {
-                HStack(spacing: 4) {
-                    Image(systemName: m.charging ? "bolt.fill" : "battery.\(min(100, max(0, (m.battery + 12) / 25 * 25)))percent")
-                    Text("\(m.battery)%")
+    private var batteryStatus: some View {
+        // Keep the charge inside the battery to leave the camera cutout clear.
+        HStack(spacing: 1.5) {
+            Text("\(m.battery)")
+                .font(.system(size: 9, weight: .heavy, design: .rounded).monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(width: 23, height: 13)
+                .background {
+                    let color: Color = m.charging ? .green : m.battery <= 20 ? .red : .white
+                    ZStack(alignment: .leading) {
+                        Color.white.opacity(0.15)
+                        color.opacity(m.charging || m.battery <= 20 ? 0.7 : 0.28)
+                            .frame(width: 23 * min(1, max(0, CGFloat(m.battery) / 100)))
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 3.8))
+                    .overlay(RoundedRectangle(cornerRadius: 3.8).strokeBorder(.white.opacity(0.38), lineWidth: 0.8))
                 }
-                .foregroundStyle(m.charging ? .green : .white.opacity(0.8))
+            Capsule().fill(.white.opacity(0.55)).frame(width: 1.5, height: 5)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Battery \(m.battery) percent" + (m.charging ? ", charging" : ""))
+        .help("\(m.battery)% battery" + (m.charging ? " · Charging" : ""))
+    }
+
+    private var clockLabel: some View {
+        Text(m.now, style: .time)
+            .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.76))
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .help(m.now.formatted(date: .complete, time: .shortened))
+    }
+
+    private var fullScreenButton: some View {
+        let label = m.fullScreen ? "Close full-screen lyrics" : "Open full-screen lyrics"
+        return Button { m.onFullscreen?() } label: {
+            Image(systemName: m.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 26, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
+    private var statusStrip: some View {
+        let inset: CGFloat = wide ? 22 : 15
+        let wing = (expandedWidth - g.notchW) / 2 - inset
+        return HStack(spacing: 0) {
+            HStack(spacing: 9) {
+                if m.page == .home && study.page == nil { chatButton }
+                batteryStatus
                 if wide { headphoneStatus }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(width: wing, alignment: .leading)
             Color.clear.frame(width: g.notchW)
-            HStack(spacing: 4) {
-                if m.musicAppOpen && study.page == nil && m.page == .home {
-                    Button { m.onFullscreen?() } label: {
-                        Image(systemName: m.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
+            Group {
+                if m.page == .home && study.page == nil {
+                    HStack(spacing: 5) {
+                        if m.musicAppOpen {
+                            fullScreenButton
+                            ViewThatFits(in: .horizontal) {
+                                clockLabel.fixedSize()
+                                Text(m.now, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
+                                    .foregroundStyle(.white.opacity(0.76))
+                                    .minimumScaleFactor(0.8)
+                            }
+                        }
+                        WeatherBadge(weather: weather) { m.page = .weather }
+                            .layoutPriority(1)
                     }
-                    .buttonStyle(PressStyle())
-                    .help(m.fullScreen ? "Close full-screen lyrics" : "Open full-screen lyrics")
-                    .accessibilityLabel(m.fullScreen ? "Close full-screen lyrics" : "Open full-screen lyrics")
+                } else {
+                    Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                        .foregroundStyle(.white.opacity(0.68))
                 }
-                Text(m.now, style: .time)
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            .frame(width: wing, alignment: .trailing)
         }
         .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
         .lineLimit(1).minimumScaleFactor(0.8)
-        .foregroundStyle(.white.opacity(0.8))
-        .padding(.horizontal, wide ? 22 : 15)
+        .padding(.horizontal, inset)
         .frame(height: g.notchH)
     }
 
@@ -1483,7 +1614,7 @@ struct IslandView: View {
     var musicBody: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
-                artView(size: 72, radius: 14)
+                artView(size: 68, radius: 13)
                     .shadow(color: .black.opacity(0.32), radius: 7, y: 3)
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
@@ -1496,13 +1627,13 @@ struct IslandView: View {
                         }
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        controls.fixedSize()
+                        playbackControls.fixedSize()
                     }
                     Spacer(minLength: 4)
                     progress
                 }
-                .padding(.vertical, 4)
-                .frame(height: 72)
+                .padding(.vertical, 3)
+                .frame(height: 68)
             }
             .padding(.top, 4)
             LyricsView(m: m).padding(.top, 8)
@@ -1512,7 +1643,50 @@ struct IslandView: View {
     }
 
     var idleBody: some View {
-        utilityRow.padding(.horizontal, 15)
+        utilityRow.padding(.horizontal, 14)
+    }
+
+    private var chatButton: some View {
+        Button { m.page = .chat } label: {
+            ChatMark().frame(width: 20, height: 20)
+                .frame(width: 25, height: 28)
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressStyle())
+        .help("Ask ChatGPT").accessibilityLabel("Ask ChatGPT")
+    }
+
+    @ViewBuilder private var trailingShortcut: some View {
+        if !m.shelf.isEmpty {
+            Button { shelf.pinned.toggle() } label: {
+                Image(systemName: "tray.full")
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 30, height: 30).contentShape(Circle())
+            }
+            .help("Show saved files").accessibilityLabel("Show saved files")
+            .onHover { shelf.iconHovered = $0; updateShelfHover($0) }
+        } else if headphones.name != nil && !m.musicAppOpen {
+            headphoneStatus
+        } else {
+            Text(m.now, format: .dateTime.month(.abbreviated).day())
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white.opacity(0.75))
+                .lineLimit(1).minimumScaleFactor(0.78)
+                .help(m.now.formatted(date: .complete, time: .omitted))
+        }
+    }
+
+    private var shortcutRow: some View {
+        // Variable-width labels and the file shelf must not move idle Play.
+        ZStack {
+            HStack(spacing: 0) {
+                if !m.musicAppOpen { clockLabel }
+                Spacer(minLength: 0)
+                if !m.musicAppOpen || !m.shelf.isEmpty { trailingShortcut }
+            }
+            .padding(.horizontal, m.musicAppOpen ? 13 : 7)
+            if !m.musicAppOpen { playButton }
+        }
     }
 
     // The controls replace the middle of the row, keeping the island's size
@@ -1527,7 +1701,8 @@ struct IslandView: View {
                 Image(systemName: timer.completed ? "timer.circle.fill" : "timer")
                     .symbolEffect(.pulse, options: .repeating, isActive: timer.completed)
                     .foregroundColor(timer.completed ? .orange : .white.opacity(timer.timers.isEmpty && !timer.hovered && !timer.pinned ? 0.8 : 1))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 30, height: 30)
                     .contentShape(Rectangle())
             }
             .background {
@@ -1558,40 +1733,7 @@ struct IslandView: View {
                 } else if sound.hovered || sound.pinned {
                     soundControls
                 } else {
-                    HStack(spacing: m.musicAppOpen ? 18 : 10) {
-                        WeatherBadge(weather: weather) { m.page = .weather }
-                        if !m.musicAppOpen {
-                            Button { m.control("playpause") } label: {
-                                Image(systemName: m.startingPlayer ? "ellipsis" : "play.fill")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .frame(width: 28, height: 28).contentShape(Rectangle())
-                            }
-                            .help("Resume in " + m.defaultPlayer.label)
-                            .accessibilityLabel("Resume in " + m.defaultPlayer.label)
-                            if headphones.name != nil {
-                                headphoneStatus
-                            } else if m.shelf.isEmpty {
-                                Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
-                                    .foregroundStyle(.white.opacity(0.72))
-                                    .lineLimit(1)
-                            }
-                        }
-                        Button { m.page = .chat } label: {
-                            ChatMark().frame(width: 17, height: 17)
-                                .frame(width: 28, height: 28).contentShape(Rectangle())
-                        }
-                        .help("Ask ChatGPT").accessibilityLabel("Ask ChatGPT")
-                        if !m.shelf.isEmpty {
-                            Button { shelf.pinned.toggle() } label: {
-                                Image(systemName: "tray.full")
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .help("Show saved files")
-                            .accessibilityLabel("Show saved files")
-                            .onHover { shelf.iconHovered = $0; updateShelfHover($0) }
-                        }
-                    }
+                    shortcutRow
                 }
             }
             .frame(maxWidth: .infinity)
@@ -1604,7 +1746,8 @@ struct IslandView: View {
             } label: {
                 Image(systemName: "speaker.wave.2.fill")
                     .foregroundColor(.white.opacity(sound.hovered || sound.pinned ? 1 : 0.8))
-                    .frame(width: 28, height: 28)
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 30, height: 30)
                     .contentShape(Rectangle())
             }
             .background {
@@ -1632,7 +1775,7 @@ struct IslandView: View {
         }
         .font(.system(size: 12, weight: .semibold))
         .buttonStyle(PressStyle())
-        .frame(height: 28)
+        .frame(height: 36)
         .contentShape(Rectangle())
         .onHover { inside in
             if !inside {
@@ -1649,7 +1792,11 @@ struct IslandView: View {
 
     private func updateShelfHover(_ inside: Bool) {
         if inside {
-            shelf.hoverOpen = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + IslandHover.delay) {
+                if shelf.iconHovered && m.expanded && NSEvent.pressedMouseButtons == 0 {
+                    shelf.hoverOpen = true
+                }
+            }
         } else {
             // Give the pointer time to travel from the tray button to the row.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -1795,24 +1942,34 @@ struct IslandView: View {
         .foregroundColor(.white.opacity(0.7))
     }
 
-    var controls: some View {
+    private var playButton: some View {
+        let label = m.playing ? "Pause" : m.hasTrack ? "Play" : "Resume in " + m.defaultPlayer.label
+        return Button { m.control("playpause") } label: {
+            Image(systemName: m.startingPlayer ? "ellipsis" : m.playing ? "pause.fill" : "play.fill")
+                .font(.system(size: m.musicAppOpen ? 20 : 17, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+        }
+        .disabled(m.startingPlayer)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
+    private var playbackControls: some View {
         HStack(spacing: 6) {
             Button { m.control("previous track") } label: {
                 Image(systemName: "backward.fill").frame(width: 28, height: 32).contentShape(Rectangle())
             }
             .accessibilityLabel("Previous track")
-            Button { m.control("playpause") } label: {
-                Image(systemName: m.playing ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20, weight: .medium))
-                    .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-            }
-            .accessibilityLabel(m.playing ? "Pause" : "Play")
+            .disabled(!m.hasTrack)
+            playButton
             Button { m.control("next track") } label: {
                 Image(systemName: "forward.fill").frame(width: 28, height: 32).contentShape(Rectangle())
             }
             .accessibilityLabel("Next track")
+            .disabled(!m.hasTrack)
         }
         .buttonStyle(PressStyle())
         .font(.system(size: 15, weight: .semibold))
@@ -2489,12 +2646,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var lastDragChange = NSPasteboard(name: .drag).changeCount
+
     func update(at p: NSPoint = NSEvent.mouseLocation, event: NSEvent.EventType? = nil) {
         if closingLyrics { return }
         let buttons = NSEvent.pressedMouseButtons
-        let dragging = buttons & 1 != 0 && (model.expanded || dragRect.contains(p))
-            && NSPasteboard(name: .drag).types?.contains(.fileURL) == true
-            && (event == .leftMouseDragged || model.fileDrag || (!model.expanded && event == nil))
+        // The drag pasteboard retains old file URLs after mouse-up.
+        // Only wake the collapsed panel for a new drag. SwiftUI handles
+        // actual drop targeting when the panel is already open.
+        let board = NSPasteboard(name: .drag)
+        if buttons & 1 == 0 || event == .leftMouseDown { lastDragChange = board.changeCount }
+        let dragging = buttons & 1 != 0 && (model.fileDrag || (!model.expanded && dragRect.contains(p)))
+            && board.changeCount != lastDragChange && board.types?.contains(.fileURL) == true
         if model.fileDrag != dragging { model.fileDrag = dragging }
 
         if !model.expanded, !model.hidesIndicators, let preview = study.preview, !model.receivingFiles {
@@ -2513,7 +2676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if model.dropOn || model.airDropOn || hover.shouldOpen(
                 at: p, in: target, dragTarget: dragRect, event: event,
                 buttons: NSEvent.pressedMouseButtons, now: now,
-                hasFile: NSPasteboard(name: .drag).types?.contains(.fileURL) == true
+                hasFile: dragging
             ) {
                 setOpen(true)
             } else if case .waiting(_, now) = hover {

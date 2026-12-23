@@ -1,33 +1,58 @@
 #!/bin/bash
-# Source install: bash install.sh. The downloadable Setup app supplies a built executable.
+# Source install: bash install.sh. Setup supplies a signed app bundle.
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-BIN="$HOME/Applications/NotchIsland"
+APP="$HOME/Applications/NotchIsland.app"
+BIN="$APP/Contents/MacOS/NotchIsland"
+OLD="$HOME/Applications/NotchIsland"
+LINK_TARGET="NotchIsland.app/Contents/MacOS/NotchIsland"
 LABEL="com.local.notchisland"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
+mode="${1:-}"
 
 fail() { echo "$*" >&2; exit 1; }
+conflict() { fail "Another file conflicts with NotchIsland. Check $APP, $OLD and $PLIST."; }
+exists() { [[ -e "$1" || -L "$1" ]]; }
+is_player() {
+    [[ -d "$1" && ! -L "$1" && ! -L "$1/Contents" && ! -L "$1/Contents/MacOS" &&
+       ! -L "$1/Contents/Info.plist" && ! -L "$1/Contents/MacOS/NotchIsland" &&
+       -x "$1/Contents/MacOS/NotchIsland" ]] &&
+        [[ "$(plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist")" == "$LABEL" ]]
+}
 
-# Do not replace unrelated files or follow a symlink at either destination.
-if [[ -e "$PLIST" || -L "$PLIST" || -e "$BIN" || -L "$BIN" ]]; then
-    [[ -f "$PLIST" && ! -L "$PLIST" && ! -L "$BIN" && ! -d "$BIN" ]] &&
-        [[ "$(plutil -extract Label raw -o - "$PLIST")" == "$LABEL" ]] &&
-        [[ "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$BIN" ]] ||
-        fail "An existing file conflicts with NotchIsland. Check $BIN and $PLIST before continuing."
+# Accept only a matching login item and its own legacy executable or app.
+# The old path remains a link for the local Margin Study process check.
+if exists "$PLIST"; then
+    [[ -f "$PLIST" && ! -L "$PLIST" ]] || conflict
+    [[ "$(plutil -extract Label raw -o - "$PLIST")" == "$LABEL" ]] || conflict
+    previous="$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")"
+    if [[ "$previous" == "$OLD" ]]; then
+        if exists "$APP" || [[ -L "$OLD" || -d "$OLD" ]]; then conflict; fi
+    elif [[ "$previous" == "$BIN" ]]; then
+        if exists "$APP"; then is_player "$APP" || conflict; fi
+        if exists "$OLD"; then
+            [[ -L "$OLD" && "$(readlink "$OLD")" == "$LINK_TARGET" ]] || conflict
+        fi
+    else
+        conflict
+    fi
+elif exists "$OLD" || exists "$APP"; then
+    conflict
 fi
 
-case "${1:-}" in
+case "$mode" in
     remove)
-        if [[ -f "$PLIST" ]]; then
+        if exists "$PLIST"; then
             launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
-            rm -f "$PLIST" "$BIN"
+            rm -f "$PLIST" "$OLD"
+            if [[ "$previous" == "$BIN" ]] && is_player "$APP"; then rm -rf -- "$APP"; fi
         fi
         echo "NotchIsland removed."
         exit 0 ;;
     --prebuilt)
-        [[ -x "${2:-}" ]] || fail "The installer is incomplete. Download a fresh copy."
-        codesign --verify --strict "$2" ;;
+        [[ -n "${2:-}" ]] && is_player "$2" || fail "The installer is incomplete. Download a fresh copy."
+        codesign --verify --deep --strict "$2" ;;
     "") ;;
     *) fail "Usage: bash install.sh [remove]" ;;
 esac
@@ -35,14 +60,22 @@ esac
 mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
 STAGING="$(mktemp -d "$HOME/Applications/.notchisland.XXXXXXXX")"
 trap 'rm -rf -- "$STAGING"' EXIT
-if [[ "${1:-}" == --prebuilt ]]; then
-    cp "$2" "$STAGING/NotchIsland"
-    chmod 755 "$STAGING/NotchIsland"
-    codesign --verify --strict "$STAGING/NotchIsland"
+bundle="$STAGING/NotchIsland.app"
+if [[ "$mode" == --prebuilt ]]; then
+    ditto "$2" "$bundle"
 else
     echo "Building..."
-    swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" "$DIR/IslandTools.swift" "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$DIR/packaging/Player.plist" -o "$STAGING/NotchIsland"
+    mkdir -p "$bundle/Contents"/{MacOS,Resources}
+    cp "$DIR/packaging/Player.plist" "$bundle/Contents/Info.plist"
+    swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" "$DIR/IslandTools.swift" \
+        "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" -o "$bundle/Contents/MacOS/NotchIsland"
+    swift "$DIR/packaging/Icon.swift" "$bundle/Contents/Resources/NotchIsland.icns"
+    codesign --force --sign - "$bundle"
 fi
+codesign --verify --deep --strict "$bundle"
+ln -s "$LINK_TARGET" "$STAGING/NotchIsland"
+# Only show one NotchIsland in Finder. Don't follow the compatibility link.
+chflags -h hidden "$STAGING/NotchIsland" 2>/dev/null || true
 
 cat > "$STAGING/job.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -59,31 +92,46 @@ cat > "$STAGING/job.plist" <<'PLIST'
 PLIST
 plutil -insert ProgramArguments.0 -string "$BIN" "$STAGING/job.plist"
 
-# Keep the previous installation until the new login job starts successfully.
+# Stage the replacement before stopping the old app. If startup fails,
+# put its exact binary (or bundle), compatibility link and login item back.
+rollback() {
+    local code=$?
+    trap - EXIT
+    if [[ "$code" -ne 0 ]]; then
+        if [[ -f "$STAGING/old.plist" || "$fresh" == yes ]]; then
+            if [[ -f "$PLIST" ]]; then
+                launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
+                mv "$PLIST" "$STAGING/failed.plist"
+            fi
+            if exists "$OLD"; then mv "$OLD" "$STAGING/failed-link"; fi
+            if exists "$APP"; then mv "$APP" "$STAGING/failed.app"; fi
+        fi
+        if exists "$STAGING/old.app"; then mv "$STAGING/old.app" "$APP"; fi
+        if exists "$STAGING/old-link"; then mv "$STAGING/old-link" "$OLD"; fi
+        if exists "$STAGING/old.plist"; then mv "$STAGING/old.plist" "$PLIST"; fi
+        if exists "$PLIST"; then launchctl bootstrap "$DOMAIN" "$PLIST" || true; fi
+    fi
+    rm -rf -- "$STAGING"
+    exit "$code"
+}
+
+fresh=yes
 if [[ -f "$PLIST" ]]; then
-    cp "$PLIST" "$STAGING/previous.plist"
-    if [[ -f "$BIN" ]]; then cp -p "$BIN" "$STAGING/previous"; fi
+    fresh=no
     launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
 fi
-restore_previous() {
-    rm -f "$PLIST" "$BIN"
-    if [[ -f "$STAGING/previous" ]]; then
-        mv "$STAGING/previous" "$BIN"
-        mv "$STAGING/previous.plist" "$PLIST"
-        launchctl bootstrap "$DOMAIN" "$PLIST" || true
-    fi
-}
-if ! mv -f "$STAGING/NotchIsland" "$BIN" ||
-   ! mv -f "$STAGING/job.plist" "$PLIST" ||
-   ! launchctl bootstrap "$DOMAIN" "$PLIST"; then
-    restore_previous
-    fail "Could not start NotchIsland. Check Login Items in System Settings and try again."
+trap rollback EXIT
+if [[ "$fresh" == no ]]; then
+    if exists "$OLD"; then mv "$OLD" "$STAGING/old-link"; fi
+    if exists "$APP"; then mv "$APP" "$STAGING/old.app"; fi
+    mv "$PLIST" "$STAGING/old.plist"
 fi
-# launchctl can accept a job even when its executable immediately crashes.
+mv "$bundle" "$APP"
+mv "$STAGING/NotchIsland" "$OLD"
+mv "$STAGING/job.plist" "$PLIST"
+launchctl bootstrap "$DOMAIN" "$PLIST" || fail "Could not start NotchIsland. Check Login Items in System Settings."
 sleep 1
 if ! launchctl print "$DOMAIN/$LABEL" | grep -Eq '^[[:space:]]*pid = [0-9]+'; then
-    launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
-    restore_previous
     fail "NotchIsland exited during startup. Check Login Items in System Settings before trying again."
 fi
 echo "NotchIsland is running and will start at login."

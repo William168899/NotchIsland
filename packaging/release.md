@@ -8,12 +8,15 @@ For Apple silicon and Intel Macs running macOS 15 or later. No Terminal or devel
 
 The installer starts NotchIsland now and at login for your account. Reopen Setup to update or uninstall. Restarting clears timers, temporary shelf entries and the open island chat.
 
-## What’s new in 1.1.0
+## What’s new in 1.1.1
 
-- Scroll over the timer icon to change minutes before starting, while running or while paused.
-- Click the weather icon and choose **Use My Location** for local conditions in °F. You can also search for a city. Weather data comes from [Open-Meteo](https://open-meteo.com/).
-- Drop files on **AirDrop** to choose a recipient. Dropping elsewhere keeps the files on the shelf.
-- Click the ChatGPT logo to sign in and get replies inside the island. Choose **Back** to return to music. [Eligible ChatGPT plans](https://developers.openai.com/siwc/token-sharing-open-source) and usage limits apply.
-- The collapsed music countdown now updates every second between player checks.
+- Album colors show through a lighter glass finish.
+- NotchIsland reads lyrics that Music makes available. Plain lyrics scroll manually while the island searches LRCLIB for synced lyrics. Searches also try simpler artist credits. Some Apple Music songs still have no accessible lyrics.
+- Old file drags no longer trigger AirDrop when you click a control. The shelf now waits briefly before opening on hover.
+
+- The plain Play icon sits at the bottom center when idle. Playback controls sit beside the title in Now Playing. ChatGPT has its own spot at the upper left.
+- The top right shows current conditions and °F. Click the location arrow to set up weather or the reading to refresh. Right-click for city search and other settings. Weather data comes from [Open-Meteo](https://open-meteo.com/).
+- The installer migrates the standalone executable to a Mac app bundle for Location Services. If you already selected **Use My Location**, macOS may ask for permission after the update.
+- Location and forecast requests now time out. A late permission response can still finish the update.
 
 This community build is ad-hoc signed and has no Apple notarization. macOS may block it. Review [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445) before deciding whether to proceed. Only approve a copy you trust.

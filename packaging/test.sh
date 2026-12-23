@@ -35,18 +35,27 @@ app="$work/NotchIsland Setup.app"
 codesign --verify --deep --strict "$app"
 contents="$app/Contents"
 script="$contents/Resources/install.sh"
-payload="$contents/Helpers/NotchIsland"
-bin="$HOME/Applications/NotchIsland"
+payload="$contents/Helpers/NotchIsland.app"
+player="$payload/Contents/MacOS/NotchIsland"
+installed="$HOME/Applications/NotchIsland.app"
+bin="$installed/Contents/MacOS/NotchIsland"
+legacy="$HOME/Applications/NotchIsland"
 job="$HOME/Library/LaunchAgents/com.local.notchisland.plist"
 test -x "$contents/MacOS/Setup"
 plutil -lint "$contents/Info.plist"
-for executable in "$payload" "$contents/MacOS/Setup"; do
+plutil -lint "$payload/Contents/Info.plist"
+for key in NSLocationUsageDescription NSLocationWhenInUseUsageDescription NSAppleEventsUsageDescription; do
+    test -n "$(plutil -extract "$key" raw -o - "$payload/Contents/Info.plist")"
+done
+for executable in "$player" "$contents/MacOS/Setup"; do
     lipo "$executable" -verify_arch arm64
     lipo "$executable" -verify_arch x86_64
 done
-"$payload" --check-preferences | grep -Eq "^(Music|Spotify)$"
+"$player" --check-preferences | grep -Eq "^(Music|Spotify)$"
 bash "$script" --prebuilt "$payload"
-cmp "$payload" "$bin"
+cmp "$player" "$bin"
+[[ -L "$legacy" && "$legacy" -ef "$bin" ]]
+codesign --verify --deep --strict "$installed"
 [[ -e "$HOME/active" ]]
 [[ "$(plutil -extract ProgramArguments.0 raw -o - "$job")" == "$bin" ]]
 if plutil -extract ProgramArguments.1 raw -o - "$job" >/dev/null 2>&1; then exit 1; fi
@@ -62,8 +71,30 @@ if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
 grep -q 'exited during startup' "$work/expected"
 [[ -e "$HOME/active" && "$(cat "$bin")" == 'previous version' ]]
 bash "$script" remove
-[[ ! -e "$HOME/active" && ! -e "$bin" && ! -e "$job" ]]
-echo 'user file' > "$bin"
+[[ ! -e "$HOME/active" && ! -e "$installed" && ! -e "$job" && ! -L "$legacy" ]]
+
+# A pre-1.1.1 job launched a single executable at the old path.
+printf '#!/bin/bash\nexit 0\n' > "$legacy"
+chmod +x "$legacy"
+plutil -create xml1 "$job"
+plutil -insert Label -string com.local.notchisland "$job"
+plutil -insert ProgramArguments -json '[]' "$job"
+plutil -insert ProgramArguments.0 -string "$legacy" "$job"
+touch "$HOME/active" "$HOME/fail-next"
 if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
-[[ "$(cat "$bin")" == 'user file' ]]
-echo "Passed setup, update, failed-start recovery, removal and collision checks."
+[[ -f "$legacy" && ! -L "$legacy" && ! -e "$installed" && -e "$HOME/active" ]]
+[[ "$(plutil -extract ProgramArguments.0 raw -o - "$job")" == "$legacy" ]]
+bash "$script" --prebuilt "$payload"
+[[ -L "$legacy" && "$legacy" -ef "$bin" && -e "$HOME/active" ]]
+[[ "$(plutil -extract ProgramArguments.0 raw -o - "$job")" == "$bin" ]]
+codesign --verify --deep --strict "$installed"
+bash "$script" remove
+[[ ! -e "$installed" && ! -L "$legacy" && ! -e "$job" ]]
+
+echo 'user file' > "$legacy"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+[[ "$(cat "$legacy")" == 'user file' ]]
+mv "$legacy" "$installed"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+[[ "$(cat "$installed")" == 'user file' ]]
+echo "Passed setup, migration, update, failed-start recovery, removal and collision checks."
