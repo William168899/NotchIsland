@@ -191,7 +191,19 @@ final class IslandWeather: ObservableObject {
     private var lookup: Task<Void, Never>?
     private var search: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
-    private var nextUpdate = Date.distantPast
+    private var refreshTimer: Timer?
+    private var nextUpdate = Date.distantPast {
+        didSet {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+            guard nextUpdate != .distantFuture else { return }
+            let timer = Timer(fire: nextUpdate, interval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+            refreshTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
     private var lastReading: Date?
     @Published private(set) var conditions: Conditions?
     @Published private(set) var phase = Phase.idle
@@ -271,6 +283,7 @@ final class IslandWeather: ObservableObject {
     }
 
     private func reset() {
+        nextUpdate = .distantFuture
         if automatic { location.stop() }
         lookup?.cancel()
         timeout?.cancel()
@@ -279,12 +292,12 @@ final class IslandWeather: ObservableObject {
         phase = .idle
     }
 
-    func refresh(force: Bool = false) {
-        if let lastReading, Date().timeIntervalSince(lastReading) >= 1800 {
+    func refresh(force: Bool = false, now: Date = Date()) {
+        if let lastReading, now.timeIntervalSince(lastReading) >= 3600 {
             self.lastReading = nil
             conditions = nil
         }
-        guard automatic || city != nil, !phase.busy, force || Date() >= nextUpdate else { return }
+        guard automatic || city != nil, !phase.busy, force || now >= nextUpdate else { return }
         nextUpdate = .distantFuture
         if apple { fetchApple(); return }
         if let city, !automatic { fetch(city.latitude, city.longitude); return }
@@ -343,7 +356,7 @@ final class IslandWeather: ObservableObject {
             location.stop()
             if location.authorization == .denied || location.authorization == .restricted { blocked() }
             else if location.authorization == .notDetermined { phase = .needsPermission }
-            else { phase = .locationFailed; nextUpdate = Date().addingTimeInterval(90) }
+            else { phase = .locationFailed; nextUpdate = Date().addingTimeInterval(300) }
         case .position(let value):
             guard phase == .locating, WeatherLocationEvent.isRecent(value) else { return }
             timeout?.cancel()
@@ -401,10 +414,10 @@ final class IslandWeather: ObservableObject {
                 self.conditions = reading
                 self.lastReading = Date()
                 self.phase = .idle
-                self.nextUpdate = Date().addingTimeInterval(900)
+                self.nextUpdate = Date().addingTimeInterval(1800)
             } else {
                 self.phase = .networkFailed
-                self.nextUpdate = .distantFuture
+                self.nextUpdate = Date().addingTimeInterval(300)
             }
         }
     }
@@ -432,11 +445,11 @@ final class IslandWeather: ObservableObject {
                 self.conditions = result.current
                 self.lastReading = Date()
                 self.phase = .idle
-                self.nextUpdate = Date().addingTimeInterval(900)
+                self.nextUpdate = Date().addingTimeInterval(1800)
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.phase = .networkFailed
-                self.nextUpdate = Date().addingTimeInterval(90)
+                self.nextUpdate = Date().addingTimeInterval(300)
             }
         }
     }

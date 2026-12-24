@@ -2,6 +2,7 @@
 // Build and register the local study reader: bash install.sh
 import SwiftUI
 import AppKit
+import CryptoKit
 import CoreAudio
 import AudioToolbox
 import IOKit.ps
@@ -46,8 +47,8 @@ func musicPlayerIsOpen() -> Bool {
 }
 
 // MARK: - Model
-struct LyricLine {
-    struct Cue {
+struct LyricLine: Equatable {
+    struct Cue: Equatable {
         let time: Double
         let text: String
     }
@@ -55,40 +56,150 @@ struct LyricLine {
     let text: String
     let cues: [Cue]
 
-    // Preserve supplied word times. Otherwise spread words across the vocal line.
-    func timed(until end: Double) -> LyricLine {
+    // Keep every supplied boundary. A single cue can contain a whole
+    // phrase, so estimate only the words inside that particular interval.
+    func timed(until end: Double, pace: Double? = nil) -> LyricLine {
         guard !text.isEmpty else { return self }
-        var result = cues
-        if result.isEmpty {
-            var words: [String] = []
-            var start = text.startIndex
-            for i in text.indices where text[i].isWhitespace {
-                let next = text.index(after: i)
-                words.append(String(text[start..<next]))
-                start = next
+        var groups: [Cue] = []
+        for cue in cues {
+            if let last = groups.last, last.time == cue.time, !cue.text.isEmpty {
+                groups[groups.count - 1] = Cue(time: last.time, text: last.text + cue.text)
+            } else {
+                groups.append(cue)
             }
-            if start < text.endIndex { words.append(String(text[start...])) }
-            if words.count == 1 && text.contains(where: { $0.unicodeScalars.contains { $0.properties.isIdeographic } }) {
-                words = text.map(String.init)
+        }
+        if groups.isEmpty { groups.append(Cue(time: time, text: text)) }
+        var result: [Cue] = []
+        for index in groups.indices {
+            let cue = groups[index]
+            let limit = index + 1 < groups.count ? groups[index + 1].time : end
+            let words = Self.tokens(cue.text)
+            guard words.count > 1, limit > cue.time else {
+                result.append(cue)
+                continue
             }
-            guard !words.isEmpty else { return self }
-            let weights = words.map { 1 + sqrt(Double($0.count)) }
+            // Allocate spare time to sustained vowels and phrase endings.
+            // Anchor every estimate to its own line so errors cannot accumulate.
+            let stretch = words.map { word -> Double in
+                // Repeated vowels, ellipses and dashes can mark a sustained note.
+                let token = word.trimmingCharacters(in: .whitespaces).lowercased()
+                var previous: Character?
+                var run = 0, longest = 0
+                for letter in token {
+                    run = letter == previous ? run + 1 : 1
+                    if "aeiouy".contains(letter) { longest = max(longest, run) }
+                    previous = letter
+                }
+                let trail = ["…", "...", "—", "~", "～"].contains { token.hasSuffix($0) }
+                return max(trail ? 1 : 0, Double(max(0, longest - 2)))
+            }
+            let weights = words.enumerated().map { index, word -> Double in
+                let token = word.trimmingCharacters(in: .whitespaces)
+                let vowels = token.lowercased().filter { "aeiouy".contains($0) }.count
+                let ending = index == words.count - 1 || token.last.map { ",.!?…".contains($0) } == true
+                return (1 + sqrt(Double(token.count)) + 0.25 * Double(vowels)) * (ending ? 1.45 : 1)
+            }
             let total = weights.reduce(0, +)
-            let span = min(max(0.01, end - time), max(1.2, total * 0.25))
+            let interval = limit - cue.time
+            // Silence and a sustained last syllable belong after the final onset.
+            // Use the song's denser lines to bound estimates, never explicit cues.
+            let marked = stretch.reduce(0, +)
+            var span = interval
+            if cues.isEmpty {
+                let count = Double(words.count)
+                let normal = pace.map { $0 * max(4, count) } ?? max(12, count * 2)
+                let budget = marked > 0 ? max(8, normal * 1.6) : normal
+                span = min(interval, budget)
+            }
+            let extra = marked > 0 ? max(0, span - total * 0.19) : 0
             var elapsed = 0.0
             for i in words.indices {
-                result.append(Cue(time: time + span * elapsed / total, text: words[i]))
-                elapsed += weights[i]
+                result.append(Cue(time: cue.time + elapsed, text: words[i]))
+                elapsed += (span - extra) * weights[i] / total
+                if marked > 0 { elapsed += extra * stretch[i] / marked }
             }
-            result.append(Cue(time: time + span, text: ""))
-        } else if let last = result.last, !last.text.isEmpty {
-            result.append(Cue(time: min(end, last.time + 1.2), text: ""))
+        }
+        if let last = result.last, !last.text.isEmpty {
+            result.append(Cue(time: max(end, last.time), text: ""))
         }
         return LyricLine(time: time, text: text, cues: result)
     }
 
+    fileprivate static func tokens(_ text: String) -> [String] {
+        var words: [String] = []
+        var start = text.startIndex
+        var hasWord = false
+        for i in text.indices where !text[i].isWhitespace {
+            if hasWord && text[text.index(before: i)].isWhitespace {
+                words.append(String(text[start..<i]))
+                start = i
+            }
+            hasWord = true
+        }
+        if start < text.endIndex { words.append(String(text[start...])) }
+        if words.count == 1 && text.contains(where: { $0.unicodeScalars.contains { $0.properties.isIdeographic } }) {
+            return text.map(String.init)
+        }
+        return words
+    }
+
     func activeCue(at position: Double) -> Int? {
         cues.lastIndex { $0.time <= position }
+    }
+}
+
+// Optional corrections use real playback seconds. Store times only, tied to
+// a particular recording and lyric revision so other versions stay untouched.
+struct LyricTiming {
+    let original: [LyricLine]
+    let key: String
+    private let preferences: UserDefaults
+    private(set) var saved: [Int: [Double]]
+
+    init(track: String, lines: [LyricLine], preferences: UserDefaults) {
+        original = lines
+        self.preferences = preferences
+        let revision = lines.map { "\($0.time)|\($0.text)" }.joined(separator: "\n")
+        let digest = SHA256.hash(data: Data((track + "\n" + revision).utf8))
+        key = "wordTimes." + Data(digest).base64EncodedString()
+        saved = preferences.data(forKey: key).flatMap {
+            try? JSONDecoder().decode([Int: [Double]].self, from: $0)
+        } ?? [:]
+    }
+
+    func corrected(_ index: Int, times: [Double]) -> LyricLine? {
+        guard original.indices.contains(index) else { return nil }
+        let line = original[index]
+        let words = LyricLine.tokens(line.text)
+        guard words.count > 1, times.count == words.count,
+              let end = line.cues.last?.time, times.allSatisfy({ $0 >= line.time && $0 < end }),
+              zip(times, times.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
+        var cues = zip(times, words).map { LyricLine.Cue(time: $0, text: $1) }
+        cues.append(.init(time: end, text: ""))
+        return LyricLine(time: line.time, text: line.text, cues: cues)
+    }
+
+    func restored() -> [LyricLine] {
+        var lines = original
+        for (index, times) in saved {
+            if let line = corrected(index, times: times) { lines[index] = line }
+        }
+        return lines
+    }
+
+    mutating func update(_ index: Int, times: [Double]?) -> LyricLine? {
+        guard original.indices.contains(index) else { return nil }
+        let line: LyricLine
+        if let times {
+            guard let edited = corrected(index, times: times) else { return nil }
+            line = edited
+        } else {
+            line = original[index]
+        }
+        saved[index] = times
+        if saved.isEmpty { preferences.removeObject(forKey: key) }
+        else if let data = try? JSONEncoder().encode(saved) { preferences.set(data, forKey: key) }
+        return line
     }
 }
 
@@ -171,6 +282,7 @@ struct Track {
     var pos: Double, dur: Double
     var key: String
     let sampledAt = Date()
+    var album = ""
     var resumeID = ""
     var musicLyrics = ""
     var artFetched = false
@@ -212,7 +324,50 @@ final class Model: ObservableObject {
     @Published var plainLyrics = ""
     @Published var lyricsStatus = ""
     private var lyricsKey = ""
+    private var timing: LyricTiming?
+    struct Take {
+        let index: Int
+        let words: [String]
+        var times: [Double]
+    }
+    @Published private(set) var take: Take?
+
+    private func setLyrics(_ lines: [LyricLine]) {
+        take = nil
+        timing = lines.isEmpty ? nil : LyricTiming(track: lyricsKey, lines: lines, preferences: MusicPlayer.preferences)
+        lyrics = timing?.restored() ?? []
+    }
+
+    func hasCorrection(_ index: Int) -> Bool { timing?.saved[index] != nil }
+
+    func resetTiming(_ index: Int) {
+        take = nil
+        if let original = timing?.update(index, times: nil) { lyrics[index] = original }
+    }
+
+    func cancelTaps() { take = nil }
+
+    func tapWord(at date: Date) {
+        let index = lineIndex(at: date)
+        guard playing, lyrics.indices.contains(index) else { return }
+        let line = lyrics[index]
+        let words = LyricLine.tokens(line.text)
+        guard words.count > 1 else { return }
+        let time = max(line.time, livePos(at: date))
+        guard let end = line.cues.last?.time, time < end else { return }
+        var times = take.flatMap { $0.index == index ? $0.times : nil } ?? []
+        if let previous = times.last, time <= previous { return }
+        times.append(time)
+        if times.count == words.count {
+            if let result = timing?.update(index, times: times) { lyrics[index] = result }
+            take = nil
+        } else {
+            take = Take(index: index, words: words, times: times)
+        }
+    }
+
     private var posStamp = Date()
+    private var seekGeneration = 0
 
     var hasTrack: Bool { !title.isEmpty }
     private var activeApp = ""
@@ -275,10 +430,15 @@ final class Model: ObservableObject {
     func readMusic() {
         if busy { return }
         busy = true
+        let generation = seekGeneration
         queue.async { [weak self] in
             guard let self = self else { return }
             let t = self.fetchTrack()
-            DispatchQueue.main.async { self.apply(t); self.busy = false }
+            DispatchQueue.main.async {
+                self.busy = false
+                if generation == self.seekGeneration { self.apply(t) }
+                else { self.readMusic() }
+            }
         }
     }
 
@@ -292,11 +452,15 @@ final class Model: ObservableObject {
                 tell application "Spotify"
                 set t to current track
                 set d to (ASCII character 31)
+                set albumName to ""
+                try
+                    set albumName to album of t as text
+                end try
                 set trackIdentifier to ""
                 try
                     set trackIdentifier to id of t as text
                 end try
-                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t / 1000) as integer) & d & (artwork url of t) & d & trackIdentifier
+                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t / 1000) as integer) & d & (artwork url of t) & d & trackIdentifier & d & albumName
                 end tell
                 """
             } else {
@@ -304,11 +468,15 @@ final class Model: ObservableObject {
                 tell application "Music"
                 set t to current track
                 set d to (ASCII character 31)
+                set albumName to ""
+                try
+                    set albumName to album of t as text
+                end try
                 set trackIdentifier to ""
                 try
                     set trackIdentifier to persistent ID of t as text
                 end try
-                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t) as integer) & d & "" & d & trackIdentifier
+                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t) as integer) & d & "" & d & trackIdentifier & d & albumName
                 end tell
                 """
             }
@@ -319,6 +487,8 @@ final class Model: ObservableObject {
             var t = Track(app: name, title: p[0], artist: p[1], playing: p[2] == "playing",
                           pos: (Double(p[3]) ?? 0) / 100, dur: Double(p[4]) ?? 0, key: "\(name)|\(p[0])|\(p[1])")
             if p.count > 6 { t.resumeID = p[6] }
+            if p.count > 7 { t.album = p[7] }
+            t.key += "|\(t.album)|\(Int(t.dur))"
             candidates.append((t, p.count > 5 ? p[5] : ""))
         }
         // Live playback wins. Prefer the default when both apps are paused.
@@ -376,7 +546,7 @@ final class Model: ObservableObject {
             clock.stop()
             title = ""; artist = ""; playing = false; pos = 0; dur = 0; art = nil; activeApp = ""
             lyricsTask?.cancel()
-            plainLyrics = ""; lyrics = []; lyricsStatus = ""; lyricsKey = ""
+            plainLyrics = ""; setLyrics([]); lyricsStatus = ""; lyricsKey = ""
             return
         }
         if !startingPlayer { MusicPlayer(rawValue: t.app)?.remember(t) }
@@ -389,19 +559,54 @@ final class Model: ObservableObject {
             lyricsTask?.cancel()
             let timed = t.musicLyrics.isEmpty ? [] : Model.parseLRC(t.musicLyrics, duration: t.dur)
             if timed.contains(where: { !$0.text.isEmpty }) {
-                lyrics = timed
+                setLyrics(timed)
                 plainLyrics = ""
                 lyricsStatus = ""
             } else {
-                lyrics = []
+                setLyrics([])
                 plainLyrics = t.musicLyrics
-                fetchLyrics(title: t.title, artist: t.artist, dur: t.dur, key: t.key)
+                fetchLyrics(title: t.title, artist: t.artist, album: t.album, dur: t.dur, key: t.key)
             }
         }
         if t.artFetched {
             art = t.art
             tint = t.art.map(averageColor) ?? .gray
         }
+    }
+
+    // Some album entries omit breaks. Insert a silent marker only when multiple
+    // same-length versions agree on the surrounding lines and the break.
+    static func includeBreaks(_ lines: [LyricLine], alternatives: [[String: Any]], duration: Double) -> [LyricLine] {
+        let gaps = lines.indices.dropLast().filter { i in
+            !lines[i].text.isEmpty && !lines[i+1].text.isEmpty && lines[i+1].time - lines[i].time > 15
+        }
+        guard !gaps.isEmpty else { return lines }
+        var votes: [Int: [Double]] = [:]
+        var seen = Set<String>()
+        for row in alternatives {
+            guard let length = row["duration"] as? Double, abs(length - duration) <= 2,
+                  let raw = row["syncedLyrics"] as? String, seen.insert(raw).inserted else { continue }
+            let other = parseLRC(raw, duration: duration)
+            for i in gaps {
+                guard let j = other.firstIndex(where: { abs($0.time - lines[i].time) < 0.7 && !$0.text.isEmpty }),
+                      j + 2 < other.count, other[j+1].text.isEmpty,
+                      abs(other[j+2].time - lines[i+1].time) < 0.7, !other[j+2].text.isEmpty,
+                      let last = lines[i].cues.dropLast().last, other[j+1].time > last.time,
+                      other[j+1].time < lines[i+1].time - 2 else { continue }
+                votes[i, default: []].append(other[j+1].time)
+            }
+        }
+        var result = lines
+        for i in gaps.reversed() {
+            guard let starts = votes[i]?.sorted(), starts.count >= 2 else { continue }
+            let median = starts[starts.count / 2]
+            guard starts.filter({ abs($0 - median) < 0.6 }).count > starts.count / 2 else { continue }
+            let line = lines[i]
+            let cues = Array(line.cues.dropLast()) + [LyricLine.Cue(time: median, text: "")]
+            result[i] = LyricLine(time: line.time, text: line.text, cues: cues)
+            result.insert(LyricLine(time: median, text: "", cues: []), at: i + 1)
+        }
+        return result
     }
 
     // Lyrics come from LRCLIB (free community database, no account needed).
@@ -424,7 +629,27 @@ final class Model: ObservableObject {
         return queries
     }
 
-    private func fetchLyrics(title: String, artist: String, dur: Double, key: String) {
+    static func rankedLyrics(_ rows: [[String: Any]], title: String, artist: String,
+                             album: String, duration: Double) -> [[String: Any]] {
+        func matches(_ field: Any?, _ expected: String) -> Bool {
+            guard !expected.isEmpty, let value = field as? String else { return false }
+            return value.localizedCaseInsensitiveCompare(expected) == .orderedSame
+        }
+        func rank(_ row: [String: Any]) -> (Int, Int, Int, Int, Double) {
+            let gap = abs((row["duration"] as? Double ?? 0) - duration)
+            let exact = matches(row["trackName"], title) && matches(row["artistName"], artist)
+            let sameAlbum = matches(row["albumName"], album)
+            let words = (row["syncedLyrics"] as? String)?.range(
+                of: #"<\d+:\d+(?:\.\d+)?>[^<>\n]+<\d+:\d+(?:\.\d+)?>[^<>\s]"#,
+                options: .regularExpression) != nil
+            // A near duration alone cannot distinguish an album from a compilation.
+            return (gap <= 2 ? 0 : 1, gap <= 2 && exact ? 0 : 1,
+                    gap <= 2 && words ? 0 : 1, gap <= 2 && sameAlbum ? 0 : 1, gap)
+        }
+        return rows.map { (rank($0), $0) }.sorted { $0.0 < $1.0 }.map { $0.1 }
+    }
+
+    private func fetchLyrics(title: String, artist: String, album: String, dur: Double, key: String) {
         lyricsTask?.cancel()
         lyricsStatus = "Searching lyrics…"
         lyricsTask = Task { @MainActor [weak self] in
@@ -442,19 +667,17 @@ final class Model: ObservableObject {
                     guard (response as? HTTPURLResponse)?.statusCode == 200,
                           let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
                     else { failed = true; continue }
-                    func gap(_ row: [String: Any]) -> Double { abs((row["duration"] as? Double ?? 0) - dur) }
-                    let sorted = rows.sorted { a,b in
-                        if gap(a) != gap(b) { return gap(a) < gap(b) }
-                        func timed(_ row: [String: Any]) -> Bool {
-                            (row["syncedLyrics"] as? String)?.range(of: #"<\d+:\d+"#, options: .regularExpression) != nil
-                        }
-                        return timed(a) && !timed(b)
-                    }
+                    let sorted = Model.rankedLyrics(rows, title: title, artist: artist, album: album, duration: dur)
                     for row in sorted {
                         guard let source = row["syncedLyrics"] as? String else { continue }
                         let lines = Model.parseLRC(source, duration: dur)
                         guard lines.contains(where: { !$0.text.isEmpty }) else { continue }
-                        self.lyrics = lines
+                        let matched = !source.contains("<") && lines.count > 1
+                            ? await Task.detached(priority: .userInitiated) {
+                                Model.includeBreaks(lines, alternatives: sorted, duration: dur)
+                            }.value : lines
+                        guard !Task.isCancelled, self.lyricsKey == key, self.lyrics.isEmpty else { return }
+                        self.setLyrics(matched)
                         self.lyricsStatus = ""
                         return
                     }
@@ -503,9 +726,40 @@ final class Model: ObservableObject {
             LyricLine(time: line.time - offset, text: line.text,
                       cues: line.cues.map { .init(time: $0.time - offset, text: $0.text) })
         }.sorted { $0.time < $1.time }
-        return lines.indices.map { i in
+        func interval(_ i: Int) -> Double {
             let end = i + 1 < lines.count ? lines[i + 1].time : duration
-            return lines[i].timed(until: end > lines[i].time ? end : lines[i].time + 4)
+            return end > lines[i].time ? end - lines[i].time : 4
+        }
+        // A lower quartile resists pauses, intros, long notes and instrumental breaks.
+        let rates = lines.indices.compactMap { i -> Double? in
+            let count = LyricLine.tokens(lines[i].text).count
+            guard count >= 4, interval(i) > 0.5 else { return nil }
+            return interval(i) / Double(count)
+        }.sorted()
+        let pace = rates.count >= 4 ? min(0.95, max(0.22, rates[(rates.count - 1) / 4] * 0.9)) : nil
+        // Only use unmodified source cues as examples. Never copy estimates.
+        let examples = Dictionary(grouping: lines.indices.filter { i in
+            let line = lines[i]
+            let onsets = line.cues.filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
+            return onsets.count >= 2 && onsets.first!.time >= line.time
+                && onsets.last!.time < line.time + interval(i)
+                && zip(onsets, onsets.dropFirst()).allSatisfy { $0.time < $1.time }
+        }, by: { lines[$0].text })
+        return lines.indices.map { i in
+            let line = lines[i]
+            let span = interval(i)
+            let end = line.time + span
+            if line.cues.isEmpty, let matches = examples[line.text],
+               let j = matches.min(by: { abs(interval($0) - span) < abs(interval($1) - span) }),
+               abs(interval(j) - span) <= span * 0.08 {
+                let source = lines[j]
+                let scale = span / interval(j)
+                let cues = source.cues.map {
+                    LyricLine.Cue(time: line.time + ($0.time - source.time) * scale, text: $0.text)
+                }
+                return LyricLine(time: line.time, text: line.text, cues: cues).timed(until: end)
+            }
+            return line.timed(until: end, pace: pace)
         }
     }
 
@@ -518,7 +772,7 @@ final class Model: ObservableObject {
                   let source = try? String(contentsOf: url, encoding: .utf8) else { return }
             let lines = Model.parseLRC(source, duration: self.dur)
             guard !lines.isEmpty else { NSSound.beep(); return }
-            self.lyrics = lines
+            self.setLyrics(lines)
         }
     }
 
@@ -530,6 +784,8 @@ final class Model: ObservableObject {
         guard dur > 0, !activeApp.isEmpty else { return }
         let target = max(0, min(seconds, dur))
         let app = activeApp
+        take = nil
+        seekGeneration += 1
         pos = target
         posStamp = Date()
         clock.sync(remaining: dur - target, at: posStamp, playing: playing, force: true)
@@ -543,15 +799,23 @@ final class Model: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.readMusic() }
     }
 
-    // Give the highlight a small head start without moving playback or seek targets.
+    // A constant display lead keeps words and scrolling together without drift.
+    static func lyricTime(_ elapsed: Double, playing: Bool) -> Double {
+        elapsed + (playing ? 0.25 : 0)
+    }
+
     func lyricPosition(at date: Date) -> Double {
-        let position = livePos(at: date)
-        return playing ? min(dur, position + 0.10) : position
+        min(dur, Self.lyricTime(livePos(at: date), playing: playing))
     }
 
     func lineIndex(at date: Date) -> Int {
-        let p = lyricPosition(at: date)
-        return lyrics.lastIndex(where: { $0.time <= p }) ?? -1
+        let position = lyricPosition(at: date)
+        var low = 0, high = lyrics.count
+        while low < high {
+            let mid = (low + high) / 2
+            if lyrics[mid].time <= position { low = mid + 1 } else { high = mid }
+        }
+        return low - 1
     }
 
     private func resumeDefault() {
@@ -688,29 +952,17 @@ struct EQ: View {
     }
 }
 
-struct KaraokeText: View {
+struct KaraokeText: View, Equatable {
     let line: LyricLine
-    let position: Double
+    let active: Int?
 
-    private var highlighted: AttributedString {
-        let active = line.activeCue(at: position)
+    // The sung prefix stays bright until the scroller switches lines.
+    var highlighted: AttributedString {
         var result = AttributedString()
-        for (index, cue) in line.cues.enumerated() {
-            if index == active, index + 1 < line.cues.count {
-                let span = max(0.01, line.cues[index + 1].time - cue.time)
-                let progress = min(1, max(0, (position - cue.time) / span))
-                let count = Double(cue.text.trimmingCharacters(in: .whitespaces).count)
-                for (offset, character) in cue.text.enumerated() {
-                    let fill = min(1, max(0, progress * count - Double(offset)))
-                    var letter = AttributedString(String(character))
-                    letter.foregroundColor = Color.white.opacity(0.58 + 0.42 * fill)
-                    result.append(letter)
-                }
-            } else {
-                var part = AttributedString(cue.text)
-                part.foregroundColor = Color.white.opacity(index < (active ?? -1) ? 1 : 0.36)
-                result.append(part)
-            }
+        for (index, cue) in line.cues.enumerated() where !cue.text.isEmpty {
+            var part = AttributedString(cue.text)
+            part.foregroundColor = Color.white.opacity(index <= (active ?? -1) ? 1 : 0.36)
+            result.append(part)
         }
         return result
     }
@@ -816,7 +1068,13 @@ private struct LyricScroller: View {
                     } else { Color.white }
                 }
                 .overlay(alignment: .bottom) {
-                    if full && mode != .following {
+                    if full, let take = m.take, take.index == active {
+                        Text("Tap T on “\(take.words[take.times.count].trimmingCharacters(in: .whitespaces))”  ·  \(take.times.count)/\(take.words.count)  ·  Esc to cancel")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 16).padding(.vertical, 9)
+                            .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+                            .allowsHitTesting(false)
+                    } else if full && mode != .following {
                         Button { mode = .following } label: {
                             Label("Follow lyrics", systemImage: "waveform")
                                 .font(.system(size: 14, weight: .semibold))
@@ -843,7 +1101,7 @@ private struct LyricScroller: View {
                 }
                 .onChange(of: mode == .following ? max(0, active) : nil) { _, target in
                     guard let target else { return }
-                    withAnimation(reduceMotion ? nil : .spring(response: full ? 0.55 : 0.35, dampingFraction: 0.88)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: full ? 0.34 : 0.22, dampingFraction: 0.93)) {
                         proxy.scrollTo(target, anchor: anchor)
                     }
                 }
@@ -859,6 +1117,12 @@ private struct LyricScroller: View {
                     active = index
                 }
             }
+        }
+        .onChange(of: active) { _, index in
+            if full, let take = m.take, take.index != index { m.cancelTaps() }
+        }
+        .onChange(of: m.take?.index) { _, index in
+            if full && index != nil { mode = .following }
         }
         .task(id: mode) {
             guard mode == .reading else { return }
@@ -876,9 +1140,14 @@ private struct LyricScroller: View {
             mode = .following
         } label: {
             Group {
-                if i == active {
+                if let take = m.take, take.index == i {
+                    let sung = Text(verbatim: take.words.prefix(take.times.count).joined()).foregroundColor(.white)
+                    let remaining = Text(verbatim: take.words.dropFirst(take.times.count).joined()).foregroundColor(.white.opacity(0.36))
+                    Text("\(sung)\(remaining)")
+                } else if i == active {
                     TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !m.playing)) { tl in
-                        KaraokeText(line: lyric, position: m.lyricPosition(at: tl.date))
+                        KaraokeText(line: lyric, active: lyric.activeCue(at: m.lyricPosition(at: tl.date)))
+                            .equatable()
                     }
                 } else {
                     Text(text)
@@ -907,7 +1176,14 @@ private struct LyricScroller: View {
                 if inside { hovered = i } else if hovered == i { hovered = nil }
             }
         }
-        .help(full ? "Play from " + fmt(Int(lyric.time)) : "Play from this lyric")
+        .contextMenu {
+            if m.hasCorrection(i) {
+                Button("Reset Word Timing") { m.resetTiming(i) }
+            } else if full {
+                Text("Tap T on each word as it starts to save timing.")
+            }
+        }
+        .help(full ? "Play from " + fmt(Int(lyric.time)) + " · Tap T on each word to save timing" : "Play from this lyric")
         .accessibilityLabel("Play from lyric: " + text)
     }
 }
@@ -1428,7 +1704,9 @@ struct IslandView: View {
             m.onPageChange?(page)
         }
         .onAppear { weather.start() }
-        .onChange(of: m.now) { _, _ in weather.refresh() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            weather.refresh()
+        }
         .onChange(of: m.expanded) { _, expanded in
             if !expanded {
                 timer.hovered = false
@@ -1614,12 +1892,6 @@ struct IslandView: View {
                     HStack(spacing: 5) {
                         if m.musicAppOpen {
                             fullScreenButton
-                            ViewThatFits(in: .horizontal) {
-                                clockLabel.fixedSize()
-                                Text(m.now, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
-                                    .foregroundStyle(.white.opacity(0.76))
-                                    .minimumScaleFactor(0.8)
-                            }
                         }
                         WeatherBadge(weather: weather) { m.page = .weather }
                             .layoutPriority(1)
@@ -1721,7 +1993,7 @@ struct IslandView: View {
         } else if headphones.name != nil && !m.musicAppOpen {
             headphoneStatus
         } else {
-            Text(m.now, format: .dateTime.month(.abbreviated).day())
+            Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white.opacity(0.75))
                 .lineLimit(1).minimumScaleFactor(0.78)
@@ -1733,7 +2005,17 @@ struct IslandView: View {
         // Variable-width labels and the file shelf must not move idle Play.
         ZStack {
             HStack(spacing: 0) {
-                if !m.musicAppOpen { clockLabel }
+                if !m.musicAppOpen {
+                    VStack(spacing: 0) {
+                        if !m.shelf.isEmpty || headphones.name != nil {
+                            Text(m.now, format: .dateTime.weekday(.wide))
+                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.7))
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                        }
+                        clockLabel
+                    }
+                }
                 Spacer(minLength: 0)
                 if !m.musicAppOpen || !m.shelf.isEmpty { trailingShortcut }
             }
@@ -2513,7 +2795,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.model.page != .home, event.window === self.panel else { return event }
+            guard let self else { return event }
+            if let window = self.fullWindow, event.window === window, self.model.page == .home {
+                if event.keyCode == 53, self.model.take != nil {
+                    self.model.cancelTaps()
+                    return nil
+                }
+                if event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+                   event.charactersIgnoringModifiers?.lowercased() == "t" {
+                    if !event.isARepeat { self.model.tapWord(at: Date()) }
+                    return nil
+                }
+            }
+            guard self.model.page != .home, event.window === self.panel else { return event }
             if event.keyCode == 53 { self.model.page = .home; return nil }
             if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                let editor = self.panel.firstResponder as? NSTextView {
@@ -2680,6 +2974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func closeFull() {
         guard let w = fullWindow, !closingLyrics else { return }
         closingLyrics = true
+        model.cancelTaps()
         setOpen(false)
         let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.0 : 0.22
         NSAnimationContext.runAnimationGroup { ctx in

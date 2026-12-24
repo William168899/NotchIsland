@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import CoreLocation
 import Combine
 
@@ -11,6 +12,69 @@ import Combine
         precondition(apple?.degrees == "50°F" && apple?.symbol == "cloud.moon.fill")
         precondition(IslandWeather.appleReading("−4°F, Snow", hour: 13)?.degrees == "-4°F")
         precondition(IslandWeather.appleReading("Unavailable", hour: 12) == nil)
+        let held = Model.parseLRC("[00:01]<00:01>alpha <00:05.50>beta\n[00:09]gamma", duration: 12)[0]
+        precondition(held.activeCue(at: 5.499) == 0 && held.activeCue(at: 5.5) == 1)
+        precondition(held.activeCue(at: 8.99) == 1 && held.cues.last?.time == 9)
+        precondition(held.activeCue(at: 2) == 0)
+        precondition(held.activeCue(at: Model.lyricTime(5.249, playing: true)) == 0)
+        precondition(held.activeCue(at: Model.lyricTime(5.25, playing: true)) == 1)
+        precondition(held.activeCue(at: Model.lyricTime(5.25, playing: false)) == 0)
+        precondition(Model.lyricTime(240, playing: true) == 240.25)
+        let stop = Model.parseLRC("[00:00]<00:00>sample<00:02.25>", duration: 9)[0]
+        precondition(stop.cues.last?.time == 2.25 && stop.activeCue(at: 2.26) == 1)
+        let estimated = Model.parseLRC("[00:00]one two\n[00:08]three", duration: 10)
+        precondition(estimated[0].cues.last?.time == 8 && estimated[1].cues.first?.time == 8)
+        let phrase = Model.parseLRC("[00:00]<00:01>one  two <00:05>three<00:08>", duration: 10)[0]
+        precondition(phrase.cues.count == 4 && phrase.cues[2].time == 5)
+        precondition(phrase.cues[1].time > 1 && phrase.cues[1].time < 5)
+        func bright(_ line: LyricLine, _ position: Double) -> String {
+            let value = KaraokeText(line: line, active: line.activeCue(at: position)).highlighted
+            precondition(String(value.characters) == line.text)
+            return value.runs.filter { $0.foregroundColor == Color.white.opacity(1) }
+                .map { String(value[$0.range].characters) }.joined().trimmingCharacters(in: .whitespaces)
+        }
+        precondition(bright(phrase, 0.9).isEmpty)
+        precondition(bright(phrase, 1) == "one")
+        precondition(bright(phrase, 4.99) == "one  two")
+        precondition(bright(phrase, 5) == "one  two three")
+        precondition(bright(phrase, 8) == phrase.text)
+        precondition(bright(phrase, 1) == "one")
+        precondition(bright(held, 5.499) == "alpha" && bright(held, 5.5) == "alpha beta")
+        precondition(bright(estimated[0], 0) == "one" && bright(estimated[0], 7) == "one two")
+        let repeats = Model.parseLRC("[00:00]<00:00>alpha <00:05>beta\n[00:06]alpha beta\n[00:12]alpha beta", duration: 14)
+        precondition(bright(repeats[1], 10.99) == "alpha")
+        precondition(bright(repeats[1], 11) == "alpha beta")
+        precondition(repeats[2].cues[1].time < 14)
+        let sustained = Model.parseLRC("[00:00]one twooo three\n[00:07]next", duration: 12)
+        precondition(bright(sustained[0], 5) == "one twooo")
+        let short = Model.parseLRC("[00:00]one two three", duration: 10)[0]
+        let long = Model.parseLRC("[00:00]one two three", duration: 11)[0]
+        precondition(long.cues[2].time > short.cues[2].time)
+        let albumRows: [[String: Any]] = [
+            ["trackName":"Example","artistName":"Sample","albumName":"Compilation","duration":227.0],
+            ["trackName":"Example","artistName":"Sample","albumName":"Album","duration":110.0],
+            ["trackName":"Example","artistName":"Sample","albumName":"Album","duration":227.0]
+        ]
+        let match = Model.rankedLyrics(albumRows, title:"Example", artist:"Sample", album:"Album", duration:227)
+        precondition(match.first?["albumName"] as? String == "Album" && match.first?["duration"] as? Double == 227)
+        let slow = Model.parseLRC("[00:00]a b c d\n[00:04]e f g h\n[00:08]i j k l\n[00:12]m n o p\n[00:16]a b c\n[00:49]d", duration: 55)
+        precondition(slow[4].cues[2].time < 20)
+        let breaks: [[String: Any]] = [23.0,23.1].map { ["duration":55.0,"syncedLyrics":"[00:16]a b c\n[00:\($0)]\n[00:49]d"] }
+        let merged = Model.includeBreaks(slow, alternatives: breaks, duration: 55)
+        precondition(merged.count == slow.count + 1 && merged[5].text.isEmpty && merged[6].time == 49)
+        precondition(Model.includeBreaks(slow, alternatives:[breaks[0]], duration:55) == slow)
+        let suite = "NotchTests." + UUID().uuidString
+        let prefs = UserDefaults(suiteName:suite)!
+        defer { prefs.removePersistentDomain(forName:suite) }
+        func corrections(_ track: String) -> LyricTiming { LyricTiming(track:track, lines:[phrase], preferences:prefs) }
+        var edits = corrections("test")
+        precondition(edits.update(0, times:[1,2]) == nil && edits.update(0, times:[1,3,2]) == nil)
+        precondition(edits.update(0, times:[1,1.5,6]) != nil)
+        let replay = corrections("test").restored()[0]
+        precondition(bright(replay, 5.99) == "one  two" && bright(replay, 6) == phrase.text)
+        precondition(corrections("different").restored()[0] == phrase)
+        precondition(edits.update(0,times:nil) == phrase && corrections("test").restored()[0] == phrase)
+        print("Passed album selection, long notes, instrumental breaks, saved word timing and reset.")
         let queries = Model.lyricQueries(title: "Song (feat. Guest)", artist: "Artist & Guest")
         precondition(queries.first?.first?.value == "Song (feat. Guest)")
         precondition(queries.last?.first?.value == "Artist Song")
@@ -296,12 +360,17 @@ private final class TestForecast: URLProtocol {
     precondition(!source.observing)
     waitFor(.idle)
     precondition(weather.conditions?.degrees == "32°F" && weather.conditions?.symbol == "cloud.snow.fill")
-    weather.refresh()
+    weather.refresh(now: Date().addingTimeInterval(1795))
     precondition(source.fixes == 2)
-    weather.refresh(force: true)
+    weather.refresh(now: Date().addingTimeInterval(1801))
+    precondition(source.fixes == 3 && weather.conditions != nil)
     source.onEvent?(.position(CLLocation(latitude: 0, longitude: 0)))
     waitFor(.networkFailed)
     precondition(weather.conditions?.degrees == "32°F")
+    weather.refresh(now: Date().addingTimeInterval(295))
+    precondition(source.fixes == 3)
+    weather.refresh(now: Date().addingTimeInterval(301))
+    precondition(source.fixes == 4)
     source.authorization = .denied
     source.onEvent?(.permissionChanged)
     precondition(weather.phase == .blocked && weather.conditions == nil)

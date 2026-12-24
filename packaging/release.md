@@ -8,10 +8,11 @@ For Apple silicon and Intel Macs running macOS 15 or later. No Terminal or devel
 
 The installer starts NotchIsland now and at login for your account. Reopen Setup to update or uninstall. Restarting clears timers, temporary shelf entries and the open island chat.
 
-## What’s new in 1.1.2
+## What’s new in 1.1.3
 
-- The glass catches light as your pointer moves. Album art and playback controls have more depth without moving any controls.
-- To use Apple Weather, create a shortcut named **NotchIsland Weather** with one **Get Current Weather** action at **Current Location**. Run it once, then right-click the weather badge and select **Use Apple Weather via Shortcuts**. Check the shortcut first because it runs about every 15 minutes. English condition names are supported.
-- Open-Meteo remains available for city searches and as the default for Macs without the shortcut. Right-click the badge to open Apple’s Weather app.
+- Lyrics highlight cumulatively and scroll a quarter second ahead during playback. Album matching and improved timing estimates help with long notes and instrumental breaks. Songs without word timestamps still use estimates.
+- To correct a line in full-screen lyrics, tap **T** as each word starts. Finishing the line saves those timings on this Mac. Press **Escape** to cancel or right-click a corrected line to reset it.
+- The idle view shows the weekday. Now Playing keeps the song countdown and removes the clock.
+- Weather refreshes every 30 minutes, retries failed updates after five minutes and checks for overdue readings when your Mac wakes.
 
 This community build is ad-hoc signed and has no Apple notarization. macOS may block it. Review [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445) before deciding whether to proceed. Only approve a copy you trust.
