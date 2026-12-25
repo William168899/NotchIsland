@@ -147,7 +147,7 @@ final class IslandWeather: ObservableObject {
         var label: String { [name, admin1, country].compactMap { $0 }.joined(separator: ", ") }
     }
 
-    struct Conditions: Decodable {
+    struct Conditions: Codable {
         let temperature_2m: Double
         let weather_code: Int
         let is_day: Int
@@ -204,7 +204,40 @@ final class IslandWeather: ObservableObject {
             RunLoop.main.add(timer, forMode: .common)
         }
     }
+    private struct CachedReading: Codable {
+        let date: Date
+        let conditions: Conditions
+    }
     private var lastReading: Date?
+    private let shortcut: () async throws -> String
+    private var shortcutFailures = 0
+    private var shortcutError: ShortcutFailure?
+    private enum ShortcutFailure: Error {
+        case unavailable, timedOut, unreadable
+
+        var message: String {
+            switch self {
+            case .unavailable: return "Check NotchIsland Weather in Shortcuts and its location permission."
+            case .timedOut: return "Apple Weather took too long to respond."
+            case .unreadable: return "The shortcut returned an unreadable temperature."
+            }
+        }
+    }
+
+    var showingLastReading: Bool {
+        apple && conditions != nil && (shortcutError != nil || phase == .updating)
+    }
+
+    private func remember(_ value: Conditions) {
+        let now = Date()
+        conditions = value
+        lastReading = now
+        if apple {
+            let snapshot = CachedReading(date: now, conditions: value)
+            prefs.set(try? JSONEncoder().encode(snapshot), forKey: "weather.appleReading")
+        }
+    }
+
     @Published private(set) var conditions: Conditions?
     @Published private(set) var phase = Phase.idle
     @Published private(set) var matches: [City] = []
@@ -215,9 +248,11 @@ final class IslandWeather: ObservableObject {
     @Published private(set) var automatic = false
 
     init(prefs: UserDefaults = MusicPlayer.preferences, location: WeatherLocationSource? = nil,
-         session: URLSession? = nil, locationTimeout: Duration = .seconds(10), promptTimeout: Duration = .seconds(18)) {
+         session: URLSession? = nil, locationTimeout: Duration = .seconds(10), promptTimeout: Duration = .seconds(18),
+         shortcut: @escaping () async throws -> String = IslandWeather.readShortcut) {
         self.prefs = prefs
         self.location = location ?? MacWeatherLocation()
+        self.shortcut = shortcut
         self.locationTimeout = locationTimeout
         self.promptTimeout = promptTimeout
         let config = URLSessionConfiguration.ephemeral
@@ -227,6 +262,15 @@ final class IslandWeather: ObservableObject {
         self.session = session ?? URLSession(configuration: config)
         automatic = prefs.bool(forKey: "weather.current")
         apple = automatic && prefs.bool(forKey: "weather.apple")
+        if apple, let data = prefs.data(forKey: "weather.appleReading"),
+           let cached = try? JSONDecoder().decode(CachedReading.self, from: data),
+           (-200...200).contains(cached.conditions.temperature_2m),
+           (0..<7200).contains(Date().timeIntervalSince(cached.date)) {
+            conditions = cached.conditions
+            lastReading = cached.date
+        } else {
+            prefs.removeObject(forKey: "weather.appleReading")
+        }
         if !automatic, let data = prefs.data(forKey: "weather.city") {
             city = try? JSONDecoder().decode(City.self, from: data)
         }
@@ -243,7 +287,11 @@ final class IslandWeather: ObservableObject {
         case .updating: return "Updating weather…"
         case .blocked: return "Allow NotchIsland in Location Services or choose a city."
         case .locationFailed: return "Couldn’t find your location. Check Wi-Fi and try again."
-        case .networkFailed: return apple ? "Check the NotchIsland Weather shortcut and retry." : "Couldn’t update weather. Check your connection and retry."
+        case .networkFailed:
+            if apple, conditions != nil, let lastReading {
+                return "Last Apple Weather reading at " + lastReading.formatted(date: .omitted, time: .shortened) + ". Retrying automatically."
+            }
+            return shortcutError?.message ?? "Couldn’t update weather. Retrying automatically."
         }
     }
     var contentHeight: CGFloat {
@@ -261,6 +309,10 @@ final class IslandWeather: ObservableObject {
     }
 
     func select(_ place: City?, useApple: Bool = false) {
+        if place == nil, useApple, apple {
+            refresh(force: true)
+            return
+        }
         reset()
         apple = useApple && place == nil
         prefs.set(apple, forKey: "weather.apple")
@@ -283,6 +335,9 @@ final class IslandWeather: ObservableObject {
     }
 
     private func reset() {
+        prefs.removeObject(forKey: "weather.appleReading")
+        shortcutError = nil
+        shortcutFailures = 0
         nextUpdate = .distantFuture
         if automatic { location.stop() }
         lookup?.cancel()
@@ -293,9 +348,10 @@ final class IslandWeather: ObservableObject {
     }
 
     func refresh(force: Bool = false, now: Date = Date()) {
-        if let lastReading, now.timeIntervalSince(lastReading) >= 3600 {
+        if let lastReading, now.timeIntervalSince(lastReading) >= (apple ? 7200 : 3600) {
             self.lastReading = nil
             conditions = nil
+            prefs.removeObject(forKey: "weather.appleReading")
         }
         guard automatic || city != nil, !phase.busy, force || now >= nextUpdate else { return }
         nextUpdate = .distantFuture
@@ -310,6 +366,10 @@ final class IslandWeather: ObservableObject {
             location.askPermission()
         default: blocked()
         }
+    }
+
+    func resume() {
+        refresh(force: phase == .networkFailed || phase == .locationFailed)
     }
 
     private func blocked() {
@@ -370,8 +430,9 @@ final class IslandWeather: ObservableObject {
 
     // Run only after explicit selection. No coordinates are passed to Shortcuts.
     static func appleReading(_ raw: String, hour: Int) -> Conditions? {
-        let text = raw.lowercased().replacingOccurrences(of: "−", with: "-")
-        guard let match = text.firstMatch(of: #/(-?[0-9]+(?:[.,][0-9]+)?)\s*°\s*([fc])?/#),
+        let text = raw.precomposedStringWithCompatibilityMapping.lowercased()
+            .replacingOccurrences(of: "−", with: "-")
+        guard let match = text.firstMatch(of: #/(-?[0-9]+(?:[.,][0-9]+)?)\s*°(?:\s*([fc])\b)?/#),
               let temp = Double(match.1.replacingOccurrences(of: ",", with: ".")) else { return nil }
         let celsius = match.2.map { $0 == "c" } ?? (Locale.current.measurementSystem != .us)
         let degrees = celsius ? temp * 1.8 + 32 : temp
@@ -385,39 +446,51 @@ final class IslandWeather: ObservableObject {
         return Conditions(temperature_2m: degrees, weather_code: code, is_day: (6..<18).contains(hour) ? 1 : 0)
     }
 
-    private nonisolated static func readShortcut() -> String? {
+    private nonisolated static func readShortcut() async throws -> String {
+        try Task.checkCancellation()
         let task = Process()
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
-        defer { try? FileManager.default.removeItem(at: file) }
         task.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
         task.arguments = ["run", "NotchIsland Weather", "--output-type", "public.plain-text", "-o", file.path]
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
-        let done = DispatchSemaphore(value: 0)
-        task.terminationHandler = { _ in done.signal() }
-        do { try task.run() } catch { return nil }
-        guard done.wait(timeout: .now() + 20) == .success else {
+        try task.run()
+        defer {
             if task.isRunning { task.terminate() }
-            return nil
+            try? FileManager.default.removeItem(at: file)
         }
-        guard task.terminationStatus == 0 else { return nil }
-        return try? String(contentsOf: file, encoding: .utf8)
+        let deadline = ContinuousClock.now + .seconds(45)
+        while task.isRunning {
+            guard ContinuousClock.now < deadline else { throw ShortcutFailure.timedOut }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        guard task.terminationStatus == 0 else { throw ShortcutFailure.unavailable }
+        return try String(contentsOf: file, encoding: .utf8)
     }
 
     private func fetchApple() {
         phase = .updating
         lookup?.cancel()
-        lookup = Task { [weak self] in
-            let raw = await Task.detached(priority: .utility) { Self.readShortcut() }.value
-            guard let self, !Task.isCancelled, self.apple else { return }
-            if let raw, let reading = Self.appleReading(raw, hour: Calendar.current.component(.hour, from: Date())) {
-                self.conditions = reading
-                self.lastReading = Date()
+        lookup = Task { [weak self, shortcut] in
+            do {
+                let raw = try await shortcut()
+                guard let self, !Task.isCancelled, self.apple else { return }
+                guard let reading = Self.appleReading(raw, hour: Calendar.current.component(.hour, from: Date())) else {
+                    throw ShortcutFailure.unreadable
+                }
+                self.shortcutError = nil
+                self.shortcutFailures = 0
+                self.remember(reading)
                 self.phase = .idle
                 self.nextUpdate = Date().addingTimeInterval(1800)
-            } else {
+            } catch {
+                guard let self, !Task.isCancelled, self.apple else { return }
+                self.shortcutError = error as? ShortcutFailure ?? .unavailable
+                let delays: [TimeInterval] = [15, 60, 300]
+                let delay = delays[min(self.shortcutFailures, delays.count - 1)]
+                self.shortcutFailures += 1
                 self.phase = .networkFailed
-                self.nextUpdate = Date().addingTimeInterval(300)
+                self.nextUpdate = Date().addingTimeInterval(delay)
             }
         }
     }
@@ -442,8 +515,7 @@ final class IslandWeather: ObservableObject {
                 let result = try JSONDecoder().decode(Forecast.self, from: data)
                 guard (-200...200).contains(result.current.temperature_2m) else { throw URLError(.cannotParseResponse) }
                 guard !Task.isCancelled, let self else { return }
-                self.conditions = result.current
-                self.lastReading = Date()
+                self.remember(result.current)
                 self.phase = .idle
                 self.nextUpdate = Date().addingTimeInterval(1800)
             } catch {
@@ -519,6 +591,15 @@ struct WeatherBadge: View {
                         .symbolRenderingMode(.multicolor)
                         .foregroundStyle(reading.symbol == "sun.max.fill" ? Color.yellow : .white)
                         .font(.system(size: 14, weight: .medium))
+                        .overlay(alignment: .bottomTrailing) {
+                            if weather.showingLastReading {
+                                Image(systemName: "clock.fill")
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(.black, .white)
+                                    .font(.system(size: 9))
+                                    .offset(x: 2, y: 2)
+                            }
+                        }
                 } else if weather.phase.busy {
                     ProgressView().controlSize(.mini).frame(width: 15, height: 15)
                 } else {
@@ -571,7 +652,7 @@ struct WeatherPage: View {
                 Button { weather.refresh(force: true) } label: { Image(systemName: "arrow.clockwise") }
                     .frame(width: 28).help("Refresh weather")
                     .disabled(weather.phase.busy || (!weather.automatic && weather.city == nil))
-            }.overlay { Text("Weather").fontWeight(.bold) }
+            }.buttonStyle(PressStyle()).overlay { Text("Weather").fontWeight(.bold) }
             HStack(spacing: 9) {
                 Image(systemName: weather.conditions?.symbol ?? "location.circle")
                     .symbolRenderingMode(.multicolor).font(.title2)
@@ -588,7 +669,7 @@ struct WeatherPage: View {
                           weather.automatic && weather.conditions != nil ? "Automatic" : "Use My Location",
                           systemImage: "location.fill")
                         .padding(.horizontal, 11).frame(height: 32)
-                        .background(.white.opacity(0.13), in: Capsule())
+                        .background(IslandInset(shape: Capsule(), highlighted: true))
                 }.fixedSize()
             }
             HStack {
@@ -596,7 +677,7 @@ struct WeatherPage: View {
                     .textFieldStyle(.plain).onSubmit { weather.find(name) }
                 if weather.searching { ProgressView().controlSize(.mini) }
                 Button { weather.find(name) } label: { Image(systemName: "magnifyingglass") }.help("Search")
-            }.padding(9).background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+            }.padding(9).background(IslandInset(shape: RoundedRectangle(cornerRadius: 11, style: .continuous)))
             if !weather.matches.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {

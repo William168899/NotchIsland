@@ -7,6 +7,7 @@ import Combine
 // volume, actual location, network weather request or AirDrop recipient.
 @MainActor func runIslandChecks() {
     do {
+        checkArtworkPalette()
         precondition(IslandWeather.appleReading("52°F and Sunny", hour: 11)?.symbol == "sun.max.fill")
         let apple = IslandWeather.appleReading("10°C and Partly Cloudy", hour: 22)
         precondition(apple?.degrees == "50°F" && apple?.symbol == "cloud.moon.fill")
@@ -79,6 +80,23 @@ import Combine
         precondition(queries.first?.first?.value == "Song (feat. Guest)")
         precondition(queries.last?.first?.value == "Artist Song")
         precondition(Model.lyricQueries(title: "Song", artist: "Artist").count == 2)
+        precondition(Model.broadLyricQuery(title: "Norwegian Forest (Remastered)", artist: "Wu Bai & China Blue")?.first?.value == "Norwegian Forest")
+        precondition(Model.broadLyricQuery(title: "Hi", artist: "Artist") == nil)
+        precondition(Model.broadLyricQuery(title: "Song", artist: "") == nil)
+        var candidate: [String: Any] = ["trackName": "挪威的森林 Norwegian Forest", "artistName": "伍佰 & China Blue", "duration": 390.138, "plainLyrics": "plain", "syncedLyrics": "[00:01.00]line"]
+        let good = Model.confidentLyricsMatch(candidate, title: "Norwegian Forest", artist: "Wu Bai & China Blue", duration: 390)
+        precondition(good && Model.confidentPlainLyrics(candidate, title: "Norwegian Forest", artist: "Wu Bai & China Blue", duration: 390) == "plain")
+        precondition(!Model.parseLRC(candidate["syncedLyrics"] as! String, duration: 390).isEmpty)
+        candidate["artistName"] = "Unrelated Artist"
+        precondition(!Model.confidentLyricsMatch(candidate, title: "Norwegian Forest", artist: "Wu Bai & China Blue", duration: 390))
+        precondition(Model.confidentPlainLyrics(candidate, title: "Norwegian Forest", artist: "Wu Bai & China Blue", duration: 390) == nil)
+        candidate["artistName"] = "伍佰 & China Blue"
+        candidate["duration"] = 410.0
+        precondition(!Model.confidentLyricsMatch(candidate, title: "Norwegian Forest", artist: "Wu Bai & China Blue", duration: 390))
+        candidate["duration"] = 390.0
+        candidate["trackName"] = "Different Song"
+        precondition(!Model.confidentLyricsMatch(candidate, title: "Norwegian Forest", artist: "Wu Bai & China Blue", duration: 390))
+        print("Passed automatic title fallback and confident plain/synced matching.")
         for width: CGFloat in [164, 185, 187, 210, 239] {
             let geometry = Geo(notchH: 32, notchW: width)
             precondition(geometry.idleWidth.truncatingRemainder(dividingBy: 2) == 0)
@@ -160,7 +178,63 @@ import Combine
     } catch { fatalError("Check failed: \(error)") }
 }
 
+private func checkArtworkPalette() {
+    func palette(_ left: CGColor, _ right: CGColor) -> AlbumPalette {
+        let context = CGContext(data: nil, width: 48, height: 48, bitsPerComponent: 8, bytesPerRow: 48 * 4,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(left)
+        context.fill(CGRect(x: 0, y: 0, width: 32, height: 48))
+        context.setFillColor(right)
+        context.fill(CGRect(x: 32, y: 0, width: 16, height: 48))
+        let image = NSImage(cgImage: context.makeImage()!, size: NSSize(width: 48, height: 48))
+        return .sample(image)
+    }
+    let blue = CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)
+    let yellow = CGColor(srgbRed: 1, green: 1, blue: 0, alpha: 1)
+    let clear = CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 0)
+    let mono = palette(.black, .white)
+    precondition(mono == .silver)
+    let two = palette(blue, yellow)
+    precondition(two == palette(blue, yellow) && two.wash != two.edge)
+    precondition(two.wash == palette(blue, clear).wash && two.edge == palette(yellow, yellow).wash)
+    precondition(palette(blue, blue).wash == palette(blue, blue).edge)
+    let accent = NSColor(two.accent).usingColorSpace(.sRGB)!
+    precondition(accent.blueComponent > 0.98 && accent.redComponent > 0.58 && accent.redComponent < 0.91)
+    print("Passed artwork palette, complementary colors, transparency and monochrome checks.")
+}
+
 @MainActor private func checkChat() throws {
+    let domain = "com.local.notchisland.chat-tests." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: domain)!
+    defer { preferences.removePersistentDomain(forName: domain) }
+    let chat = IslandChat(preferences: preferences)
+    let choices = ["first", "second"].map { ChatModel(slug: $0, display_name: nil, visibility: "list") }
+    chat.setModels(choices)
+    chat.draft = "Keep this draft"
+    chat.chooseModel("second")
+    chat.chooseModel("unavailable")
+    precondition(chat.selection == "second" && chat.draft == "Keep this draft")
+    chat.activity = .answering
+    chat.chooseModel("first")
+    let reopened = IslandChat(preferences: preferences)
+    reopened.setModels(choices)
+    precondition(reopened.selection == "second")
+    reopened.setModels([choices[0]])
+    precondition(reopened.selection == "first")
+    print("Passed model change, draft preservation and model restoration.")
+    // The pasteboard service is only available in a desktop session.
+    if CommandLine.arguments.contains("--pasteboard") {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let reply = "First line 🌊\n\n    Second line\n末尾"
+        precondition(ChatExchange.copy(reply, to: board))
+        precondition(board.string(forType: .string) == reply)
+        precondition(!ChatExchange.copy("", to: board) && board.string(forType: .string) == reply)
+        print("Passed multiline reply copy on a private pasteboard.")
+        checkReplySelection(reply, board: board)
+    }
+
     let attempt = try LoginAttempt(host: "urn:uuid:" + UUID().uuidString, client: nil, hint: nil)
     let callback = "http://127.0.0.1:8899/auth/callback"
     let login = attempt.authorizeURL(redirect: callback).absoluteString
@@ -197,6 +271,57 @@ import Combine
     print("Passed ChatGPT sign-in parameters, callback validation, streaming, errors and context limits.")
     checkTransport()
     if CommandLine.arguments.contains("--loopback") { checkLoopback(attempt) }
+    if CommandLine.arguments.contains("--live-lyrics") {
+        let m = Model(forLyricsCheck: ())
+        let track = Track(app: "test", title: "Norwegian Forest", artist: "Wu Bai & China Blue", playing: false, pos: 0, dur: 390, key: "live-lyrics-test")
+        m.applyForLyricsCheck(track)
+        let deadline = Date().addingTimeInterval(40)
+        while m.lyrics.isEmpty && m.lyricsStatus.hasPrefix("Searching") && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        precondition(!m.lyrics.isEmpty, "Live lyrics lookup failed: \(m.lyricsStatus)")
+        m.applyForLyricsCheck(nil)
+        print("Passed live automatic LRCLIB lookup for Norwegian Forest.")
+    }
+}
+
+@MainActor private func checkReplySelection(_ sample: String, board: NSPasteboard) {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let frame = NSRect(x: -2000, y: -2000, width: 450, height: 140)
+    let panel = NotchPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                           backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: SelectableReply(text: sample).frame(width: 450))
+    panel.contentView = host
+    panel.alphaValue = 0
+    panel.orderFrontRegardless()
+    defer { panel.orderOut(nil) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    func reply(in view: NSView) -> ReplyTextView? {
+        if let result = view as? ReplyTextView { return result }
+        return view.subviews.compactMap { reply(in: $0) }.first
+    }
+    guard let view = reply(in: host) else { fatalError("Missing selectable reply") }
+    precondition(!view.isEditable && view.isSelectable && panel.makeFirstResponder(view))
+    let selection = "line 🌊\n\n    Second"
+    let range = (sample as NSString).range(of: selection)
+    view.setSelectedRange(range)
+    view.display(sample + "\nMore text")
+    precondition(view.selectedRange() == range)
+    func key(_ character: String, _ flags: NSEvent.ModifierFlags = .command) -> Bool {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                     timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                                     characters: character, charactersIgnoringModifiers: character,
+                                     isARepeat: false, keyCode: 8)!
+        return panel.handleEditingKey(event, pasteboard: board)
+    }
+    precondition(!key("x") && !key("v") && !key("c", [.command, .shift]))
+    precondition(key("c") && board.string(forType: .string) == selection)
+    view.setSelectedRange(NSRange(location: 0, length: 0))
+    precondition(!key("c") && board.string(forType: .string) == selection)
+    precondition(key("a") && key("c", [.command, .capsLock]))
+    precondition(board.string(forType: .string) == view.string)
+    print("Passed selected reply copy, stream updates, empty selection and select-all.")
 }
 
 // Exercise a real loopback socket with a test client. No browser, authorization
@@ -331,7 +456,7 @@ private final class TestForecast: URLProtocol {
     let source = TestPosition()
     let weather = IslandWeather(prefs: preferences, location: source, session: transport,
                                 locationTimeout: .milliseconds(60), promptTimeout: .milliseconds(60))
-    func waitFor(_ phase: IslandWeather.Phase) {
+    func waitFor(_ phase: IslandWeather.Phase, on weather: IslandWeather = weather) {
         let limit = Date().addingTimeInterval(1.5)
         while weather.phase != phase && Date() < limit {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -392,6 +517,39 @@ private final class TestForecast: URLProtocol {
     reopened.start()
     precondition(previous.permissionRequests == 1 && reopened.phase == .needsPermission)
     migrated.disable()
+
+    let appleLocation = TestPosition()
+    var attempts = 0
+    let appleWeather = IslandWeather(prefs: preferences, location: appleLocation) {
+        attempts += 1
+        switch attempts {
+        case 1: return "50℉ and Mostly Cloudy"
+        case 2: throw URLError(.timedOut)
+        case 3: return "Missing temperature"
+        default: return "10,5 °C and Clear"
+        }
+    }
+    appleWeather.select(nil, useApple: true)
+    waitFor(.idle, on: appleWeather)
+    precondition(appleWeather.conditions?.degrees == "50°F")
+    appleWeather.select(nil, useApple: true)
+    waitFor(.networkFailed, on: appleWeather)
+    precondition(appleWeather.showingLastReading && appleWeather.conditions?.degrees == "50°F")
+    let restored = IslandWeather(prefs: preferences, location: TestPosition(), shortcut: { "Unavailable" })
+    precondition(restored.conditions?.degrees == "50°F")
+    appleWeather.refresh(now: Date().addingTimeInterval(12))
+    precondition(appleWeather.phase == .networkFailed && attempts == 2)
+    appleWeather.refresh(now: Date().addingTimeInterval(16))
+    waitFor(.networkFailed, on: appleWeather)
+    precondition(attempts == 3 && appleWeather.showingLastReading)
+    appleWeather.resume()
+    waitFor(.idle, on: appleWeather)
+    precondition(appleWeather.conditions?.degrees == "51°F" && !appleWeather.showingLastReading)
+    precondition(appleLocation.permissionRequests == 0 && appleLocation.fixes == 0)
+    appleWeather.disable()
+    precondition(preferences.data(forKey: "weather.appleReading") == nil)
+    precondition(appleWeather.conditions == nil && !appleWeather.apple)
+    print("Passed Apple Weather timeout, cached reading, automatic retry, wake recovery and disable.")
 
     for (code, day, symbol) in [(0, 0, "moon.stars.fill"), (0, 1, "sun.max.fill"), (2, 1, "cloud.sun.fill"),
                                 (3, 1, "cloud.fill"), (45, 1, "cloud.fog.fill"), (56, 0, "cloud.sleet.fill"),
