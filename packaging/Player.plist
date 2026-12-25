@@ -16,5 +16,6 @@
     <key>NSLocationUsageDescription</key><string>Show local weather using approximate coordinates sent to Open-Meteo.</string>
     <key>NSLocationWhenInUseUsageDescription</key><string>Show local weather using approximate coordinates sent to Open-Meteo.</string>
     <key>NSAppleEventsUsageDescription</key><string>NotchIsland reads the current song and sends playback controls to your music app.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>NotchIsland analyzes the current music app's audio locally to animate the album background. Audio is not saved or sent.</string>
 </dict>
 </plist>
