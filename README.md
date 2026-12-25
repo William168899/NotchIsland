@@ -48,7 +48,7 @@ The shelf holds references to the original files in memory. Removing an item lea
 
 **Apple Weather on your Mac** — In Shortcuts, create a shortcut named **NotchIsland Weather** with just the **Get Current Weather** action set to **Current Location**. Run it once and allow location access. Right-click the island’s weather icon and choose **Use Apple Weather via Shortcuts**. Only select this after checking the named shortcut, since it runs automatically about every 30 minutes. Choose **Open Weather** to see the full forecast.
 
-Apple mode uses the shortcut’s temperature and English condition text. Sun and moon icons use an approximate local daytime window from 6 AM to 6 PM. If the shortcut fails, click the badge to retry. The island never silently switches providers. City searches and manually selected cities use Open-Meteo.
+Apple mode uses the shortcut’s temperature and English condition text. Sun and moon icons use an approximate local daytime window from 6 AM to 6 PM. If the shortcut fails, NotchIsland retries after 15 seconds, then a minute, then every five minutes. A small clock marks an earlier reading during refresh or recovery. The app caches only the reading and its time for up to two hours. Turning off weather clears it. City searches and manually selected cities use Open-Meteo.
 
 **Open-Meteo (default)**
 
@@ -60,7 +60,9 @@ Each Mac uses its own location after you opt in. If you selected **Use My Locati
 
 1. Click the ChatGPT logo in the expanded island and choose **Continue with ChatGPT**. Finish sign-in in your browser and allow ChatGPT plan usage if available on your account. Return to the island and click the logo again if the panel closed.
 2. Press Return or click the arrow to send a question. Replies appear here as they arrive. Use the stop button to cancel a reply. **Back** preserves this chat while NotchIsland runs.
-3. Click the pencil for a new chat. The **…** menu lets you choose a model, manage plan usage or sign out.
+3. Drag across part of a reply and press **⌘C** to copy the selection. For the entire answer, click **Copy reply**. **Copied** confirms success.
+4. Click the model name beneath the message box or **…** to choose a model inside the island. NotchIsland remembers your choice while that model is available.
+5. Click the pencil for a new chat. Use **…** to manage plan usage or sign out.
 
 [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) uses an eligible ChatGPT plan and its usage limits. You don’t need an API key. This conversation is separate from your existing ChatGPT history. [ChatLogin.swift](ChatLogin.swift) uses browser sign-in, a temporary callback on this Mac and macOS Keychain for the sign-in credentials. To disconnect, choose **Sign Out** before uninstalling.
 
@@ -76,7 +78,7 @@ In full-screen apps, the cover, countdown and answer previews disappear. Hover a
 
 - **Panel and pointer.** [main.swift](main.swift) hosts SwiftUI in a transparent AppKit panel. The collapsed panel lets clicks pass through. Mouse movement and drag tracking tell it when to expand. The trigger gets wider while you drag a file.
 - **Now playing.** The app asks running Spotify and Music instances for playback state through AppleScript. It prefers a playing track and reads the artwork when the track changes. Allow Automation access for the player if macOS asks. A separate countdown clock follows the track’s end time and updates the collapsed display at second boundaries between player samples.
-- **Synced lyrics.** On track changes, NotchIsland reads the lyrics field Music exposes locally. It uses timestamped lyrics directly and displays plain text in a scrollable view when available. If local timing is unavailable, the app sends the artist and title to [LRCLIB](https://lrclib.net/) and compares duration, title, artist, album and word cues. For recordings without word timestamps it estimates the vocal pace from denser lines. Manual corrections save only timing values under a local identifier for the track and lyric version. It uses word timestamps when available and estimates timing for lyrics with only line timestamps. Spotify artwork also loads from the URL supplied by Spotify. Some songs have no matching lyrics.
+- **Synced lyrics.** On track changes, NotchIsland reads the lyrics field Music exposes locally. It uses timestamped lyrics directly and displays plain text in a scrollable view when available. If local timing is unavailable, the app sends the artist and title to [LRCLIB](https://lrclib.net/) and compares duration, title, artist, album and word cues. For recordings without word timestamps it estimates the vocal pace from denser lines. Manual corrections save only timing values under a local identifier for the track and lyric version. It uses word timestamps when available and estimates timing for lyrics with only line timestamps. Spotify artwork also loads from the URL supplied by Spotify. Some songs have no matching lyrics. If the usual lookup misses, a broader title search accepts only a strong match. When no synced match is found, matching plain LRCLIB lyrics can be shown without timing.
 - **Timers and audio.** Each countdown has its own deadline. When one finishes, the island shows **Done** and plays the system alert sound. Core Audio controls the selected output device. A Bluetooth battery percentage appears only when macOS supplies a matching reading.
 
 ## Connect Margin Study

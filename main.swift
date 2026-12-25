@@ -27,15 +27,65 @@ struct Geo {
 }
 
 // MARK: - Helpers
-func averageColor(_ img: NSImage) -> Color {
-    guard let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return .gray }
-    var px = [UInt8](repeating: 0, count: 4)
-    guard let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
-                              space: CGColorSpaceCreateDeviceRGB(),
-                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return .gray }
-    ctx.interpolationQuality = .medium
-    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-    return Color(red: Double(px[0]) / 255, green: Double(px[1]) / 255, blue: Double(px[2]) / 255)
+struct AlbumPalette: Equatable {
+    let wash: Color
+    let edge: Color
+    let accent: Color
+
+    static let graphite = Self(wash: Color(red: 0.30, green: 0.35, blue: 0.43),
+                               edge: Color(red: 0.29, green: 0.33, blue: 0.41),
+                               accent: Color(red: 0.87, green: 0.92, blue: 1))
+    static let silver = Self(wash: Color(white: 0.37), edge: Color(white: 0.48), accent: .white)
+
+    // Keep distinct artwork colors separate. Averaging opposite hues can give
+    // a gray wash even on a very colorful cover. Sample once on the music queue.
+    static func sample(_ image: NSImage) -> Self {
+        let side = 24
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                      bytesPerRow: side * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return .graphite }
+        context.interpolationQuality = .medium
+        context.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        defer { withExtendedLifetime(context) {} }
+        var hues = [Swatch](repeating: Swatch(), count: 12)
+        for i in stride(from: 0, to: side * side * 4, by: 4) where pixels[i + 3] >= 128 {
+            let r = Double(pixels[i]) / 255, g = Double(pixels[i+1]) / 255, b = Double(pixels[i+2]) / 255
+            let chroma = max(r, g, b) - min(r, g, b)
+            guard chroma > 0.07 else { continue }
+            let hue = NSColor(srgbRed: r, green: g, blue: b, alpha: 1).hueComponent
+            let index = Int((hue * CGFloat(hues.count)).rounded()) % hues.count
+            hues[index].weight += chroma
+            hues[index].rgb += SIMD3(r, g, b) * chroma
+        }
+        guard let primary = hues.max(by: { $0.weight < $1.weight }), primary.weight >= 4 else { return .silver }
+        let secondary = hues.filter {
+            guard $0.weight >= primary.weight * 0.16 else { return false }
+            let distance = abs($0.color.hueComponent - primary.color.hueComponent)
+            return min(distance, 1 - distance) > 0.12
+        }.max(by: { $0.weight < $1.weight })
+        let color = primary.color
+        let accent = Color(hue: color.hueComponent, saturation: color.saturationComponent * 0.38, brightness: 1)
+        return Self(wash: primary.tint, edge: (secondary ?? primary).tint, accent: accent)
+    }
+
+    private struct Swatch {
+        var weight: Double = 0
+        var rgb = SIMD3<Double>.zero
+        var color: NSColor {
+            let v = rgb / weight
+            return NSColor(srgbRed: v.x, green: v.y, blue: v.z, alpha: 1)
+        }
+        var tint: Color {
+            let c = color
+            // Keep yellow and green covers from washing out white type.
+            let lightness = 0.21 * c.redComponent + 0.72 * c.greenComponent + 0.07 * c.blueComponent
+            return Color(hue: c.hueComponent, saturation: min(0.94, c.saturationComponent * 1.12),
+                         brightness: 0.91 - 0.32 * lightness / c.brightnessComponent)
+        }
+    }
 }
 
 func fmt(_ s: Int) -> String { String(format: "%d:%02d", max(s, 0) / 60, max(s, 0) % 60) }
@@ -287,6 +337,7 @@ struct Track {
     var musicLyrics = ""
     var artFetched = false
     var art: NSImage?
+    var palette = AlbumPalette.graphite
 }
 
 final class Model: ObservableObject {
@@ -309,7 +360,7 @@ final class Model: ObservableObject {
     @Published var dur: Double = 0
     @Published var scrubProgress: Double?
     @Published var art: NSImage?
-    @Published var tint: Color = .gray
+    @Published var palette = AlbumPalette.graphite
     @Published var battery = 0
     @Published var charging = false
     @Published var now = Date()
@@ -370,7 +421,7 @@ final class Model: ObservableObject {
     private var seekGeneration = 0
 
     var hasTrack: Bool { !title.isEmpty }
-    private var activeApp = ""
+    @Published private(set) var activeApp = ""
     private var ticks = 0
     private var busy = false
     private var lastKey = ""                       // touched only on `queue`
@@ -524,6 +575,7 @@ final class Model: ObservableObject {
             }
             t.artFetched = true
             t.art = t.app == "Spotify" ? urlArt(selected.artworkURL) : musicArt()
+            if let art = t.art { t.palette = .sample(art) }
         }
         return t
     }
@@ -541,10 +593,16 @@ final class Model: ObservableObject {
         return nil
     }
 
+    #if ISLAND_CHECKS
+    init(forLyricsCheck: Void) {}
+    func applyForLyricsCheck(_ track: Track?) { apply(track) }
+    #endif
+
     private func apply(_ t: Track?) {
         guard let t = t else {
             clock.stop()
             title = ""; artist = ""; playing = false; pos = 0; dur = 0; art = nil; activeApp = ""
+            if palette != .graphite { palette = .graphite }
             lyricsTask?.cancel()
             plainLyrics = ""; setLyrics([]); lyricsStatus = ""; lyricsKey = ""
             return
@@ -570,7 +628,7 @@ final class Model: ObservableObject {
         }
         if t.artFetched {
             art = t.art
-            tint = t.art.map(averageColor) ?? .gray
+            palette = t.palette
         }
     }
 
@@ -629,6 +687,39 @@ final class Model: ObservableObject {
         return queries
     }
 
+    static func broadLyricQuery(title: String, artist: String) -> [URLQueryItem]? {
+        let lone = (title.components(separatedBy: " (").first ?? title).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard lone.count >= 4, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return [URLQueryItem(name: "q", value: lone)]
+    }
+
+    // A title-only query is broad: require matching title, artist tokens and recording length.
+    static func confidentLyricsMatch(_ row: [String: Any], title: String, artist: String, duration: Double) -> Bool {
+        func norm(_ value: String) -> String {
+            value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+                .lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        guard duration > 0, let length = row["duration"] as? Double, length > 0, abs(length - duration) <= 3 else { return false }
+        let wantedTitle = norm(title), foundTitle = norm(row["trackName"] as? String ?? "")
+        guard !wantedTitle.isEmpty, !foundTitle.isEmpty,
+              wantedTitle == foundTitle || (wantedTitle.count >= 4 && foundTitle.contains(wantedTitle)) || (foundTitle.count >= 4 && wantedTitle.contains(foundTitle)) else { return false }
+        let wantedArtist = norm(artist), foundArtist = norm(row["artistName"] as? String ?? "")
+        guard !wantedArtist.isEmpty, !foundArtist.isEmpty else { return false }
+        if wantedArtist == foundArtist { return true }
+        let stop: Set<String> = ["the", "and", "feat", "ft", "featuring"]
+        func tokens(_ value: String) -> Set<String> {
+            Set(value.split(separator: " ").map(String.init).filter { $0.count >= 2 && !stop.contains($0) })
+        }
+        let expected = tokens(wantedArtist), actual = tokens(foundArtist)
+        return !expected.isEmpty && expected.intersection(actual).count >= min(2, expected.count)
+    }
+
+    static func confidentPlainLyrics(_ row: [String: Any], title: String, artist: String, duration: Double) -> String? {
+        guard confidentLyricsMatch(row, title: title, artist: artist, duration: duration),
+              let plain = row["plainLyrics"] as? String, !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return plain
+    }
+
     static func rankedLyrics(_ rows: [[String: Any]], title: String, artist: String,
                              album: String, duration: Double) -> [[String: Any]] {
         func matches(_ field: Any?, _ expected: String) -> Bool {
@@ -654,7 +745,12 @@ final class Model: ObservableObject {
         lyricsStatus = "Searching lyrics…"
         lyricsTask = Task { @MainActor [weak self] in
             var failed = false
-            for query in Model.lyricQueries(title: title, artist: artist) {
+            var fallbackPlain: String?
+            let ordinary = Model.lyricQueries(title: title, artist: artist)
+            var queries = ordinary
+            if let broad = Model.broadLyricQuery(title: title, artist: artist) { queries.append(broad) }
+            for (index, query) in queries.enumerated() {
+                let isBroad = index >= ordinary.count
                 var c = URLComponents(string: "https://lrclib.net/api/search")!
                 c.queryItems = query
                 guard let url = c.url else { continue }
@@ -667,8 +763,10 @@ final class Model: ObservableObject {
                     guard (response as? HTTPURLResponse)?.statusCode == 200,
                           let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
                     else { failed = true; continue }
-                    let sorted = Model.rankedLyrics(rows, title: title, artist: artist, album: album, duration: dur)
+                    let eligible = isBroad ? rows.filter { Model.confidentLyricsMatch($0, title: title, artist: artist, duration: dur) } : rows
+                    let sorted = Model.rankedLyrics(eligible, title: title, artist: artist, album: album, duration: dur)
                     for row in sorted {
+                        if fallbackPlain == nil { fallbackPlain = Model.confidentPlainLyrics(row, title: title, artist: artist, duration: dur) }
                         guard let source = row["syncedLyrics"] as? String else { continue }
                         let lines = Model.parseLRC(source, duration: dur)
                         guard lines.contains(where: { !$0.text.isEmpty }) else { continue }
@@ -688,7 +786,12 @@ final class Model: ObservableObject {
                 }
             }
             guard let self, self.lyricsKey == key, self.lyrics.isEmpty, !Task.isCancelled else { return }
-            self.lyricsStatus = failed ? "Lyrics service unavailable" : "No synced lyrics on LRCLIB"
+            if self.plainLyrics.isEmpty, let plain = fallbackPlain {
+                self.plainLyrics = plain
+                self.lyricsStatus = ""
+            } else {
+                self.lyricsStatus = failed ? "Lyrics service unavailable" : "No lyrics found on LRCLIB"
+            }
         }
     }
 
@@ -872,23 +975,37 @@ final class Model: ObservableObject {
 
 // MARK: - Small views
 struct PressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.80 : 1)
-            .shadow(color: .black.opacity(configuration.isPressed ? 0 : 0.36), radius: 1.2, y: 1)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.91 : 1)
-            .animation(reduceMotion ? nil : configuration.isPressed
-                       ? .easeOut(duration: 0.075)
-                       : .spring(response: 0.29, dampingFraction: 0.81),
-                       value: configuration.isPressed)
+        Feedback(label: configuration.label, pressed: configuration.isPressed)
+    }
+
+    private struct Feedback: View {
+        let label: ButtonStyleConfiguration.Label
+        let pressed: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.isEnabled) private var enabled
+        @LyricState private var hovered = false
+
+        var body: some View {
+            let lit = enabled && hovered && !pressed
+            label
+                .opacity(!enabled ? 0.40 : pressed ? 0.78 : 1)
+                .shadow(color: lit ? .white.opacity(0.30) : .black.opacity(pressed ? 0 : 0.30),
+                        radius: lit ? 4 : 1, y: lit ? 0 : 0.75)
+                .scaleEffect(reduceMotion ? 1 : pressed ? 0.92 : lit ? 1.055 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: lit)
+                .animation(reduceMotion ? nil : pressed ? .easeOut(duration: 0.065)
+                           : .spring(response: 0.26, dampingFraction: 0.78), value: pressed)
+                .onHover { hovered = $0 }
+        }
     }
 }
 
 struct SeekBar: View {
     @ObservedObject var model: Model
     var height: CGFloat = 4
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @LyricState private var hovered = false
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
@@ -896,23 +1013,32 @@ struct SeekBar: View {
             GeometryReader { geo in
                 let actual = model.dur > 0 ? model.livePos(at: timeline.date) / model.dur : 0
                 let fraction = CGFloat(max(0, min(1, model.scrubProgress ?? actual)))
-                let knob = height + 5
+                let engaged = hovered || model.scrubProgress != nil
+                let knob = height + 4
+                let accent = model.palette.accent
 
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.white.opacity(0.22))
+                        .fill(Color.white.opacity(engaged ? 0.25 : 0.17))
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
                         .frame(height: height)
                     Capsule()
-                        .fill(Color.white)
+                        .fill(LinearGradient(colors: [accent, .white], startPoint: .leading, endPoint: .trailing))
                         .frame(width: geo.size.width * fraction, height: height)
+                        .shadow(color: accent.opacity(0.26), radius: 2)
                     Circle()
-                        .fill(Color.white)
+                        .fill(LinearGradient(colors: [.white, .white, accent], startPoint: .top, endPoint: .bottom))
                         .frame(width: knob, height: knob)
+                        .shadow(color: .black.opacity(0.32), radius: 1, y: 0.5)
+                        .shadow(color: accent.opacity(engaged ? 0.68 : 0.22), radius: engaged ? 5 : 2)
+                        .scaleEffect(engaged ? 1.32 : 1)
+                        .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.84), value: engaged)
                         .offset(x: max(0, min(geo.size.width - knob,
                                              geo.size.width * fraction - knob / 2)))
                 }
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
+                .onHover { hovered = $0 && model.dur > 0 }
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
@@ -938,13 +1064,23 @@ struct SeekBar: View {
 
 struct EQ: View {
     let tint: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func level(_ i: Int, _ time: Double) -> CGFloat {
+        if reduceMotion { return [7, 14, 10, 6][i] }
+        let phase = Double(i) * 1.85
+        let pulse = sin(time * 6.8 + phase)
+        let swell = sin(time * (3.3 + Double(i) * 0.41) - phase)
+        return 9 + 3.6 * pulse + 2.4 * swell
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { tl in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { tl in
             let t = tl.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .center, spacing: 2) {
+            HStack(alignment: .center, spacing: 1.5) {
                 ForEach(0..<4, id: \.self) { i in
                     Capsule().fill(LinearGradient(colors: [.white, tint], startPoint: .top, endPoint: .bottom))
-                        .frame(width: 2, height: 4 + 11 * abs(sin(t * 4.2 + Double(i) * 1.3)))
+                        .frame(width: 2, height: level(i, t))
                 }
             }
             .frame(height: 16)
@@ -955,13 +1091,14 @@ struct EQ: View {
 struct KaraokeText: View, Equatable {
     let line: LyricLine
     let active: Int?
+    var unsungOpacity = 0.46
 
     // The sung prefix stays bright until the scroller switches lines.
     var highlighted: AttributedString {
         var result = AttributedString()
         for (index, cue) in line.cues.enumerated() where !cue.text.isEmpty {
             var part = AttributedString(cue.text)
-            part.foregroundColor = Color.white.opacity(index <= (active ?? -1) ? 1 : 0.36)
+            part.foregroundColor = Color.white.opacity(index <= (active ?? -1) ? 1 : unsungOpacity)
             result.append(part)
         }
         return result
@@ -975,7 +1112,7 @@ struct KaraokeText: View, Equatable {
                 Text(highlighted)
             }
         }
-        .shadow(color: .white.opacity(0.22), radius: 4)
+        .shadow(color: .white.opacity(0.15), radius: 3)
     }
 }
 
@@ -1010,7 +1147,7 @@ struct LyricsView: View {
                             Button { m.control("playpause") } label: {
                                 Label("Resume in " + m.defaultPlayer.label, systemImage: "play.fill")
                                     .padding(.horizontal, 18).padding(.vertical, 10)
-                                    .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+                                    .modifier(LyricGlass(palette: m.palette))
                             }
                             .buttonStyle(PressStyle())
                             .keyboardShortcut(.space, modifiers: [])
@@ -1022,7 +1159,7 @@ struct LyricsView: View {
                 } else {
                     Text(m.hasTrack ? m.lyricsStatus : "")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.white.opacity(0.5))
+                        .foregroundColor(.white.opacity(0.68))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
@@ -1041,6 +1178,7 @@ private struct LyricScroller: View {
     @LyricState private var mode = Mode.following
     @LyricState private var active = -1
     @LyricState private var hovered: Int?
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var anchor: UnitPoint { full ? .center : .top }
 
@@ -1072,14 +1210,14 @@ private struct LyricScroller: View {
                         Text("Tap T on “\(take.words[take.times.count].trimmingCharacters(in: .whitespaces))”  ·  \(take.times.count)/\(take.words.count)  ·  Esc to cancel")
                             .font(.system(size: 13, weight: .semibold))
                             .padding(.horizontal, 16).padding(.vertical, 9)
-                            .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+                            .modifier(LyricGlass(palette: m.palette))
                             .allowsHitTesting(false)
                     } else if full && mode != .following {
                         Button { mode = .following } label: {
                             Label("Follow lyrics", systemImage: "waveform")
                                 .font(.system(size: 14, weight: .semibold))
                                 .padding(.horizontal, 17).padding(.vertical, 10)
-                                .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+                                .modifier(LyricGlass(palette: m.palette))
                         }
                         .buttonStyle(PressStyle())
                         .padding(.bottom, 6)
@@ -1134,7 +1272,8 @@ private struct LyricScroller: View {
     private func line(_ i: Int, size: CGFloat) -> some View {
         let lyric = m.lyrics[i]
         let text = lyric.text.isEmpty ? "♪" : lyric.text
-        let dim = full ? (abs(i - active) <= 1 ? 0.54 : 0.36) : 0.5
+        let dim = contrast == .increased ? 0.72 : full ? (abs(i - active) <= 1 ? 0.65 : 0.50) : 0.59
+        let unsung = contrast == .increased ? 0.63 : full ? 0.56 : 0.46
         return Button {
             m.seek(to: lyric.time)
             mode = .following
@@ -1142,11 +1281,12 @@ private struct LyricScroller: View {
             Group {
                 if let take = m.take, take.index == i {
                     let sung = Text(verbatim: take.words.prefix(take.times.count).joined()).foregroundColor(.white)
-                    let remaining = Text(verbatim: take.words.dropFirst(take.times.count).joined()).foregroundColor(.white.opacity(0.36))
+                    let remaining = Text(verbatim: take.words.dropFirst(take.times.count).joined()).foregroundColor(.white.opacity(unsung))
                     Text("\(sung)\(remaining)")
                 } else if i == active {
                     TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !m.playing)) { tl in
-                        KaraokeText(line: lyric, active: lyric.activeCue(at: m.lyricPosition(at: tl.date)))
+                        KaraokeText(line: lyric, active: lyric.activeCue(at: m.lyricPosition(at: tl.date)),
+                                    unsungOpacity: unsung)
                             .equatable()
                     }
                 } else {
@@ -1154,7 +1294,8 @@ private struct LyricScroller: View {
                         .foregroundColor(.white.opacity(hovered == i ? 0.96 : mode == .following ? dim : 0.8))
                 }
             }
-            .font(.system(size: full || i == active ? size : 13, weight: .bold, design: full ? .rounded : .default))
+            .font(.system(size: full || i == active ? size : 13,
+                          weight: full || i == active ? .bold : .medium, design: full ? .rounded : .default))
             .lineLimit(full ? nil : 1)
             .minimumScaleFactor(full ? 0.7 : 0.65)
             .multilineTextAlignment(full ? .leading : .center)
@@ -1514,71 +1655,304 @@ final class IslandShelfPanel: ObservableObject {
 }
 
 // MARK: - Island
-private struct AlbumGlass<S: InsettableShape>: View {
+// Recessed controls share the panel's material. The lower lip catches light
+// without adding another blur behind each field.
+struct IslandInset<S: InsettableShape>: View {
     let shape: S
-    let tint: Color
-    var reflection: CGFloat? = nil
-    @Environment(\.accessibilityReduceTransparency) private var opaque
+    var highlighted = false
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
+        shape.fill(LinearGradient(colors: highlighted
+            ? [.white.opacity(0.20), .white.opacity(0.11)]
+            : [.black.opacity(0.20), .white.opacity(0.055)],
+            startPoint: .top, endPoint: .bottom))
+            .overlay {
+                shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.10), .white.opacity(0.24)],
+                                                  startPoint: .top, endPoint: .bottom),
+                                   lineWidth: contrast == .increased ? 1.4 : 0.7)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct AlbumCover: View {
+    let art: NSImage?
+    let side: CGFloat
+    let radius: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        ZStack {
+            if let art {
+                Image(nsImage: art).resizable().scaledToFill()
+                    .id(ObjectIdentifier(art)).transition(.opacity)
+            } else {
+                LinearGradient(colors: [Color(white: 0.30), Color(white: 0.095)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Image(systemName: "music.note")
+                    .font(.system(size: side * 0.39, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.68))
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(shape)
+        .overlay {
+            shape.fill(LinearGradient(colors: [.white.opacity(0.105), .clear, .clear],
+                                      startPoint: .topLeading, endPoint: .bottom))
+            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.54), .white.opacity(0.09),
+                                                        .black.opacity(0.09), .white.opacity(0.25)],
+                                              startPoint: .topLeading, endPoint: .bottomTrailing),
+                               lineWidth: side > 100 ? 1.15 : 0.75)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.39), value: art.map(ObjectIdentifier.init))
+        .accessibilityHidden(true)
+    }
+}
+
+private struct LyricGlass: ViewModifier {
+    let palette: AlbumPalette
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        if !opaque, contrast != .increased, #available(macOS 26, *) {
+            content.glassEffect(.regular.tint(palette.wash.opacity(0.24)), in: Capsule())
+        } else {
+            content.background {
+                ZStack {
+                    if opaque || contrast == .increased { Capsule().fill(.black) }
+                    else { Capsule().fill(.regularMaterial) }
+                    Capsule().fill(palette.wash.opacity(0.18))
+                    IslandInset(shape: Capsule())
+                }.allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+// Low-frequency transient detector. Raw audio is never retained or written.
+private struct BeatDetector {
+    var low = 0.0, baseline = 0.0, previous = 0.0, pulse = 0.0
+    var sinceBeat = 1.0, sinceUpdate = 0.0
+    mutating func consume(_ input: UnsafePointer<AudioBufferList>, rate: Double) -> Double? {
+        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        guard let b = buffers.first, let data = b.mData, b.mNumberChannels > 0, rate > 0 else { return nil }
+        let channels = Int(b.mNumberChannels)
+        let count = Int(b.mDataByteSize) / MemoryLayout<Float>.size
+        let frames = count / channels
+        guard frames > 0 else { return nil }
+        let samples = data.assumingMemoryBound(to: Float.self)
+        let alpha = 1.0 - exp(-2.0 * Double.pi * 160.0 / rate)
+        var sum = 0.0
+        for frame in 0..<frames {
+            var mono = 0.0
+            for channel in 0..<channels { mono += Double(samples[frame * channels + channel]) }
+            mono /= Double(channels)
+            guard mono.isFinite else { continue }
+            low += alpha * (mono - low)
+            sum += low * low
+        }
+        let dt = Double(frames) / rate
+        let energy = sqrt(sum / Double(frames))
+        sinceBeat += dt
+        pulse *= exp(-dt / 0.24)
+        if energy > max(0.003, baseline * 1.55), energy > previous * 1.12, sinceBeat > 0.18 {
+            pulse = max(pulse, min(1.0, (energy - baseline) / max(0.015, baseline * 1.4)))
+            sinceBeat = 0
+        }
+        baseline += min(1.0, dt / 0.7) * (energy - baseline)
+        previous = energy
+        sinceUpdate += dt
+        guard sinceUpdate >= 1.0 / 30.0 else { return nil }
+        sinceUpdate = 0
+        return pulse
+    }
+}
+
+// A private, unmuted process tap is active only while the music glass is visible.
+private final class BeatMeter: ObservableObject {
+    @Published private(set) var pulse = 0.0
+    private var tap = AudioObjectID(kAudioObjectUnknown)
+    private var device = AudioObjectID(kAudioObjectUnknown)
+    private var ioProc: AudioDeviceIOProcID?
+    private var generation = 0
+    private var currentBundle = ""
+    private let queue = DispatchQueue(label: "notchisland.beat-audio", qos: .userInteractive)
+
+    func configure(enabled: Bool, bundleID: String) {
+        guard enabled, !bundleID.isEmpty else { stop(); return }
+        guard currentBundle != bundleID else { return }
+        stop()
+        currentBundle = bundleID
+        if #available(macOS 14.2, *) { start(bundleID: bundleID) }
+    }
+
+    @available(macOS 14.2, *)
+    private func start(bundleID: String) {
+        var process = AudioObjectID(kAudioObjectUnknown)
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+            var pid = app.processIdentifier
+            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var size = UInt32(MemoryLayout<AudioObjectID>.size)
+            _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &process)
+        }
+        var processes: [AudioObjectID] = []
+        if process != kAudioObjectUnknown { processes = [process] }
+        if #unavailable(macOS 26.0) { guard !processes.isEmpty else { return } }
+        let description = CATapDescription(stereoMixdownOfProcesses: processes)
+        if #available(macOS 26.0, *) { description.bundleIDs = [bundleID] }
+        description.uuid = UUID()
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+        guard AudioHardwareCreateProcessTap(description, &tap) == noErr else { stop(); return }
+        var format = AudioStreamBasicDescription()
+        var address = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioObjectGetPropertyData(tap, &address, 0, nil, &size, &format) == noErr,
+              format.mFormatID == kAudioFormatLinearPCM, format.mBitsPerChannel == 32,
+              format.mFormatFlags & kAudioFormatFlagIsFloat != 0, format.mSampleRate > 0 else { stop(); return }
+        let config: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "NotchIsland Beat",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]]
+        ]
+        guard AudioHardwareCreateAggregateDevice(config as CFDictionary, &device) == noErr else { stop(); return }
+        let token = generation
+        let rate = format.mSampleRate
+        var detector = BeatDetector()
+        guard AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, queue, { [weak self] _, input, _, _, _ in
+            guard let value = detector.consume(input, rate: rate) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.generation == token else { return }
+                self.pulse = value
+            }
+        }) == noErr, let proc = ioProc, AudioDeviceStart(device, proc) == noErr else { stop(); return }
+    }
+
+    func stop() {
+        generation += 1
+        currentBundle = ""
+        if device != kAudioObjectUnknown, let proc = ioProc {
+            AudioDeviceStop(device, proc)
+            AudioDeviceDestroyIOProcID(device, proc)
+        }
+        ioProc = nil
+        if #available(macOS 14.2, *) {
+            if device != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(device) }
+            if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
+        }
+        device = AudioObjectID(kAudioObjectUnknown)
+        tap = AudioObjectID(kAudioObjectUnknown)
+        pulse = 0
+    }
+    deinit { stop() }
+}
+
+
+private struct BeatAlbumGlass: View {
+    @ObservedObject var m: Model
+    let shape: UnevenRoundedRectangle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var meter = BeatMeter()
+    private var enabled: Bool { m.playing && m.musicAppOpen && !reduceMotion }
+    private var bundle: String { MusicPlayer(rawValue: m.activeApp)?.bundleID ?? "" }
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !enabled)) { tl in
+            AlbumGlass(shape: shape, palette: m.musicAppOpen ? m.palette : .graphite,
+                       motionTime: m.musicAppOpen ? m.livePos(at: tl.date) : 0, beat: meter.pulse)
+        }
+        .onAppear { meter.configure(enabled: enabled, bundleID: bundle) }
+        .onChange(of: enabled) { meter.configure(enabled: enabled, bundleID: bundle) }
+        .onChange(of: bundle) { meter.configure(enabled: enabled, bundleID: bundle) }
+        .onDisappear { meter.stop() }
+    }
+}
+
+private struct AlbumGlass: View {
+    let shape: UnevenRoundedRectangle
+    let palette: AlbumPalette
+    let motionTime: Double
+    let beat: Double
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let pulse = reduceMotion ? 0 : max(0, min(1, beat))
+        let drift = CGFloat(reduceMotion ? 0 : sin(motionTime * .pi / 6) + 0.20 * pulse)
+        let sway = CGFloat(reduceMotion ? 0 : cos(motionTime * .pi / 8) - 0.15 * pulse)
         ZStack {
             if opaque {
-                shape.fill(.black)
+                shape.fill(Color(white: 0.055))
             } else if #available(macOS 26, *) {
-                Color.clear.glassEffect(.regular.tint(tint.opacity(0.24)), in: shape)
+                Color.clear.glassEffect(.regular.tint(palette.wash.opacity(0.16)), in: shape)
             } else {
                 shape.fill(.regularMaterial)
             }
-            shape.fill(Color.black.opacity(0.31))
-            shape.fill(RadialGradient(colors: [tint.opacity(0.46), tint.opacity(0.10), .clear],
-                                      center: UnitPoint(x: 0.12, y: 0.28),
-                                      startRadius: 0, endRadius: 340))
-            shape.fill(LinearGradient(colors: [.clear, .black.opacity(0.08), .black.opacity(0.34)],
-                                      startPoint: .top, endPoint: .bottom))
+            shape.fill(Color(red: 0.022, green: 0.026, blue: 0.044)
+                .opacity(contrast == .increased ? 0.92 : 0.69)
+                .shadow(.inner(color: .black.opacity(0.6), radius: 4, y: -2.2)))
+            shape.fill(RadialGradient(colors: [palette.wash.opacity(0.60 + 0.10 * pulse), palette.wash.opacity(0.19), .clear],
+                                    center: UnitPoint(x: 0.30 + 0.12 * drift, y: 0.34 + 0.05 * sway), startRadius: 0, endRadius: 320))
+                .opacity(contrast == .increased ? 0.55 : 1)
+            shape.fill(RadialGradient(colors: [palette.edge.opacity(0.33 + 0.08 * pulse), .clear],
+                                    center: UnitPoint(x: 0.75 - 0.10 * drift, y: 1.05 - 0.05 * sway), startRadius: 0, endRadius: 240))
+                .opacity(contrast == .increased ? 0.45 : 1)
+            shape.fill(LinearGradient(stops: [
+                .init(color: .black.opacity(0.38), location: 0),
+                .init(color: .clear, location: 0.32),
+                .init(color: .black.opacity(0.21), location: 0.90),
+                .init(color: .black.opacity(0.30), location: 1)
+            ], startPoint: .top, endPoint: .bottom))
             if !opaque {
-                // A soft reflection across the glass, with the brightest edge near the artwork.
-                shape.fill(LinearGradient(stops: [
-                    .init(color: .white.opacity(0.035), location: 0),
-                    .init(color: .white.opacity(0.085), location: 0.24),
-                    .init(color: .clear, location: 0.58),
-                    .init(color: tint.opacity(0.13), location: 1)
-                ], startPoint: .topLeading, endPoint: .bottomTrailing))
+                shape.fill(LinearGradient(colors: [.white.opacity(0.075), .clear, palette.accent.opacity(0.035)],
+                                          startPoint: .topLeading, endPoint: .bottomTrailing))
+                // Catch the cover color along the curved lower edge.
+                shape.strokeBorder(LinearGradient(stops: [
+                    .init(color: .clear, location: 0.48),
+                    .init(color: palette.accent.opacity(0.065), location: 0.94),
+                    .init(color: palette.accent.opacity(0.09), location: 1)
+                ], startPoint: .top, endPoint: .bottom), lineWidth: 2)
             }
-            if let reflection {
-                // Keep the bevel inside the silhouette so the pointer target stays fixed.
-                shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.23), .clear,
-                                                           .black.opacity(0.52)],
-                                                  startPoint: .top, endPoint: .bottom), lineWidth: 5)
-                    .blur(radius: 2.5)
-                    .clipShape(shape)
-                if !opaque {
-                    shape.fill(RadialGradient(colors: [.white.opacity(0.15), .clear],
-                                              center: UnitPoint(x: reflection, y: -0.12),
-                                              startRadius: 0, endRadius: 175))
-                        .animation(.easeOut(duration: 0.22), value: reflection)
-                    shape.strokeBorder(RadialGradient(colors: [.white.opacity(0.48), .clear],
-                                                      center: UnitPoint(x: 1 - reflection, y: 1),
-                                                      startRadius: 0, endRadius: 120), lineWidth: 1.3)
-                        .animation(.easeOut(duration: 0.22), value: reflection)
-                }
-            }
-            shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.48), .white.opacity(0.07),
-                                                        .white.opacity(0.045), .white.opacity(0.29)],
-                                              startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
-            shape.inset(by: 0.9).stroke(.black.opacity(0.23), lineWidth: 0.6)
+            // Fixed light and a recessed bezel add depth without tracking the pointer.
+            shape.fill(LinearGradient(stops: [
+                .init(color: .white.opacity(opaque ? 0.04 : 0.10), location: 0),
+                .init(color: .clear, location: 0.40),
+                .init(color: .black.opacity(0.15), location: 1)
+            ], startPoint: .top, endPoint: .bottom))
+            shape.inset(by: 2).strokeBorder(LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .clear, location: 0.38),
+                .init(color: .black.opacity(0.30), location: 1)
+            ], startPoint: .top, endPoint: .bottom), lineWidth: 1.5)
+            // A narrow rim with brighter corners keeps the center of the panel quiet.
+            shape.strokeBorder(LinearGradient(stops: [
+                .init(color: .white.opacity(0.17), location: 0),
+                .init(color: .white.opacity(0.51), location: 0.13),
+                .init(color: .white.opacity(0.10), location: 0.26),
+                .init(color: .white.opacity(0.11), location: 0.60),
+                .init(color: palette.accent.opacity(0.42), location: 0.91),
+                .init(color: .white.opacity(0.20), location: 1)
+            ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: contrast == .increased ? 1.25 : 0.75)
         }
         .environment(\.colorScheme, .dark)
-        .animation(.easeInOut(duration: 0.65), value: tint)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.58), value: palette)
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
+
 
 struct IslandView: View {
     @ObservedObject var m: Model
     @ObservedObject var study: IslandStudy
     var g: Geo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @LyricState private var lightX: CGFloat = 0.28
     @Namespace private var ns
     @StateObject private var timer = IslandTimer()
     @StateObject private var sound = IslandSoundPanel()
@@ -1598,8 +1972,8 @@ struct IslandView: View {
         return (wide ? g.oh : g.idleHeight) + (shelfVisible ? g.shelfHeight : 0)
     }
 
-    private let openSpring = Animation.spring(response: 0.36, dampingFraction: 0.87)
-    private let closeSpring = Animation.spring(response: 0.38, dampingFraction: 0.88)
+    private let openSpring = Animation.spring(response: 0.34, dampingFraction: 0.89)
+    private let closeSpring = Animation.spring(response: 0.31, dampingFraction: 0.93)
 
     private var preview: StudyPreview? {
         m.expanded || m.receivingFiles || m.hidesIndicators ? nil : study.preview
@@ -1610,6 +1984,10 @@ struct IslandView: View {
         return preview.map { g.previewHeight + $0.extraHeight } ?? g.notchH
     }
     private var cornerRadius: CGFloat { m.expanded ? (wide ? 27 : 22) : preview != nil ? 26 : 12 }
+    private var silhouette: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius, bottomTrailingRadius: cornerRadius,
+                               style: .continuous)
+    }
     private var previewAnimation: Animation? {
         if reduceMotion || !study.available { return nil }
         if m.expanded { return .spring(response: 0.40, dampingFraction: 0.91) }
@@ -1638,27 +2016,10 @@ struct IslandView: View {
                                center: .bottomLeading, startRadius: 0, endRadius: 240)
                     .zIndex(-1)
                     .transition(.opacity)
-            } else if m.expanded {
-                AlbumGlass(shape: UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius,
-                                                          bottomTrailingRadius: cornerRadius, style: .continuous),
-                           tint: m.musicAppOpen && m.art != nil ? m.tint : .black,
-                           reflection: reduceMotion ? 0.28 : lightX)
-                    .zIndex(-1)
-                    .transition(.opacity)
             }
             if m.expanded {
                 expandedBody
-                    .onContinuousHover { phase in
-                        guard !reduceMotion else { return }
-                        switch phase {
-                        case .active(let point):
-                            let x = min(1, max(0, point.x / expandedWidth))
-                            let next = 0.18 + (x * 32).rounded() * 0.02
-                            if lightX != next { lightX = next }
-                        case .ended: lightX = 0.28
-                        }
-                    }
-                    .transition(.opacity.combined(with: .scale(scale: 0.88, anchor: .top)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
             } else if !m.hidesIndicators {
                 collapsedBody.transition(.opacity)
                 if let preview {
@@ -1672,17 +2033,23 @@ struct IslandView: View {
             }
         }
         .frame(width: islandWidth, height: islandHeight, alignment: .top)
-        .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius,
-                                          bottomTrailingRadius: cornerRadius,
-                                          style: .continuous))
-        .shadow(color: .black.opacity(m.expanded ? 0.36 : preview != nil ? 0.34 : 0), radius: 14, y: 8)
-        .shadow(color: .black.opacity(m.expanded ? 0.22 : 0), radius: 3, y: 2)
+        .background {
+            if m.expanded && study.page == nil {
+                BeatAlbumGlass(m: m, shape: silhouette)
+                    .transition(.opacity)
+            }
+        }
+        .clipShape(silhouette)
+        .shadow(color: .black.opacity(m.expanded || preview != nil ? 0.34 : 0), radius: 14, y: 7)
+        .shadow(color: .black.opacity(m.expanded ? 0.32 : 0), radius: 2, y: 1.5)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? nil : m.expanded ? openSpring : closeSpring, value: m.expanded)
+        .animation(reduceMotion || m.receivingFiles ? nil : .easeOut(duration: 0.20), value: m.page)
+        .animation(reduceMotion || m.receivingFiles ? nil : openSpring, value: wide)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.17), value: study.page != nil)
         .animation(previewAnimation, value: preview?.id)
-        .animation(.easeInOut(duration: 0.35), value: m.title)
-        .animation(.easeInOut(duration: 0.35), value: m.art == nil)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.30), value: m.title)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.30), value: m.art == nil)
         // The island itself is the drop target; an empty shelf has no visible UI.
         .contentShape(Rectangle())
         .onDrop(of: [UTType.fileURL], isTargeted: $m.dropOn) { providers in
@@ -1705,7 +2072,10 @@ struct IslandView: View {
         }
         .onAppear { weather.start() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
-            weather.refresh()
+            weather.resume()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)) { _ in
+            weather.resume()
         }
         .onChange(of: m.expanded) { _, expanded in
             if !expanded {
@@ -1727,22 +2097,8 @@ struct IslandView: View {
 
     // Album art, shared between collapsed and expanded states (it flies between them).
     func artView(size: CGFloat, radius: CGFloat) -> some View {
-        Group {
-            if let a = m.art {
-                Image(nsImage: a).resizable().scaledToFill()
-            } else {
-                ZStack {
-                    Color.white.opacity(0.12)
-                    Image(systemName: "music.note").font(.system(size: size * 0.4)).foregroundColor(.gray)
-                }
-            }
-        }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .strokeBorder(LinearGradient(colors: [.white.opacity(0.32), .white.opacity(0.055), .white.opacity(0.15)],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.75))
-        .matchedGeometryEffect(id: "art", in: ns)
+        AlbumCover(art: m.art, side: size, radius: radius)
+            .matchedGeometryEffect(id: "art", in: ns)
     }
 
     var collapsedBody: some View {
@@ -1753,7 +2109,7 @@ struct IslandView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
             } else if timer.remaining > 0 || timer.completed {
                 Image(systemName: timer.completed ? "timer.circle.fill" : "timer")
-                    .symbolEffect(.pulse, options: .repeating, isActive: timer.completed)
+                    .symbolEffect(.pulse, options: .repeating, isActive: timer.completed && !reduceMotion)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(timer.completed ? .orange : .white)
                     .frame(width: g.side, height: g.notchH)
@@ -1772,9 +2128,9 @@ struct IslandView: View {
             Color.clear.frame(width: g.notchW, height: g.notchH)
 
             if m.musicAppOpen && m.hasTrack {
-                HStack(spacing: 3) {
+                HStack(spacing: 2) {
                     if m.playing {
-                        EQ(tint: m.art == nil ? .white : m.tint)
+                        EQ(tint: m.palette.accent)
                     } else {
                         Image(systemName: "pause.fill")
                             .font(.system(size: 10, weight: .bold))
@@ -1787,13 +2143,13 @@ struct IslandView: View {
                             RemainingLabel(clock: m.clock)
                         }
                     }
-                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
+                    .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.7)
                     .frame(width: 31, alignment: .center)
                     .transaction { $0.animation = nil }
                 }
                 .foregroundColor(.white)
-                .frame(width: g.side, height: g.notchH)
+                .frame(width: g.side, height: g.notchH, alignment: .trailing)
                 .transition(.opacity.combined(with: .scale(scale: 0.8)))
             } else if timer.remaining > 0 || timer.completed {
                 Text(timer.completed ? "Done" : fmt(timer.remaining))
@@ -1814,9 +2170,9 @@ struct IslandView: View {
         // Outline just the artwork and digits so they stay legible on light menu bars.
         .shadow(color: .black.opacity(preview == nil ? 0.92 : 0), radius: 0.75, y: 0.45)
         .shadow(color: .black.opacity(preview == nil ? 0.46 : 0), radius: 1.5, y: 0.3)
-        .animation(.spring(response: 0.35, dampingFraction: 0.78), value: m.hasTrack)
-        .animation(.spring(response: 0.35, dampingFraction: 0.78), value: m.musicAppOpen)
-        .animation(.easeInOut(duration: 0.2), value: m.playing)
+        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85), value: m.hasTrack)
+        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85), value: m.musicAppOpen)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: m.playing)
     }
 
     @ViewBuilder private var headphoneStatus: some View {
@@ -1841,12 +2197,12 @@ struct IslandView: View {
                 .background {
                     let color: Color = m.charging ? .green : m.battery <= 20 ? .red : .white
                     ZStack(alignment: .leading) {
-                        Color.white.opacity(0.15)
-                        color.opacity(m.charging || m.battery <= 20 ? 0.7 : 0.28)
+                        Color.black.opacity(0.23)
+                        color.opacity(m.charging || m.battery <= 20 ? 0.62 : 0.33)
                             .frame(width: 23 * min(1, max(0, CGFloat(m.battery) / 100)))
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 3.8))
-                    .overlay(RoundedRectangle(cornerRadius: 3.8).strokeBorder(.white.opacity(0.38), lineWidth: 0.8))
+                    .overlay(RoundedRectangle(cornerRadius: 3.8).strokeBorder(.white.opacity(0.57), lineWidth: 0.8))
                 }
             Capsule().fill(.white.opacity(0.55)).frame(width: 1.5, height: 5)
         }
@@ -1857,8 +2213,8 @@ struct IslandView: View {
 
     private var clockLabel: some View {
         Text(m.now, style: .time)
-            .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.76))
+            .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.87))
             .lineLimit(1).minimumScaleFactor(0.8)
             .help(m.now.formatted(date: .complete, time: .shortened))
     }
@@ -1939,19 +2295,21 @@ struct IslandView: View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 artView(size: 68, radius: 13)
-                    .shadow(color: .black.opacity(0.52), radius: 1.6, y: 2)
-                    .shadow(color: .black.opacity(0.38), radius: 7, x: 2, y: 5)
+                    .shadow(color: .black.opacity(0.35), radius: 1.3, y: 1.5)
+                    .shadow(color: .black.opacity(0.40), radius: 6, y: 4)
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(m.hasTrack ? m.title : "Nothing playing")
-                                .font(.system(size: 16, weight: .bold))
+                                .font(.system(size: 16.5, weight: .semibold))
                             Text(m.artist.isEmpty ? "Resume in " + m.defaultPlayer.label : m.artist)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.7))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.76))
                         }
-                        .lineLimit(1)
+                        .lineLimit(1).minimumScaleFactor(0.88)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .id([m.title, m.artist])
+                        .transition(.opacity)
                         playbackControls.fixedSize()
                     }
                     Spacer(minLength: 4)
@@ -1994,8 +2352,8 @@ struct IslandView: View {
             headphoneStatus
         } else {
             Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white.opacity(0.75))
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white.opacity(0.85))
                 .lineLimit(1).minimumScaleFactor(0.78)
                 .help(m.now.formatted(date: .complete, time: .omitted))
         }
@@ -2026,6 +2384,11 @@ struct IslandView: View {
 
     // The controls replace the middle of the row, keeping the island's size
     // and the two entry icons fixed while the pointer moves between them.
+    private func revealControls(from offset: CGFloat) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(insertion: .opacity.combined(with: .offset(x: offset)), removal: .opacity)
+    }
+
     var utilityRow: some View {
         HStack(spacing: 8) {
             Button {
@@ -2034,7 +2397,7 @@ struct IslandView: View {
                 sound.hovered = false
             } label: {
                 Image(systemName: timer.completed ? "timer.circle.fill" : "timer")
-                    .symbolEffect(.pulse, options: .repeating, isActive: timer.completed)
+                    .symbolEffect(.pulse, options: .repeating, isActive: timer.completed && !reduceMotion)
                     .foregroundColor(timer.completed ? .orange : .white.opacity(timer.timers.isEmpty && !timer.hovered && !timer.pinned ? 0.8 : 1))
                     .font(.system(size: 15, weight: .medium))
                     .frame(width: 30, height: 30)
@@ -2064,15 +2427,14 @@ struct IslandView: View {
 
             Group {
                 if timer.hovered || timer.pinned {
-                    timerControls
+                    timerControls.transition(revealControls(from: -7))
                 } else if sound.hovered || sound.pinned {
-                    soundControls
+                    soundControls.transition(revealControls(from: 7))
                 } else {
-                    shortcutRow
+                    shortcutRow.transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity)
-            .transition(.opacity)
 
             Button {
                 sound.pinned.toggle()
@@ -2121,8 +2483,8 @@ struct IslandView: View {
         .onChange(of: timer.hovered || timer.pinned) { _, isOpen in
             if !isOpen { timer.resetDuration() }
         }
-        .animation(.easeInOut(duration: 0.12), value: timer.hovered || timer.pinned)
-        .animation(.easeInOut(duration: 0.12), value: sound.hovered || sound.pinned)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: timer.hovered || timer.pinned)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: sound.hovered || sound.pinned)
     }
 
     private func updateShelfHover(_ inside: Bool) {
@@ -2162,8 +2524,20 @@ struct IslandView: View {
             .help("Lower system volume")
             .accessibilityLabel("Lower system volume")
             Text(sound.percent.map { "\($0)%" } ?? "—")
-                .monospacedDigit()
-                .frame(width: 40)
+                .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                .frame(width: 44, height: 26)
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    IslandInset(shape: shape)
+                        .overlay(alignment: .leading) {
+                            if let percent = sound.percent {
+                                (sound.muted == true ? Color.orange : m.palette.accent)
+                                    .opacity(0.20).frame(width: 44 * CGFloat(percent) / 100)
+                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: percent)
+                            }
+                        }
+                        .clipShape(shape)
+                }
                 .help(sound.percent == nil ? "Volume unavailable on this output" : "System volume")
             Button { sound.adjust(by: 10) } label: {
                 Image(systemName: "speaker.plus").frame(width: 26, height: 26).contentShape(Rectangle())
@@ -2190,12 +2564,15 @@ struct IslandView: View {
         HStack(spacing: 3) {
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 8, weight: .bold))
-                .foregroundColor(.white.opacity(0.5))
-            Text("\(value)").monospacedDigit()
-            Text(unit).foregroundColor(.white.opacity(0.55))
+                .foregroundColor(.white.opacity(0.64))
+            Text("\(value)")
+                .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
+                .contentTransition(reduceMotion ? .identity : .numericText(value: Double(value)))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: value)
+            Text(unit).font(.system(size: 11, weight: .medium)).foregroundColor(.white.opacity(0.72))
         }
         .frame(width: unit == "min" ? 68 : 58, height: 26)
-        .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+        .background(IslandInset(shape: RoundedRectangle(cornerRadius: 9, style: .continuous)))
         .background { ControlScrollInput(wheelStep: 1, onChange: change).allowsHitTesting(false) }
         .help("Scroll to adjust \(unit == "min" ? "minutes" : "seconds")")
         .accessibilityElement(children: .ignore)
@@ -2219,9 +2596,11 @@ struct IslandView: View {
                 timerWheel(value: timer.customSeconds, unit: "sec", upperBound: 59) { step in
                     timer.customSeconds = max(0, min(59, timer.customSeconds + step))
                 }
-                Button { timer.start(seconds: timer.customMinutes * 60 + timer.customSeconds) } label: { Image(systemName: "play.fill") }
-                    .disabled(timer.customMinutes == 0 && timer.customSeconds == 0)
-                    .help("Start timer")
+                Button { timer.start(seconds: timer.customMinutes * 60 + timer.customSeconds) } label: {
+                    Image(systemName: "play.fill").frame(width: 22, height: 26).contentShape(Rectangle())
+                }
+                .disabled(timer.customMinutes == 0 && timer.customSeconds == 0)
+                .help("Start timer")
                 if !timer.timers.isEmpty {
                     Button { timer.adding = false; timer.resetDuration() } label: { Image(systemName: "xmark") }
                         .help("Back to running timers")
@@ -2233,7 +2612,10 @@ struct IslandView: View {
                     Button { timer.select(1) } label: { Image(systemName: "chevron.right") }.help("Next timer")
                 }
                 Text(current.completed ? "Done" : fmt(current.remaining))
-                    .monospacedDigit().foregroundColor(current.completed ? .orange : .white)
+                    .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundColor(current.completed ? .orange : .white)
+                    .padding(.horizontal, 8).frame(height: 26)
+                    .background(IslandInset(shape: RoundedRectangle(cornerRadius: 9, style: .continuous)))
                     .background {
                         ControlScrollInput(wheelStep: 1) { timer.scrollMinutes($0) }.allowsHitTesting(false)
                     }
@@ -2266,15 +2648,14 @@ struct IslandView: View {
         HStack(spacing: 8) {
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
                 Text(fmt(Int(m.livePos(at: timeline.date))))
-                    .font(.system(size: 10).monospacedDigit())
             }
             SeekBar(model: m, height: 4)
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
                 Text(fmt(Int(max(m.dur - m.livePos(at: timeline.date), 0))))
-                    .font(.system(size: 10).monospacedDigit())
             }
         }
-        .foregroundColor(.white.opacity(0.7))
+        .font(.system(size: 10, weight: .medium, design: .rounded).monospacedDigit())
+        .foregroundColor(.white.opacity(0.78))
     }
 
     private var playButton: some View {
@@ -2328,8 +2709,7 @@ struct IslandView: View {
                                     Text(u.lastPathComponent).font(.system(size: 11)).lineLimit(1)
                                 }
                                 .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(Color.white.opacity(0.15))
-                                .clipShape(Capsule())
+                                .background(IslandInset(shape: Capsule(), highlighted: true))
                             }
                             .buttonStyle(PressStyle())
                             .onDrag { NSItemProvider(object: u as NSURL) }
@@ -2338,7 +2718,7 @@ struct IslandView: View {
                                 Button("AirDrop…") { files.send([u]) }
                                 Button("Remove") { m.shelf.removeAll { $0 == u } }
                             }
-                            .transition(.scale.combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.95).combined(with: .opacity))
                         }
                     }
                 }
@@ -2352,7 +2732,13 @@ struct IslandView: View {
                 }
                     .font(.system(size: 12, weight: .semibold))
                     .frame(width: m.receivingFiles ? 112 : 84, height: 26)
-                    .background(.blue.opacity(m.airDropOn ? 0.95 : 0.32), in: Capsule())
+                    .background {
+                        Capsule().fill(LinearGradient(colors: [.cyan.opacity(0.62), .blue.opacity(0.83)],
+                                                      startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .opacity(m.airDropOn ? 1 : 0.60)
+                            .overlay(Capsule().strokeBorder(.white.opacity(m.airDropOn ? 0.75 : 0.24),
+                                                            lineWidth: 0.7))
+                    }
                     .foregroundStyle(.white)
                     .contentShape(Capsule())
             }
@@ -2362,15 +2748,17 @@ struct IslandView: View {
                 files.receive(providers) { files.send($0) }
             }
         }
-        .foregroundColor(.white.opacity(0.75))
+        .foregroundColor(.white.opacity(0.88))
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(m.receivingFiles ? 0.8 : 0.2),
-                              style: StrokeStyle(lineWidth: 1, dash: m.shelf.isEmpty ? [4] : []))
-        )
-        .animation(.easeOut(duration: 0.2), value: m.dropOn)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            shape.fill(.black.opacity(0.14))
+            shape.strokeBorder(Color.white.opacity(m.receivingFiles ? 0.58 : 0.18),
+                               style: StrokeStyle(lineWidth: 0.8, lineCap: .round, dash: m.shelf.isEmpty ? [4] : []))
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: m.airDropOn)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: m.dropOn)
     }
 }
 
@@ -2421,7 +2809,7 @@ struct FullLyricsView: View {
                         Text("Close").font(.system(size: 14, weight: .semibold))
                     }
                     .padding(.horizontal, 16).frame(height: 36)
-                    .background(AlbumGlass(shape: Capsule(), tint: m.tint))
+                    .modifier(LyricGlass(palette: m.palette))
                     .contentShape(Capsule())
                 }
                 .buttonStyle(PressStyle())
@@ -2431,7 +2819,8 @@ struct FullLyricsView: View {
                 .padding(.top, top).padding(.trailing, 24)
             }
             .frame(width: size.width, height: size.height)
-            .background(AlbumBackdrop(art: m.art, tint: m.tint))
+            .modifier(FullScreenGlassGroup())
+            .background(AlbumBackdrop(art: m.art, palette: m.palette))
             .clipped()
         }
         .foregroundStyle(.white)
@@ -2441,35 +2830,52 @@ struct FullLyricsView: View {
 }
 
 // Keep the artwork's aspect ratio out of the player's layout calculation.
+private struct FullScreenGlassGroup: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: 0) { content }
+        } else {
+            content
+        }
+    }
+}
+
 private struct AlbumBackdrop: View {
     let art: NSImage?
-    let tint: Color
+    let palette: AlbumPalette
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
             ZStack {
                 Color(red: 0.075, green: 0.077, blue: 0.115)
-                if let art {
+                if let art, !opaque {
                     Image(nsImage: art).resizable().scaledToFill()
                         .frame(width: size.width, height: size.height)
                         .clipped()
-                        .saturation(1.65)
+                        .saturation(1.30)
                         .blur(radius: min(115, size.height * 0.12), opaque: true)
                         .scaleEffect(1.12)
                         .id(ObjectIdentifier(art)).transition(.opacity)
                 }
-                RadialGradient(colors: [tint.opacity(0.74), .clear],
+                RadialGradient(colors: [palette.wash.opacity(0.70), .clear],
                                center: UnitPoint(x: 0.22, y: 0.32),
                                startRadius: 0, endRadius: size.width * 0.58)
-                LinearGradient(colors: [.black.opacity(0.24), .black.opacity(0.53), .black.opacity(0.61)],
+                RadialGradient(colors: [palette.edge.opacity(0.46), .clear],
+                               center: UnitPoint(x: 0.88, y: 0.95),
+                               startRadius: 0, endRadius: size.width * 0.62)
+                LinearGradient(colors: [.black.opacity(0.30), .black.opacity(0.59), .black.opacity(0.65)],
                                startPoint: .leading, endPoint: .trailing)
                 LinearGradient(colors: [.black.opacity(0.19), .clear, .black.opacity(0.53)],
                                startPoint: .top, endPoint: .bottom)
+                if contrast == .increased { Color.black.opacity(0.40) }
             }
             .frame(width: size.width, height: size.height)
             .clipped()
-            .animation(.easeInOut(duration: 0.75), value: art)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.58), value: art)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -2499,7 +2905,7 @@ private struct FullPlayer: View {
                     cover(side: width)
                     HStack(spacing: 14) {
                         trackInfo(size: 26 * scale)
-                        if m.playing { EQ(tint: m.tint).scaleEffect(1.22).padding(.trailing, 5) }
+                        if m.playing { EQ(tint: m.palette.accent).scaleEffect(1.22).padding(.trailing, 5) }
                     }
                     if m.hasTrack {
                         VStack(spacing: 12 * scale) {
@@ -2514,26 +2920,11 @@ private struct FullPlayer: View {
     }
 
     private func cover(side: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: min(30, side * 0.085 + 5), style: .continuous)
-        return ZStack {
-            if let art = m.art {
-                Image(nsImage: art).resizable().scaledToFill()
-                    .id(ObjectIdentifier(art)).transition(.opacity)
-            } else {
-                LinearGradient(colors: [m.tint.opacity(0.74), .black.opacity(0.45)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                Image(systemName: "music.note").font(.system(size: side * 0.32))
-                    .foregroundStyle(.white.opacity(0.65))
-            }
-        }
-        .frame(width: side, height: side)
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(.white.opacity(0.22), lineWidth: 0.9))
-        .shadow(color: .black.opacity(0.40), radius: side * 0.085, y: side * 0.052)
-        .scaleEffect(compact || m.playing || reduceMotion ? 1 : 0.94)
-        .animation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.84), value: m.playing)
-        .animation(.easeInOut(duration: 0.45), value: m.art)
-        .accessibilityHidden(true)
+        AlbumCover(art: m.art, side: side, radius: min(30, side * 0.085 + 5))
+            .shadow(color: .black.opacity(0.26), radius: side * 0.021, y: side * 0.013)
+            .shadow(color: .black.opacity(0.40), radius: side * 0.085, y: side * 0.052)
+            .scaleEffect(compact || m.playing || reduceMotion ? 1 : 0.94)
+            .animation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.84), value: m.playing)
     }
 
     private func trackInfo(size: CGFloat) -> some View {
@@ -2575,9 +2966,6 @@ private struct FullPlayer: View {
             transport("forward.fill", "Next track", command: "next track", scale: scale)
         }
         .buttonStyle(PressStyle())
-        .padding(.horizontal, 16 * scale)
-        .padding(.vertical, 5 * scale)
-        .background(AlbumGlass(shape: Capsule(), tint: m.tint))
         .frame(maxWidth: compact ? nil : .infinity)
     }
 
@@ -2585,9 +2973,13 @@ private struct FullPlayer: View {
         Button { m.control(command) } label: {
             Image(systemName: symbol)
                 .font(.system(size: (command == "playpause" ? 31 : 23) * scale, weight: .semibold))
-                .frame(width: 49 * scale, height: 48 * scale)
+                .frame(width: (command == "playpause" ? 64 : 48) * scale, height: (command == "playpause" ? 64 : 48) * scale)
+                .background(Circle().fill(Color.white.opacity(command == "playpause" ? 0.18 : 0)))
+                .overlay(Circle().strokeBorder(Color.white.opacity(command == "playpause" ? 0.24 : 0), lineWidth: 1))
                 .contentShape(Rectangle())
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: symbol)
         .accessibilityLabel(label)
         .help(label)
     }
@@ -2597,6 +2989,27 @@ private struct FullPlayer: View {
 final class NotchPanel: NSPanel {
     var keepLyricsKey = false
     override var canBecomeKey: Bool { !keepLyricsKey }
+
+    // Only handle shortcuts owned by the focused text view in this panel.
+    func handleEditingKey(_ event: NSEvent, pasteboard: NSPasteboard = .general) -> Bool {
+        guard event.window === self || (event.window == nil && isKeyWindow),
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+              let editor = firstResponder as? NSTextView else { return false }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "c" where editor.selectedRange().length > 0:
+            if editor is ReplyTextView {
+                // Paste reply text without carrying the island's white foreground.
+                pasteboard.clearContents()
+                return pasteboard.setString((editor.string as NSString).substring(with: editor.selectedRange()), forType: .string)
+            }
+            editor.copy(nil)
+        case "a": editor.selectAll(nil)
+        case "v" where editor.isEditable: editor.paste(nil)
+        case "x" where editor.isEditable: editor.cut(nil)
+        default: return false
+        }
+        return true
+    }
 }
 
 // Presentation options cover native full-screen Spaces. Borderless video and
@@ -2807,20 +3220,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return nil
                 }
             }
-            guard self.model.page != .home, event.window === self.panel else { return event }
-            if event.keyCode == 53 { self.model.page = .home; return nil }
-            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-               let editor = self.panel.firstResponder as? NSTextView {
-                switch event.charactersIgnoringModifiers {
-                case "v": editor.paste(nil)
-                case "c": editor.copy(nil)
-                case "a": editor.selectAll(nil)
-                case "x": editor.cut(nil)
-                default: return event
-                }
-                return nil
-            }
-            return event
+            guard self.model.page != .home else { return event }
+            if event.window === self.panel && event.keyCode == 53 { self.model.page = .home; return nil }
+            return self.panel.handleEditingKey(event) ? nil : event
         }
 
         model.onFullscreen = { [weak self] in self?.toggleFull() }

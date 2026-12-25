@@ -10,9 +10,15 @@ struct ChatModel: Decodable, Identifiable {
 }
 
 struct ChatExchange: Identifiable {
-    let id = UUID()
+    var id = UUID()
     let question: String
     let answer: String
+
+    @MainActor static func copy(_ text: String, to pasteboard: NSPasteboard) -> Bool {
+        guard !text.isEmpty else { return false }
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
+    }
 }
 
 enum ChatAPI {
@@ -108,11 +114,17 @@ enum ChatAPI {
 final class IslandChat: ObservableObject {
     enum Activity { case idle, authorizing, loading, answering, signingOut }
     @Published var draft = ""
-    @Published var selection = ""
-    @Published var models: [ChatModel] = []
+    @Published private(set) var selection = ""
+    @Published private(set) var models: [ChatModel] = []
     @Published var history: [ChatExchange] = []
     @Published var question = ""
     @Published var incoming = ""
+    private var replyID = UUID()
+    // Keep the text view and its selection alive as a stream becomes a saved reply.
+    var visibleExchanges: [ChatExchange] {
+        guard !question.isEmpty else { return history }
+        return history + [ChatExchange(id: replyID, question: question, answer: incoming)]
+    }
     @Published var activity = Activity.idle
     @Published var issue: ChatIssue?
     @Published var welcome = false
@@ -120,6 +132,12 @@ final class IslandChat: ObservableObject {
     @Published private var session: ChatSession?
     private var loaded = false
     private var operation: Task<Void, Never>?
+    private let preferences: UserDefaults
+
+    init(preferences: UserDefaults = MusicPlayer.preferences) {
+        self.preferences = preferences
+    }
+
     var connected: Bool { session != nil }
     var ready: Bool { connected && !models.isEmpty && issue != .expired && issue != .noPlan && issue != .invalidLogin }
     var busy: Bool { activity != .idle }
@@ -174,13 +192,24 @@ final class IslandChat: ObservableObject {
     private func loadModels() async throws {
         let choices = try await ChatAPI.models(currentSession())
         try Task.checkCancellation()
+        setModels(choices)
+        welcome = !preferences.bool(forKey: "chat.welcomed")
+    }
+
+    func setModels(_ choices: [ChatModel]) {
         models = choices
-        if !choices.contains(where: { $0.id == selection }) { selection = choices[0].id }
-        welcome = !MusicPlayer.preferences.bool(forKey: "chat.welcomed")
+        let saved = preferences.string(forKey: "chat.model")
+        selection = choices.first { $0.id == saved }?.id ?? choices.first?.id ?? ""
+    }
+
+    func chooseModel(_ id: String) {
+        guard !busy, models.contains(where: { $0.id == id }) else { return }
+        selection = id
+        preferences.set(id, forKey: "chat.model")
     }
 
     func acknowledge() {
-        MusicPlayer.preferences.set(true, forKey: "chat.welcomed")
+        preferences.set(true, forKey: "chat.welcomed")
         welcome = false
     }
 
@@ -189,7 +218,10 @@ final class IslandChat: ObservableObject {
     func connect(newAccount: Bool = false) {
         run(.authorizing) {
             let login = try await ChatLogin.connect(previous: self.session, newAccount: newAccount)
-            if self.session?.subject != login.subject { self.clear() }
+            if self.session?.subject != login.subject {
+                self.clear()
+                self.preferences.removeObject(forKey: "chat.model")
+            }
             self.session = login
             self.loaded = true
             self.activity = .loading
@@ -213,6 +245,7 @@ final class IslandChat: ObservableObject {
                 if !revoked { self.revokeFailed = true; return }
             }
             try ChatVault.clear()
+            self.preferences.removeObject(forKey: "chat.model")
             self.revokeFailed = false
             self.clear()
             self.models = []
@@ -226,6 +259,7 @@ final class IslandChat: ObservableObject {
         guard canSend else { return }
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         draft = ""
+        replyID = UUID()
         question = prompt
         run(.answering) {
             let session = try await self.currentSession()
@@ -234,7 +268,7 @@ final class IslandChat: ObservableObject {
                 if !Task.isCancelled { self.incoming = text }
             }
             try Task.checkCancellation()
-            self.history.append(ChatExchange(question: prompt, answer: answer))
+            self.history.append(ChatExchange(id: self.replyID, question: prompt, answer: answer))
             self.question = ""
         }
     }
@@ -260,16 +294,113 @@ struct ChatMark: View {
     }
 }
 
+// A nonactivating panel has no standard Edit menu. Give selection to the same
+// native first-responder chain used by the prompt field and its shortcut handler.
+final class ReplyTextView: NSTextView {
+    override var needsPanelToBecomeKey: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
+
+    func display(_ text: String) {
+        guard string != text, let storage = textStorage else { return }
+        let range = selectedRange()
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: style
+        ]
+        // Streaming adds text to the end. Do not replace already selected words.
+        let appending = text.utf8.starts(with: string.utf8)
+        let start = appending ? storage.length : 0
+        let tail = (text as NSString).substring(from: start)
+        storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start),
+                                  with: NSAttributedString(string: tail, attributes: attributes))
+        if appending, range.length > 0 { setSelectedRange(range) }
+        invalidateIntrinsicContentSize()
+    }
+}
+
+struct SelectableReply: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> ReplyTextView {
+        let view = ReplyTextView(frame: .zero)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isRichText = false
+        view.drawsBackground = false
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = true
+        view.isHorizontallyResizable = false
+        view.isVerticallyResizable = false
+        view.setAccessibilityLabel("ChatGPT reply")
+        return view
+    }
+
+    func updateNSView(_ view: ReplyTextView, context: Context) {
+        view.display(text)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView view: ReplyTextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0,
+              let container = view.textContainer, let layout = view.layoutManager else { return nil }
+        let size = CGSize(width: width, height: .greatestFiniteMagnitude)
+        if container.size != size { container.size = size }
+        layout.ensureLayout(for: container)
+        return CGSize(width: width, height: ceil(layout.usedRect(for: container).height))
+    }
+}
+
+private struct ChatReply: View {
+    let text: String
+    @LyricState private var copied: Bool?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            SelectableReply(text: text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                copied = ChatExchange.copy(text, to: .general)
+            } label: {
+                Label(copied == true ? "Copied" : copied == false ? "Retry copy" : "Copy reply",
+                      systemImage: copied == true ? "checkmark" : "doc.on.doc")
+                    .font(.caption)
+                    .frame(minHeight: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressStyle())
+            .foregroundStyle(copied == true ? Color.mint : .white.opacity(0.78))
+            .task(id: copied) {
+                guard copied != nil else { return }
+                do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
+                copied = nil
+            }
+            .onChange(of: text) { _, _ in copied = nil }
+        }
+    }
+}
+
 struct ChatPage: View {
     @ObservedObject var chat: IslandChat
     let back: () -> Void
     @FocusState private var typing: Bool
+    @LyricState private var settingsOpen = false
 
     var body: some View {
         VStack(spacing: 10) {
             header
             if chat.activity == .authorizing || chat.activity == .signingOut || chat.activity == .loading {
                 waiting
+            } else if settingsOpen && chat.connected {
+                settings
             } else if chat.revokeFailed {
                 VStack(spacing: 12) {
                     Text("Couldn’t revoke this session online.").bold()
@@ -289,7 +420,7 @@ struct ChatPage: View {
                     usageLink
                     Button("Got It") { chat.acknowledge() }
                         .bold().padding(.horizontal, 20).padding(.vertical, 9)
-                        .background(.white.opacity(0.16), in: Capsule())
+                        .background(IslandInset(shape: Capsule(), highlighted: true))
                 }.frame(maxHeight: .infinity)
             } else {
                 conversation
@@ -307,32 +438,69 @@ struct ChatPage: View {
 
     private var header: some View {
         HStack {
-            Button(action: back) { Label("Back", systemImage: "chevron.left").frame(height: 28) }
+            Button {
+                if settingsOpen { settingsOpen = false } else { back() }
+            } label: {
+                Label("Back", systemImage: "chevron.left").frame(height: 28)
+            }
             Spacer()
-            if chat.connected {
+            if chat.connected && !settingsOpen {
                 if chat.ready && !chat.welcome {
                     Button { chat.clear(); typing = true } label: { Image(systemName: "square.and.pencil") }
                         .help("New chat").accessibilityLabel("New chat").disabled(chat.busy)
                 }
-                Menu {
-                    if chat.ready {
-                        Picker("Model", selection: $chat.selection) {
-                            ForEach(chat.models) { model in Text(model.label).tag(model.id) }
-                        }
-                    }
-                    Button("Manage Usage") { NSWorkspace.shared.open(ChatLogin.settings) }
-                    Divider()
-                    Button("Sign Out") { chat.signOut() }
-                } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                Button { settingsOpen = true } label: {
+                    Image(systemName: "ellipsis.circle").frame(width: 28, height: 28).contentShape(Rectangle())
+                }
                     .help("ChatGPT settings").accessibilityLabel("ChatGPT settings").disabled(chat.busy)
             }
         }
+        .buttonStyle(PressStyle())
         .overlay {
             HStack(spacing: 6) {
                 ChatMark().frame(width: 18, height: 18)
-                Text("ChatGPT").fontWeight(.bold)
+                Text(settingsOpen ? "ChatGPT settings" : "ChatGPT").fontWeight(.bold)
             }.allowsHitTesting(false)
+        }
+    }
+
+    // Native submenus can extend beyond the panel's outside-click boundary.
+    private var settings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if chat.ready {
+                Text("Model").font(.caption.bold()).foregroundStyle(.secondary)
+                ScrollView {
+                    VStack(spacing: 3) {
+                        ForEach(chat.models) { model in
+                            let selected = model.id == chat.selection
+                            Button {
+                                chat.chooseModel(model.id)
+                                settingsOpen = false
+                            } label: {
+                                HStack {
+                                    Text(model.label).lineLimit(1)
+                                    Spacer()
+                                    if selected { Image(systemName: "checkmark") }
+                                }
+                                .padding(.horizontal, 10).frame(height: 32)
+                                .background {
+                                    let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    if selected { IslandInset(shape: shape, highlighted: true) }
+                                    else { shape.fill(.white.opacity(0.045)) }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+            } else { Spacer() }
+            Divider()
+            HStack {
+                usageLink
+                Spacer()
+                Button("Sign Out") { settingsOpen = false; chat.signOut() }
+            }.frame(height: 26)
         }
     }
 
@@ -381,19 +549,15 @@ struct ChatPage: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(chat.history) { item in
+                    ForEach(chat.visibleExchanges) { item in
                         prompt(item.question)
-                        Text(verbatim: item.answer).textSelection(.enabled)
-                    }
-                    if !chat.question.isEmpty {
-                        prompt(chat.question)
-                        if chat.incoming.isEmpty {
+                        if item.answer.isEmpty {
                             HStack {
                                 ProgressView().controlSize(.mini)
                                 Text("Thinking…").foregroundStyle(.secondary)
                             }
                         } else {
-                            Text(verbatim: chat.incoming).textSelection(.enabled)
+                            ChatReply(text: item.answer)
                         }
                     }
                     Color.clear.frame(height: 1).id("last")
@@ -406,16 +570,23 @@ struct ChatPage: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .onChange(of: chat.history.count) { _, _ in proxy.scrollTo("last") }
-            .onChange(of: chat.incoming) { _, _ in proxy.scrollTo("last") }
-            .onChange(of: chat.question) { _, _ in proxy.scrollTo("last") }
+            .onChange(of: chat.history.count) { _, _ in followReply(proxy) }
+            .onChange(of: chat.incoming) { _, _ in followReply(proxy) }
+            .onChange(of: chat.question) { _, _ in followReply(proxy) }
         }
+    }
+
+    private func followReply(_ proxy: ScrollViewProxy) {
+        if let reply = NSApp.keyWindow?.firstResponder as? ReplyTextView,
+           reply.selectedRange().length > 0 { return }
+        proxy.scrollTo("last")
     }
 
     private func prompt(_ text: String) -> some View {
         Text(verbatim: text).textSelection(.enabled)
             .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            .background(IslandInset(shape: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                                    highlighted: true))
             .frame(maxWidth: 380, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -440,13 +611,21 @@ struct ChatPage: View {
                 .accessibilityLabel(chat.busy ? "Stop" : "Send")
             }
             .padding(.leading, 14).padding(.trailing, 7).padding(.vertical, 7)
-            .background(.white.opacity(0.11), in: Capsule())
+            .background(IslandInset(shape: Capsule()))
             HStack(spacing: 8) {
-                Text("Using ChatGPT plan").foregroundStyle(.secondary)
+                Text("Using ChatGPT plan").foregroundStyle(.white.opacity(0.70))
                 usageLink
                 Spacer()
-                Text(chat.models.first { $0.id == chat.selection }?.label ?? "")
-                    .foregroundStyle(.secondary).lineLimit(1)
+                Button { settingsOpen = true } label: {
+                    HStack(spacing: 4) {
+                        Text(chat.models.first { $0.id == chat.selection }?.label ?? "Model").lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 9))
+                    }
+                    .frame(minHeight: 22).contentShape(Rectangle())
+                }
+                .help("Change model")
+                .buttonStyle(PressStyle())
+                .disabled(chat.busy)
             }.font(.system(size: 11)).padding(.horizontal, 5)
         }
         .onAppear { typing = true }
