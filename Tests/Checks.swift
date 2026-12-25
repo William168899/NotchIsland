@@ -190,18 +190,23 @@ import AVFoundation
     let preview = CALayer()
     var report: (@MainActor (IslandCamera.Phase) -> Void)?
     var stops = 0
+    var trackingStates: [Bool] = []
+    func setTrackingEnabled(_ enabled: Bool) { trackingStates.append(enabled) }
 
     func start(_ update: @escaping @MainActor (IslandCamera.Phase) -> Void) { report = update }
     func stop() { stops += 1 }
 }
 
 @MainActor private func checkCamera() {
+    let suite = "com.notchisland.tests.camera.\(UUID().uuidString)"
+    let preferences = UserDefaults(suiteName: suite)!
+    defer { preferences.removePersistentDomain(forName: suite) }
     var permission = AVAuthorizationStatus.notDetermined
     var answer: CheckedContinuation<Bool, Never>?
     var feeds: [TestCameraFeed] = []
     let camera = IslandCamera(authorization: { permission }, request: {
         await withCheckedContinuation { answer = $0 }
-    }, makeFeed: {
+    }, preferences: preferences, makeFeed: {
         let feed = TestCameraFeed()
         feeds.append(feed)
         return feed
@@ -229,6 +234,15 @@ import AVFoundation
     precondition(camera.phase == .starting && feeds.count == 1)
     feeds[0].report?(.live)
     precondition(camera.phase == .live && camera.preview === feeds[0].preview)
+    precondition(camera.trackingEnabled && feeds[0].trackingStates == [true])
+    camera.toggleTracking()
+    precondition(!camera.trackingEnabled && feeds[0].trackingStates == [true, false])
+    let offFeed = TestCameraFeed()
+    let restoredOff = IslandCamera(authorization: { .authorized }, preferences: UserDefaults(suiteName: suite)!, makeFeed: { offFeed })
+    precondition(!restoredOff.trackingEnabled)
+    restoredOff.open()
+    precondition(offFeed.trackingStates == [false])
+    restoredOff.stop()
     camera.stop()
     camera.stop()
     precondition(camera.preview == nil && feeds[0].stops == 1)
@@ -236,6 +250,15 @@ import AVFoundation
     camera.open()
     feeds[0].report?(.live)
     precondition(camera.phase == .starting && feeds.count == 2)
+    precondition(!camera.trackingEnabled && feeds[1].trackingStates == [false])
+    camera.toggleTracking()
+    precondition(camera.trackingEnabled && feeds[1].trackingStates == [false, true])
+    let onFeed = TestCameraFeed()
+    let restoredOn = IslandCamera(authorization: { .authorized }, preferences: UserDefaults(suiteName: suite)!, makeFeed: { onFeed })
+    precondition(restoredOn.trackingEnabled)
+    restoredOn.open()
+    precondition(onFeed.trackingStates == [true])
+    restoredOn.stop()
     feeds[1].report?(.missing)
     precondition(camera.phase == .missing && camera.preview == nil && feeds[1].stops == 1)
     camera.open()
