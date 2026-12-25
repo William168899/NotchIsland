@@ -2,8 +2,8 @@
 # Build a universal, ad-hoc signed setup app on macOS with the macOS 26 SDK or later.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.1.3}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.1.3" >&2; exit 1; }
+VERSION="${1:-1.1.10}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.1.10" >&2; exit 1; }
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchIsland.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 app="$work/NotchIsland Setup.app"

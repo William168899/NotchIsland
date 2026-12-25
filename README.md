@@ -1,6 +1,8 @@
 # NotchIsland
 
-**[Download for Mac ↓](https://github.com/William168899/NotchIsland/releases/latest/download/NotchIsland-Setup.zip)** · macOS 15 or later · Apple silicon and Intel · [Releases](https://github.com/William168899/NotchIsland/releases)
+## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/latest/download/NotchIsland-Setup.zip)
+
+macOS 15 or later · Apple silicon and Intel · [Releases](https://github.com/William168899/NotchIsland/releases)
 
 Pause at the very top center of your screen to control music, check the weather, ask ChatGPT or start a timer. Drag files there to save them for later or send them with AirDrop.
 
@@ -11,7 +13,7 @@ Pause at the very top center of your screen to control music, check the weather,
 ## Install
 
 1. **[Download NotchIsland Setup](https://github.com/William168899/NotchIsland/releases/latest/download/NotchIsland-Setup.zip)** and double-click the ZIP if your browser hasn’t opened it.
-2. Open **NotchIsland Setup** and click **Install**. It starts now and at login for your account. You can keep Setup in Downloads for updates or removal.
+2. Open **NotchIsland Setup** and click **Install**. It starts now and at login for your account. After installation, you can move **NotchIsland Setup** to the Trash to keep it out of Spotlight. Download Setup again to update or uninstall.
 3. Look for the capsule in the menu bar. Move your pointer all the way to the top center of your screen and pause briefly to open the island.
 
 No Terminal or Xcode required. Setup installs for the current user.
@@ -53,7 +55,9 @@ Apple mode uses the shortcut’s temperature and English condition text. Sun and
 
 **Open-Meteo (default)**
 
-Each Mac uses its own location after you opt in. If you selected **Use My Location** in 1.1.0 and macOS never responded, the new app retries that request once on upgrade. A location arrow with **—°F** means your Mac has no reading yet. Click it to request access. A crossed-out arrow opens Location Services settings. If a request times out, click the retry icon or right-click and choose **Weather Settings…** to enter a city.
+Right-click the weather icon and choose **Use Open-Meteo at My Location**. Allow location access when macOS asks. A crossed-out arrow opens Location Services settings. You can also right-click and choose **Weather Settings…** to enter a city.
+
+NotchIsland refreshes automatically after your Mac wakes. If Wi-Fi or location is still starting up, it retries after 8 seconds, then after 25 seconds, a minute, two minutes and every five minutes after that. Reconnecting to the network brings the next retry forward. A small clock marks a previous reading during recovery. The app keeps the conditions and their timestamp for up to two hours.
 
 [IslandTools.swift](IslandTools.swift) requests a one-time location fix roughly every 30 minutes and rounds coordinates to the nearest tenth of a degree before requesting the current conditions in Fahrenheit from [Open-Meteo](https://open-meteo.com/). The island does not save your device coordinates. Manual search sends the city or postal code to Open-Meteo and saves the selected place on this Mac. Right-click the temperature and choose **Turn Off Weather** to stop updates and forget the selection.
 
@@ -79,6 +83,7 @@ In full-screen apps, the cover, countdown and answer previews disappear. Hover a
 
 - **Panel and pointer.** [main.swift](main.swift) hosts SwiftUI in a transparent AppKit panel. In the collapsed music view, clicks pass through everywhere except the album cover. Mouse movement and drag tracking tell the panel when to expand. The trigger gets wider while you drag a file.
 - **Now playing.** The app asks running Spotify and Music instances for playback state through AppleScript. It prefers a playing track and reads the artwork when the track changes. Allow Automation access for the player if macOS asks. A separate countdown clock follows the track’s end time and updates the collapsed display at second boundaries between player samples.
+- **Music lighting.** While music plays in the expanded player, NotchIsland analyzes the player’s audio locally. Bass hits lift the wave and light the rim, higher frequencies shape the fine ripples, and sustained sound deepens the album colors. The wave clears when you adjust the timer or volume. Reduce Motion turns off audio analysis and keeps the lighting still.
 - **Synced lyrics.** On track changes, NotchIsland reads the lyrics field Music exposes locally. It uses timestamped lyrics directly and displays plain text in a scrollable view when available. If local timing is unavailable, the app sends the artist and title to [LRCLIB](https://lrclib.net/) and compares duration, title, artist, album and word cues. For recordings without word timestamps it estimates the vocal pace from denser lines. Manual corrections save only timing values under a local identifier for the track and lyric version. It uses word timestamps when available and estimates timing for lyrics with only line timestamps. Spotify artwork also loads from the URL supplied by Spotify. Some songs have no matching lyrics. If the usual lookup misses, a broader title search accepts only a strong match. When no synced match is found, matching plain LRCLIB lyrics can be shown without timing.
 - **Timers and audio.** Each countdown has its own deadline. When one finishes, the island shows **Done** and plays the system alert sound. Core Audio controls the selected output device. A Bluetooth battery percentage appears only when macOS supplies a matching reading.
 

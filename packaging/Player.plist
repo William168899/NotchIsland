@@ -7,8 +7,8 @@
     <key>CFBundleIdentifier</key><string>com.local.notchisland</string>
     <key>CFBundleDisplayName</key><string>NotchIsland</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.1.3</string>
-    <key>CFBundleVersion</key><string>1.1.3</string>
+    <key>CFBundleShortVersionString</key><string>1.1.10</string>
+    <key>CFBundleVersion</key><string>1.1.10</string>
     <key>CFBundleIconFile</key><string>NotchIsland.icns</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSUIElement</key><true/>

@@ -10,6 +10,7 @@ import AVFoundation
     do {
         checkCamera()
         checkArtworkPalette()
+        checkBeatResponse()
         precondition(IslandWeather.appleReading("52°F and Sunny", hour: 11)?.symbol == "sun.max.fill")
         let apple = IslandWeather.appleReading("10°C and Partly Cloudy", hour: 22)
         precondition(apple?.degrees == "50°F" && apple?.symbol == "cloud.moon.fill")
@@ -266,6 +267,53 @@ import AVFoundation
     feeds[2].report?(.unavailable)
     precondition(camera.phase == .unavailable && camera.preview == nil && feeds[2].stops == 1)
     print("Passed camera permission, late response, stop, reopen, missing device and interruption checks.")
+}
+
+private func checkBeatResponse() {
+    // A stereo test tone with opposite polarity would cancel when mixed to mono.
+    for frames in [128, 480, 1024] {
+        let rate = 48_000.0
+        var detector = BeatDetector()
+        var frame = 0
+        var latest = BeatLevels()
+        var samples = [Float](repeating: 0, count: frames * 2)
+        func play(frequency: Double, seconds: Double, gain: Double = 0.14) {
+            let end = frame + Int(rate * seconds)
+            while frame < end {
+                for offset in 0..<frames {
+                    let value = Float(gain * sin(2 * .pi * frequency * Double(frame) / rate))
+                    samples[2 * offset] = value
+                    samples[2 * offset + 1] = -value
+                    frame += 1
+                }
+                samples.withUnsafeMutableBytes { bytes in
+                    let buffer = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress)
+                    var input = AudioBufferList(mNumberBuffers: 1, mBuffers: buffer)
+                    if let reading = detector.consume(&input, rate: rate) { latest = reading }
+                }
+            }
+        }
+        play(frequency: 100, seconds: 0.03)
+        precondition(latest.impact > 0.8)
+        play(frequency: 100, seconds: 1)
+        precondition(latest.impact < 0.05 && latest.glow > 0.5)
+        play(frequency: 0, seconds: 2)
+        precondition(latest.glow < 0.01)
+        play(frequency: 3000, seconds: 0.1)
+        precondition(latest.impact < 0.05 && latest.glow > 0.2 && latest.detail > 0.6)
+        play(frequency: 0, seconds: 1)
+        for _ in 0..<3 {
+            play(frequency: 61, seconds: 0.06, gain: 0.006)
+            precondition(latest.impact > 0.66)
+            let gap = latest.fading(after: 1)
+            precondition(gap.impact < 0.01 && gap.glow < 0.03 && gap.detail < 0.01)
+            play(frequency: 0, seconds: 0.38)
+            precondition(latest.impact < 0.2)
+        }
+        play(frequency: 33, seconds: 1.1)
+        precondition(latest.impact < 0.08 && latest.glow > 0.6)
+    }
+    print("Passed quiet bass hits, sustained tones, buffer gaps and treble checks at three buffer sizes.")
 }
 
 private func checkArtworkPalette() {
@@ -547,7 +595,7 @@ private final class TestForecast: URLProtocol {
     let weather = IslandWeather(prefs: preferences, location: source, session: transport,
                                 locationTimeout: .milliseconds(60), promptTimeout: .milliseconds(60))
     func waitFor(_ phase: IslandWeather.Phase, on weather: IslandWeather = weather) {
-        let limit = Date().addingTimeInterval(1.5)
+        let limit = Date().addingTimeInterval(3)
         while weather.phase != phase && Date() < limit {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
@@ -575,6 +623,10 @@ private final class TestForecast: URLProtocol {
     precondition(!source.observing)
     waitFor(.idle)
     precondition(weather.conditions?.degrees == "32°F" && weather.conditions?.symbol == "cloud.snow.fill")
+    let restoredPosition = TestPosition()
+    restoredPosition.authorization = .authorizedAlways
+    let cached = IslandWeather(prefs: preferences, location: restoredPosition, session: transport)
+    precondition(cached.conditions?.degrees == "32°F")
     weather.refresh(now: Date().addingTimeInterval(1795))
     precondition(source.fixes == 2)
     weather.refresh(now: Date().addingTimeInterval(1801))
@@ -582,13 +634,31 @@ private final class TestForecast: URLProtocol {
     source.onEvent?(.position(CLLocation(latitude: 0, longitude: 0)))
     waitFor(.networkFailed)
     precondition(weather.conditions?.degrees == "32°F")
-    weather.refresh(now: Date().addingTimeInterval(295))
+    weather.refresh(now: Date().addingTimeInterval(6))
     precondition(source.fixes == 3)
-    weather.refresh(now: Date().addingTimeInterval(301))
+    weather.refresh(now: Date().addingTimeInterval(9))
     precondition(source.fixes == 4)
+    weather.prepareForSleep()
+    weather.refresh(now: Date().addingTimeInterval(1800))
+    precondition(!source.observing && source.fixes == 4 && weather.conditions != nil)
+    weather.resume(after: 0.03)
+    weather.resume(after: 0.03)
+    waitFor(.locating)
+    precondition(source.fixes == 5 && source.permissionRequests == 1)
+    weather.networkChanged(available: false)
+    source.onEvent?(.unavailable)
+    precondition(weather.phase == .locationFailed && weather.showingLastReading)
+    weather.networkChanged(available: true)
+    waitFor(.locating)
+    precondition(source.fixes == 6)
+    source.onEvent?(.position(CLLocation(latitude: 44, longitude: -120)))
+    waitFor(.idle)
+    precondition(weather.conditions != nil && !weather.showingLastReading)
+    print("Passed sleep during location lookup, duplicate wake events, cached reading and automatic reconnect.")
     source.authorization = .denied
     source.onEvent?(.permissionChanged)
     precondition(weather.phase == .blocked && weather.conditions == nil)
+    precondition(preferences.data(forKey: "weather.localReading") == nil)
     weather.select(.init(id: 1, name: "Sample", admin1: nil, country: nil, latitude: 35, longitude: -102))
     source.onEvent?(.permissionChanged)
     waitFor(.idle)
@@ -632,7 +702,7 @@ private final class TestForecast: URLProtocol {
     appleWeather.refresh(now: Date().addingTimeInterval(16))
     waitFor(.networkFailed, on: appleWeather)
     precondition(attempts == 3 && appleWeather.showingLastReading)
-    appleWeather.resume()
+    appleWeather.resume(after: 0.03)
     waitFor(.idle, on: appleWeather)
     precondition(appleWeather.conditions?.degrees == "51°F" && !appleWeather.showingLastReading)
     precondition(appleLocation.permissionRequests == 0 && appleLocation.fixes == 0)

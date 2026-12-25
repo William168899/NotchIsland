@@ -1684,6 +1684,27 @@ struct IslandInset<S: InsettableShape>: View {
     }
 }
 
+// Inset for the timer and volume controls.
+private struct ControlBezel: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    var active = false
+
+    var body: some View {
+        let shape = Capsule(style: .continuous)
+        shape.fill(LinearGradient(colors: [
+            .black.opacity(active ? 0.16 : 0.32), .black.opacity(0.10), .white.opacity(active ? 0.18 : 0.065)
+        ], startPoint: .top, endPoint: .bottom))
+        .overlay {
+            shape.strokeBorder(LinearGradient(colors: [
+                .white.opacity(0.22), .white.opacity(0.065), .white.opacity(active ? 0.50 : 0.29)
+            ], startPoint: .topLeading, endPoint: .bottomTrailing),
+                               lineWidth: contrast == .increased ? 1.1 : 0.65)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct AlbumCover: View {
     let art: NSImage?
     let side: CGFloat
@@ -1740,48 +1761,124 @@ private struct LyricGlass: ViewModifier {
     }
 }
 
-// Low-frequency transient detector. Raw audio is never retained or written.
-private struct BeatDetector {
-    var low = 0.0, baseline = 0.0, previous = 0.0, pulse = 0.0
-    var sinceBeat = 1.0, sinceUpdate = 0.0
-    mutating func consume(_ input: UnsafePointer<AudioBufferList>, rate: Double) -> Double? {
+struct BeatLevels {
+    var impact = 0.0
+    var glow = 0.0
+    var detail = 0.0
+
+    // Use the same release between callbacks and when the player stops
+    // supplying audio buffers. Each 10 ms window multiplies impact by 0.94.
+    static let release = 0.94
+
+    func fading(after seconds: TimeInterval) -> Self {
+        let age = max(0, seconds)
+        let gap = max(0, age - 0.04)
+        return Self(impact: impact * pow(Self.release, age * 100),
+                    glow: glow * exp(-gap / 0.29), detail: detail * exp(-gap / 0.09))
+    }
+}
+
+// Analyze 10 ms windows so the response is independent of the output device's
+// buffer size. Measure stereo energy before mixing to preserve wide bass hits.
+struct BeatDetector {
+    private var low = SIMD2<Double>.zero
+    private var bass = SIMD2<Double>.zero
+    private var lastSample = SIMD2<Double>.zero
+    private var bassPower = 0.0
+    private var previousBassPower = 0.0
+    private var previousPower = 0.0
+    private var detailPower = 0.0
+    private var power = 0.0
+    private var frames = 0
+    private var baseline = 0.0
+    private var recentPeak = 0.0
+    private var sinceBeat = 20
+    private var pending = 0
+    private var levels = BeatLevels()
+
+    mutating func consume(_ input: UnsafePointer<AudioBufferList>, rate: Double) -> BeatLevels? {
         let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        guard let b = buffers.first, let data = b.mData, b.mNumberChannels > 0, rate > 0 else { return nil }
-        let channels = Int(b.mNumberChannels)
-        let count = Int(b.mDataByteSize) / MemoryLayout<Float>.size
-        let frames = count / channels
-        guard frames > 0 else { return nil }
-        let samples = data.assumingMemoryBound(to: Float.self)
-        let alpha = 1.0 - exp(-2.0 * Double.pi * 160.0 / rate)
-        var sum = 0.0
-        for frame in 0..<frames {
-            var mono = 0.0
-            for channel in 0..<channels { mono += Double(samples[frame * channels + channel]) }
-            mono /= Double(channels)
-            guard mono.isFinite else { continue }
-            low += alpha * (mono - low)
-            sum += low * low
+        guard let first = buffers.first, let data = first.mData, first.mNumberChannels > 0,
+              rate.isFinite, rate > 0 else { return nil }
+        let stride = Int(first.mNumberChannels)
+        let count = Int(first.mDataByteSize) / MemoryLayout<Float>.size / stride
+        let left = data.assumingMemoryBound(to: Float.self)
+        let right: UnsafeMutablePointer<Float>
+        if stride > 1 {
+            right = left.advanced(by: 1)
+        } else if buffers.count > 1, let second = buffers[1].mData,
+                  buffers[1].mDataByteSize >= first.mDataByteSize {
+            right = second.assumingMemoryBound(to: Float.self)
+        } else {
+            right = left
         }
-        let dt = Double(frames) / rate
-        let energy = sqrt(sum / Double(frames))
-        sinceBeat += dt
-        pulse *= exp(-dt / 0.24)
-        if energy > max(0.003, baseline * 1.55), energy > previous * 1.12, sinceBeat > 0.18 {
-            pulse = max(pulse, min(1.0, (energy - baseline) / max(0.015, baseline * 1.4)))
-            sinceBeat = 0
+        let window = max(1, Int((rate / 100).rounded()))
+        let alpha = 1 - exp(-2 * Double.pi * 175 / rate)
+        var send = false
+        for frame in 0..<count {
+            let index = frame * stride
+            let l = left[index], r = right[index]
+            let sample = SIMD2(Double(l.isFinite ? l : 0), Double(r.isFinite ? r : 0))
+            let delta = sample - lastSample
+            lastSample = sample
+            low += (sample - low) * alpha
+            bass += (low - bass) * alpha
+            bassPower += (bass * bass).sum()
+            detailPower += (delta * delta).sum()
+            power += (sample * sample).sum()
+            frames += 1
+            if frames >= window {
+                let hit = finishWindow(rate: rate)
+                pending += 1
+                if hit || pending >= 3 { send = true; pending = 0 }
+            }
         }
-        baseline += min(1.0, dt / 0.7) * (energy - baseline)
-        previous = energy
-        sinceUpdate += dt
-        guard sinceUpdate >= 1.0 / 30.0 else { return nil }
-        sinceUpdate = 0
-        return pulse
+        return send ? levels : nil
+    }
+
+    private mutating func finishWindow(rate: Double) -> Bool {
+        // Overlap two windows to smooth the troughs of sustained sub-bass.
+        let energy = sqrt((bassPower + previousBassPower) / Double(4 * frames))
+        let volume = sqrt((power + previousPower) / Double(4 * frames))
+        previousBassPower = bassPower
+        previousPower = power
+        let brightness = sqrt(detailPower / Double(2 * frames)) * (rate / 48_000)
+        frames = 0
+        bassPower = 0
+        detailPower = 0
+        power = 0
+
+        // Compare each attack with its local bass level. The falling peak
+        // keeps individual cycles of a held low note from retriggering.
+        sinceBeat += 1
+        let hit = sinceBeat >= 16 && energy > max(0.0009, baseline * 1.18)
+            && energy > recentPeak * 1.07 && energy > volume * 0.16
+        if hit { sinceBeat = 0 }
+        levels.impact *= BeatLevels.release
+        // Follow the first 50 ms of a kick to its peak. Its first buffer
+        // can contain only a small fraction of its eventual energy.
+        if sinceBeat < 5 && energy > baseline {
+            let strength = (energy - baseline) / max(0.0028, baseline * 0.85)
+            levels.impact = max(levels.impact, min(1, sqrt(strength)))
+        }
+        recentPeak = max(energy, recentPeak * 0.965)
+        baseline += (energy - baseline) * 0.035
+        let target = volume / (volume + 0.025)
+        levels.glow += (target - levels.glow) * (target > levels.glow ? 0.16 : 0.035)
+        let detail = min(1, 3.2 * brightness / max(0.016, volume))
+        levels.detail += (detail - levels.detail) * (detail > levels.detail ? 0.35 : 0.11)
+        return hit
     }
 }
 
 // A private, unmuted process tap is active only while the music glass is visible.
 private final class BeatMeter: ObservableObject {
-    @Published private(set) var pulse = 0.0
+    // TimelineView samples once per frame, even if two audio updates arrived.
+    private var latest = BeatLevels()
+    private var sampledAt = Date.distantPast
+    func levels(at date: Date) -> BeatLevels {
+        latest.fading(after: date.timeIntervalSince(sampledAt))
+    }
     private var tap = AudioObjectID(kAudioObjectUnknown)
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var ioProc: AudioDeviceIOProcID?
@@ -1836,7 +1933,8 @@ private final class BeatMeter: ObservableObject {
             guard let value = detector.consume(input, rate: rate) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.generation == token else { return }
-                self.pulse = value
+                self.latest = value
+                self.sampledAt = Date()
             }
         }) == noErr, let proc = ioProc, AudioDeviceStart(device, proc) == noErr else { stop(); return }
     }
@@ -1855,7 +1953,7 @@ private final class BeatMeter: ObservableObject {
         }
         device = AudioObjectID(kAudioObjectUnknown)
         tap = AudioObjectID(kAudioObjectUnknown)
-        pulse = 0
+        latest = BeatLevels()
     }
     deinit { stop() }
 }
@@ -1864,14 +1962,18 @@ private final class BeatMeter: ObservableObject {
 private struct BeatAlbumGlass: View {
     @ObservedObject var m: Model
     let shape: UnevenRoundedRectangle
+    let showWave: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var meter = BeatMeter()
-    private var enabled: Bool { m.playing && m.musicAppOpen && !reduceMotion }
+    private var enabled: Bool { m.playing && m.musicAppOpen && m.page == .home && !reduceMotion }
     private var bundle: String { MusicPlayer(rawValue: m.activeApp)?.bundleID ?? "" }
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !enabled)) { tl in
+        let frameRate = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30.0 : 60.0
+        TimelineView(.animation(minimumInterval: 1.0 / frameRate, paused: !enabled)) { tl in
             AlbumGlass(shape: shape, palette: m.musicAppOpen ? m.palette : .graphite,
-                       motionTime: m.musicAppOpen ? m.livePos(at: tl.date) : 0, beat: meter.pulse)
+                       showWave: showWave && !reduceMotion,
+                       motionTime: enabled ? m.livePos(at: tl.date) : 0,
+                       levels: enabled ? meter.levels(at: tl.date) : BeatLevels())
         }
         .onAppear { meter.configure(enabled: enabled, bundleID: bundle) }
         .onChange(of: enabled) { meter.configure(enabled: enabled, bundleID: bundle) }
@@ -1880,19 +1982,92 @@ private struct BeatAlbumGlass: View {
     }
 }
 
+// A soft reflection in the middle of the glass, behind the player and lyrics.
+private struct AudioRibbon: View {
+    let palette: AlbumPalette
+    let levels: BeatLevels
+    let time: Double
+
+    var body: some View {
+        Canvas { context, size in
+            let impact = levels.impact
+            let energy = levels.glow
+            let detail = levels.detail
+            let amplitude = 4 * energy + 12 * impact
+            let phase = time * 2.65 + 0.38 * impact
+            let center = size.height / 2
+            let left = CGPoint(x: 0, y: center)
+            let right = CGPoint(x: size.width, y: center)
+            let color = GraphicsContext.Shading.linearGradient(Gradient(colors: [
+                palette.wash.opacity(0), palette.wash, palette.accent, palette.edge, palette.edge.opacity(0)
+            ]), startPoint: left, endPoint: right)
+            let light = GraphicsContext.Shading.linearGradient(Gradient(colors: [
+                palette.accent.opacity(0), palette.accent, palette.accent.opacity(0)
+            ]), startPoint: left, endPoint: right)
+
+            // Treble bends the smaller folds between the two contours.
+            var front = [CGPoint]()
+            var back = [CGPoint]()
+            let steps = 96
+            front.reserveCapacity(steps + 1)
+            back.reserveCapacity(steps + 1)
+            for index in 0...steps {
+                let x = Double(index) / Double(steps)
+                let u = 2 * x - 1
+                let radius = amplitude * (1 - u * u)
+                let wave = sin(7.5 * u - phase)
+                let echo = cos(6 * u + phase * 0.71)
+                let fold = sin(13 * u + phase * 1.35)
+                let ripple = detail * sin(20 * u - phase * 1.6)
+                let near = 0.79 * wave + 0.19 * fold + 0.10 * ripple
+                let far = 0.68 * echo - 0.22 * wave - 0.08 * ripple
+                front.append(CGPoint(x: x * size.width, y: center + near * radius))
+                back.append(CGPoint(x: x * size.width, y: center + far * radius))
+            }
+            var crest = Path()
+            crest.addLines(front)
+            var trough = Path()
+            trough.addLines(back)
+            var surface = crest
+            for point in back.reversed() { surface.addLine(to: point) }
+            surface.closeSubpath()
+
+            context.blendMode = .plusLighter
+            context.opacity = 0.28 + 0.24 * energy + 0.36 * impact
+            var bloom = context
+            bloom.addFilter(.blur(radius: 4))
+            bloom.drawLayer { layer in
+                layer.stroke(crest, with: color, lineWidth: 3 + 4 * impact)
+                layer.stroke(trough, with: color, lineWidth: 3)
+            }
+
+            context.opacity = 0.18 + 0.10 * impact
+            context.fill(surface, with: color, style: FillStyle(eoFill: true))
+            context.opacity = 0.25 + 0.18 * energy + 0.29 * impact
+            context.stroke(trough, with: color, lineWidth: 1.15)
+            context.opacity = 0.34 + 0.30 * energy + 0.27 * impact
+            context.stroke(crest, with: light, lineWidth: 0.8 + 0.35 * detail)
+        }
+        .blur(radius: 0.85)
+        .blendMode(.screen)
+    }
+}
+
 private struct AlbumGlass: View {
     let shape: UnevenRoundedRectangle
     let palette: AlbumPalette
+    let showWave: Bool
     let motionTime: Double
-    let beat: Double
+    let levels: BeatLevels
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let pulse = reduceMotion ? 0 : max(0, min(1, beat))
-        let drift = CGFloat(reduceMotion ? 0 : sin(motionTime * .pi / 6) + 0.20 * pulse)
-        let sway = CGFloat(reduceMotion ? 0 : cos(motionTime * .pi / 8) - 0.15 * pulse)
+        let pulse = reduceMotion ? 0 : levels.impact
+        let glow = reduceMotion ? 0 : levels.glow
+        let drift = sin(motionTime * .pi / 7)
+        let sway = sin(motionTime * .pi / 11)
         ZStack {
             if opaque {
                 shape.fill(Color(white: 0.055))
@@ -1901,56 +2076,95 @@ private struct AlbumGlass: View {
             } else {
                 shape.fill(.regularMaterial)
             }
-            shape.fill(Color(red: 0.022, green: 0.026, blue: 0.044)
-                .opacity(contrast == .increased ? 0.92 : 0.69)
-                .shadow(.inner(color: .black.opacity(0.6), radius: 4, y: -2.2)))
-            shape.fill(RadialGradient(colors: [palette.wash.opacity(0.60 + 0.10 * pulse), palette.wash.opacity(0.19), .clear],
-                                    center: UnitPoint(x: 0.30 + 0.12 * drift, y: 0.34 + 0.05 * sway), startRadius: 0, endRadius: 320))
-                .opacity(contrast == .increased ? 0.55 : 1)
-            shape.fill(RadialGradient(colors: [palette.edge.opacity(0.33 + 0.08 * pulse), .clear],
-                                    center: UnitPoint(x: 0.75 - 0.10 * drift, y: 1.05 - 0.05 * sway), startRadius: 0, endRadius: 240))
-                .opacity(contrast == .increased ? 0.45 : 1)
-            shape.fill(LinearGradient(stops: [
-                .init(color: .black.opacity(0.38), location: 0),
-                .init(color: .clear, location: 0.32),
-                .init(color: .black.opacity(0.21), location: 0.90),
-                .init(color: .black.opacity(0.30), location: 1)
-            ], startPoint: .top, endPoint: .bottom))
-            if !opaque {
-                shape.fill(LinearGradient(colors: [.white.opacity(0.075), .clear, palette.accent.opacity(0.035)],
-                                          startPoint: .topLeading, endPoint: .bottomTrailing))
-                // Catch the cover color along the curved lower edge.
-                shape.strokeBorder(LinearGradient(stops: [
-                    .init(color: .clear, location: 0.48),
-                    .init(color: palette.accent.opacity(0.065), location: 0.94),
-                    .init(color: palette.accent.opacity(0.09), location: 1)
-                ], startPoint: .top, endPoint: .bottom), lineWidth: 2)
+            shape.fill(Color(red: 0.012, green: 0.015, blue: 0.031)
+                .opacity(contrast == .increased ? 0.96 : 0.80))
+            // The two light sources stay near opposite edges, leaving the lyric
+            // area in shadow. The broader wash follows the sustained level.
+            ZStack {
+                shape.fill(RadialGradient(colors: [
+                    palette.wash.opacity(0.71 + 0.16 * glow + 0.13 * pulse),
+                    palette.wash.opacity(0.23 + 0.16 * pulse), .clear
+                ], center: UnitPoint(x: 0.10 + 0.035 * drift, y: 0.31 + 0.08 * sway),
+                   startRadius: 0, endRadius: 204 + 54 * glow + 105 * pulse))
+                shape.fill(RadialGradient(colors: [
+                    palette.edge.opacity(0.51 + 0.22 * glow + 0.26 * pulse),
+                    palette.edge.opacity(0.19 + 0.16 * pulse), .clear
+                ], center: UnitPoint(x: 1.01 - 0.04 * sway, y: 0.92 - 0.10 * drift - 0.17 * pulse),
+                   startRadius: 0, endRadius: 188 + 53 * glow + 92 * pulse))
+                shape.fill(RadialGradient(colors: [
+                    palette.accent.opacity(0.16 + 0.54 * pulse), palette.wash.opacity(0.24 + 0.48 * pulse), .clear
+                ], center: UnitPoint(x: 0.4 + 0.13 * sway, y: 1.09),
+                   startRadius: 0, endRadius: 94 + 46 * glow + 75 * pulse))
             }
-            // Fixed light and a recessed bezel add depth without tracking the pointer.
-            shape.fill(LinearGradient(stops: [
-                .init(color: .white.opacity(opaque ? 0.04 : 0.10), location: 0),
-                .init(color: .clear, location: 0.40),
-                .init(color: .black.opacity(0.15), location: 1)
+            .opacity(contrast == .increased ? 0.50 : 1)
+            if showWave {
+                AudioRibbon(palette: palette, levels: levels, time: motionTime)
+                    .padding(.horizontal, 56)
+                    .frame(height: 64)
+                    .opacity(contrast == .increased ? 0.10 : 0.24)
+                    .transition(.opacity)
+            }
+            shape.fill(LinearGradient(colors: [
+                .black.opacity(0.61), .black.opacity(0.31), .black.opacity(0.20),
+                .black.opacity(0.23), .black.opacity(0.39), .black.opacity(0.43),
+                .black.opacity(0.27), .black.opacity(0.20), .black.opacity(0.50)
             ], startPoint: .top, endPoint: .bottom))
-            shape.inset(by: 2).strokeBorder(LinearGradient(stops: [
-                .init(color: .clear, location: 0),
-                .init(color: .clear, location: 0.38),
-                .init(color: .black.opacity(0.30), location: 1)
-            ], startPoint: .top, endPoint: .bottom), lineWidth: 1.5)
-            // A narrow rim with brighter corners keeps the center of the panel quiet.
-            shape.strokeBorder(LinearGradient(stops: [
-                .init(color: .white.opacity(0.17), location: 0),
-                .init(color: .white.opacity(0.51), location: 0.13),
-                .init(color: .white.opacity(0.10), location: 0.26),
-                .init(color: .white.opacity(0.11), location: 0.60),
-                .init(color: palette.accent.opacity(0.42), location: 0.91),
-                .init(color: .white.opacity(0.20), location: 1)
-            ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: contrast == .increased ? 1.25 : 0.75)
+            shape.fill(LinearGradient(colors: [.white.opacity(opaque ? 0.04 : 0.13), .clear, .clear],
+                                      startPoint: .topLeading, endPoint: .bottomTrailing))
+            bevel(impact: pulse, glow: glow)
+                .padding(.top, -5)
+                .clipped()
         }
         .environment(\.colorScheme, .dark)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.58), value: palette)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showWave)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    // A dark seam separates the glass face from the rounded lip. The outside
+    // catches light at the opposite angle to the inset edge.
+    private func bevel(impact: Double, glow: Double) -> some View {
+        ZStack {
+            shape.strokeBorder(.black.opacity(0.58), lineWidth: 3.5)
+            shape.inset(by: 0.5).strokeBorder(LinearGradient(stops: [
+                .init(color: .white.opacity(0.34), location: 0),
+                .init(color: palette.wash.opacity(0.48), location: 0.14),
+                .init(color: .black.opacity(0.50), location: 0.48),
+                .init(color: palette.edge.opacity(0.30 + 0.36 * glow), location: 0.83),
+                .init(color: palette.accent.opacity(0.31 + 0.24 * impact), location: 1)
+            ], startPoint: .top, endPoint: .bottom), lineWidth: 2.25)
+            shape.inset(by: 3.5).strokeBorder(LinearGradient(colors: [
+                .black.opacity(0.36), .clear, palette.accent.opacity(0.18 + 0.22 * impact)
+            ], startPoint: .top, endPoint: .bottom), lineWidth: 0.65)
+            shape.strokeBorder(LinearGradient(stops: [
+                .init(color: .white.opacity(0.72), location: 0),
+                .init(color: palette.accent.opacity(0.18), location: 0.21),
+                .init(color: .white.opacity(0.77), location: 0.29),
+                .init(color: palette.accent.opacity(0.21), location: 0.46),
+                .init(color: .white.opacity(0.10), location: 0.73),
+                .init(color: .white.opacity(0.86), location: 0.94),
+                .init(color: palette.accent.opacity(0.62), location: 1)
+            ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: contrast == .increased ? 1.25 : 0.65)
+            shape.inset(by: 0.5).strokeBorder(LinearGradient(stops: [
+                .init(color: .white.opacity(0.46), location: 0),
+                .init(color: .clear, location: 0.12),
+                .init(color: palette.accent.opacity(0.52), location: 0.28 + 0.08 * impact),
+                .init(color: .clear, location: 0.49 + 0.10 * impact),
+                .init(color: .white.opacity(0.67), location: 0.97),
+                .init(color: .clear, location: 1)
+            ], startPoint: .leading, endPoint: .trailing), lineWidth: 1.6)
+            .opacity(0.48 + 0.52 * impact)
+            shape.inset(by: 2.1).strokeBorder(LinearGradient(colors: [
+                .clear, palette.accent.opacity(0.33), .white.opacity(0.78),
+                palette.accent.opacity(0.24), .clear
+            ], startPoint: .bottomLeading, endPoint: .topTrailing), lineWidth: 0.55)
+            shape.inset(by: 0.65).strokeBorder(RadialGradient(colors: [
+                .white, palette.accent, palette.wash, .clear
+            ], center: UnitPoint(x: 0.5 + 0.17 * sin(motionTime * 1.45), y: 1),
+               startRadius: 0, endRadius: 46 + impact * 179), lineWidth: 2)
+                .opacity(0.20 * glow + 0.8 * impact)
+        }
     }
 }
 
@@ -1977,6 +2191,11 @@ struct IslandView: View {
     @StateObject private var chat = IslandChat()
 
     private var shelfVisible: Bool { shelf.isVisible(in: m) && study.page == nil && m.page == .home }
+    private var showWave: Bool {
+        m.page == .home && m.musicAppOpen && m.hasTrack && m.playing
+            && !shelfVisible && !timer.hovered && !timer.pinned
+            && !sound.hovered && !sound.pinned
+    }
     private var wide: Bool { m.page != .home || m.musicAppOpen || study.page != nil }
     private var expandedWidth: CGFloat { wide ? g.ow : g.idleWidth }
     private var expandedHeight: CGFloat {
@@ -2052,7 +2271,7 @@ struct IslandView: View {
         .frame(width: islandWidth, height: islandHeight, alignment: .top)
         .background {
             if m.expanded && study.page == nil && m.page != .camera {
-                BeatAlbumGlass(m: m, shape: silhouette)
+                BeatAlbumGlass(m: m, shape: silhouette, showWave: showWave)
                     .transition(.opacity)
             }
         }
@@ -2091,6 +2310,12 @@ struct IslandView: View {
         }
         .onAppear { weather.start() }
         .onDisappear { camera.stop() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
+            weather.prepareForSleep()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+            weather.resume()
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
             weather.resume()
         }
@@ -2317,23 +2542,32 @@ struct IslandView: View {
     var musicBody: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
-                artView(size: 68, radius: 13)
-                    .shadow(color: .black.opacity(0.35), radius: 1.3, y: 1.5)
-                    .shadow(color: .black.opacity(0.40), radius: 6, y: 4)
+                artView(size: 68, radius: 14)
+                    .background {
+                        RoundedRectangle(cornerRadius: 15.5, style: .continuous)
+                            .fill(LinearGradient(colors: [
+                                .white.opacity(0.70), m.palette.accent.opacity(0.27),
+                                .black.opacity(0.48), m.palette.accent.opacity(0.44)
+                            ], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .padding(-1.2)
+                    }
+                    .shadow(color: .black.opacity(0.57), radius: 1.5, y: 1.7)
+                    .shadow(color: .black.opacity(0.48), radius: 7, y: 5)
                 VStack(spacing: 0) {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(m.hasTrack ? m.title : "Nothing playing")
-                                .font(.system(size: 16.5, weight: .semibold))
+                                .font(.system(size: 17, weight: .semibold))
+                                .tracking(-0.25)
                             Text(m.artist.isEmpty ? "Resume in " + m.defaultPlayer.label : m.artist)
                                 .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.76))
+                                .foregroundStyle(.white.opacity(0.80))
                         }
                         .lineLimit(1).minimumScaleFactor(0.88)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .id([m.title, m.artist])
                         .transition(.opacity)
-                        playbackControls.fixedSize()
+                        playbackControls.fixedSize().padding(.horizontal, 6)
                     }
                     Spacer(minLength: 4)
                     progress
@@ -2422,8 +2656,9 @@ struct IslandView: View {
                 Image(systemName: timer.completed ? "timer.circle.fill" : "timer")
                     .symbolEffect(.pulse, options: .repeating, isActive: timer.completed && !reduceMotion)
                     .foregroundColor(timer.completed ? .orange : .white.opacity(timer.timers.isEmpty && !timer.hovered && !timer.pinned ? 0.8 : 1))
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .frame(width: 30, height: 30)
+                    .background { ControlBezel(active: timer.pinned || timer.hovered).padding(0.75) }
                     .contentShape(Rectangle())
             }
             .background {
@@ -2466,8 +2701,9 @@ struct IslandView: View {
             } label: {
                 Image(systemName: "speaker.wave.2.fill")
                     .foregroundColor(.white.opacity(sound.hovered || sound.pinned ? 1 : 0.8))
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .frame(width: 30, height: 30)
+                    .background { ControlBezel(active: sound.pinned || sound.hovered).padding(0.75) }
                     .contentShape(Rectangle())
             }
             .background {
@@ -2685,8 +2921,9 @@ struct IslandView: View {
         let label = m.playing ? "Pause" : m.hasTrack ? "Play" : "Resume in " + m.defaultPlayer.label
         return Button { m.control("playpause") } label: {
             Image(systemName: m.startingPlayer ? "ellipsis" : m.playing ? "pause.fill" : "play.fill")
-                .font(.system(size: m.musicAppOpen ? 20 : 17, weight: .medium))
+                .font(.system(size: m.musicAppOpen ? 18.5 : 17, weight: .medium))
                 .foregroundStyle(.white)
+                .offset(x: m.playing || m.startingPlayer ? 0 : 0.8)
                 .frame(width: 34, height: 34)
                 .contentShape(Rectangle())
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
@@ -2697,7 +2934,7 @@ struct IslandView: View {
     }
 
     private var playbackControls: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Button { m.control("previous track") } label: {
                 Image(systemName: "backward.fill").frame(width: 28, height: 32).contentShape(Rectangle())
             }
@@ -2711,7 +2948,7 @@ struct IslandView: View {
             .disabled(!m.hasTrack)
         }
         .buttonStyle(PressStyle())
-        .font(.system(size: 15, weight: .semibold))
+        .font(.system(size: 14, weight: .semibold))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: m.playing)
     }
 

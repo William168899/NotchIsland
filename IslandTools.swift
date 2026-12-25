@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import CoreLocation
+import Network
 import UniformTypeIdentifiers
 
 enum IslandPage { case home, chat, weather, camera }
@@ -191,14 +192,18 @@ final class IslandWeather: ObservableObject {
     private var lookup: Task<Void, Never>?
     private var search: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var offline = false
+    private var sleeping = false
     private var refreshTimer: Timer?
     private var nextUpdate = Date.distantPast {
         didSet {
             refreshTimer?.invalidate()
             refreshTimer = nil
             guard nextUpdate != .distantFuture else { return }
-            let timer = Timer(fire: nextUpdate, interval: 0, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+            let due = nextUpdate
+            let timer = Timer(fire: due, interval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh(now: max(due, Date())) }
             }
             refreshTimer = timer
             RunLoop.main.add(timer, forMode: .common)
@@ -210,7 +215,8 @@ final class IslandWeather: ObservableObject {
     }
     private var lastReading: Date?
     private let shortcut: () async throws -> String
-    private var shortcutFailures = 0
+    private var failures = 0
+    private var cacheKey: String { apple ? "weather.appleReading" : "weather.localReading" }
     private var shortcutError: ShortcutFailure?
     private enum ShortcutFailure: Error {
         case unavailable, timedOut, unreadable
@@ -225,16 +231,19 @@ final class IslandWeather: ObservableObject {
     }
 
     var showingLastReading: Bool {
-        apple && conditions != nil && (shortcutError != nil || phase == .updating)
+        conditions != nil && (phase != .idle || (lastReading?.timeIntervalSinceNow ?? 0) <= -1800)
     }
 
     private func remember(_ value: Conditions) {
         let now = Date()
         conditions = value
         lastReading = now
-        if apple {
+        failures = 0
+        phase = .idle
+        nextUpdate = now.addingTimeInterval(1800)
+        if automatic {
             let snapshot = CachedReading(date: now, conditions: value)
-            prefs.set(try? JSONEncoder().encode(snapshot), forKey: "weather.appleReading")
+            prefs.set(try? JSONEncoder().encode(snapshot), forKey: cacheKey)
         }
     }
 
@@ -262,19 +271,26 @@ final class IslandWeather: ObservableObject {
         self.session = session ?? URLSession(configuration: config)
         automatic = prefs.bool(forKey: "weather.current")
         apple = automatic && prefs.bool(forKey: "weather.apple")
-        if apple, let data = prefs.data(forKey: "weather.appleReading"),
+        prefs.removeObject(forKey: apple ? "weather.localReading" : "weather.appleReading")
+        if automatic, apple || self.location.authorization == .authorizedAlways,
+           let data = prefs.data(forKey: cacheKey),
            let cached = try? JSONDecoder().decode(CachedReading.self, from: data),
            (-200...200).contains(cached.conditions.temperature_2m),
            (0..<7200).contains(Date().timeIntervalSince(cached.date)) {
             conditions = cached.conditions
             lastReading = cached.date
         } else {
-            prefs.removeObject(forKey: "weather.appleReading")
+            prefs.removeObject(forKey: cacheKey)
         }
         if !automatic, let data = prefs.data(forKey: "weather.city") {
             city = try? JSONDecoder().decode(City.self, from: data)
         }
         self.location.onEvent = { [weak self] event in self?.handle(event) }
+    }
+
+    deinit {
+        pathMonitor?.cancel()
+        refreshTimer?.invalidate()
     }
 
     var label: String { apple ? "Apple Weather" : automatic ? "Current location" : city?.label ?? "Local weather" }
@@ -286,11 +302,11 @@ final class IslandWeather: ObservableObject {
         case .locating: return "Finding your location…"
         case .updating: return "Updating weather…"
         case .blocked: return "Allow NotchIsland in Location Services or choose a city."
-        case .locationFailed: return "Couldn’t find your location. Check Wi-Fi and try again."
-        case .networkFailed:
-            if apple, conditions != nil, let lastReading {
-                return "Last Apple Weather reading at " + lastReading.formatted(date: .omitted, time: .shortened) + ". Retrying automatically."
+        case .locationFailed, .networkFailed:
+            if let lastReading {
+                return "Last reading at " + lastReading.formatted(date: .omitted, time: .shortened) + ". Retrying automatically."
             }
+            if phase == .locationFailed { return "Waiting for your location. Retrying automatically." }
             return shortcutError?.message ?? "Couldn’t update weather. Retrying automatically."
         }
     }
@@ -326,6 +342,9 @@ final class IslandWeather: ObservableObject {
 
     func disable() {
         reset()
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        offline = false
         city = nil
         apple = false
         prefs.removeObject(forKey: "weather.apple")
@@ -334,26 +353,32 @@ final class IslandWeather: ObservableObject {
         prefs.removeObject(forKey: "weather.current")
     }
 
-    private func reset() {
-        prefs.removeObject(forKey: "weather.appleReading")
-        shortcutError = nil
-        shortcutFailures = 0
+    private func cancelRefresh() {
         nextUpdate = .distantFuture
-        if automatic { location.stop() }
         lookup?.cancel()
         timeout?.cancel()
+        if phase == .locating || phase == .asking { location.stop() }
+        if phase.busy { phase = .idle }
+    }
+
+    private func reset() {
+        cancelRefresh()
+        prefs.removeObject(forKey: cacheKey)
+        shortcutError = nil
+        failures = 0
         conditions = nil
         lastReading = nil
         phase = .idle
     }
 
     func refresh(force: Bool = false, now: Date = Date()) {
-        if let lastReading, now.timeIntervalSince(lastReading) >= (apple ? 7200 : 3600) {
+        if let lastReading, now.timeIntervalSince(lastReading) >= 7200 {
             self.lastReading = nil
             conditions = nil
-            prefs.removeObject(forKey: "weather.appleReading")
+            prefs.removeObject(forKey: cacheKey)
         }
-        guard automatic || city != nil, !phase.busy, force || now >= nextUpdate else { return }
+        guard !sleeping, automatic || city != nil, !phase.busy, force || now >= nextUpdate else { return }
+        watchNetwork()
         nextUpdate = .distantFuture
         if apple { fetchApple(); return }
         if let city, !automatic { fetch(city.latitude, city.longitude); return }
@@ -368,8 +393,48 @@ final class IslandWeather: ObservableObject {
         }
     }
 
-    func resume() {
-        refresh(force: phase == .networkFailed || phase == .locationFailed)
+    private func watchNetwork() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            MainActor.assumeIsolated {
+                guard let self, let monitor, self.pathMonitor === monitor else { return }
+                self.networkChanged(available: path.status == .satisfied)
+            }
+        }
+        monitor.start(queue: .main)
+    }
+
+    func networkChanged(available: Bool) {
+        let reconnected = offline && available
+        offline = !available
+        guard reconnected, !sleeping else { return }
+        if phase == .locationFailed || phase == .networkFailed || phase == .locating || phase == .updating {
+            resume()
+        }
+    }
+
+    func prepareForSleep() {
+        sleeping = true
+        if phase != .asking { cancelRefresh() }
+    }
+
+    // A wake, screen wake and session activation often arrive together. One
+    // timer replaces all pre-sleep work and gives Wi-Fi a moment to reconnect.
+    func resume(after delay: TimeInterval = 2) {
+        sleeping = false
+        guard automatic || city != nil, phase != .asking else { return }
+        cancelRefresh()
+        failures = 0
+        nextUpdate = Date().addingTimeInterval(delay)
+    }
+
+    private func retry(_ failure: Phase) {
+        phase = failure
+        let delays: [TimeInterval] = apple ? [15, 60, 300] : [8, 25, 60, 120, 300]
+        nextUpdate = Date().addingTimeInterval(delays[min(failures, delays.count - 1)])
+        failures += 1
     }
 
     private func blocked() {
@@ -379,7 +444,7 @@ final class IslandWeather: ObservableObject {
     }
 
     private func beginLocating() {
-        guard phase != .locating && phase != .updating else { return }
+        guard !sleeping, phase != .locating && phase != .updating else { return }
         phase = .locating
         deadline(after: locationTimeout)
         location.locate()
@@ -416,7 +481,7 @@ final class IslandWeather: ObservableObject {
             location.stop()
             if location.authorization == .denied || location.authorization == .restricted { blocked() }
             else if location.authorization == .notDetermined { phase = .needsPermission }
-            else { phase = .locationFailed; nextUpdate = Date().addingTimeInterval(300) }
+            else { retry(.locationFailed) }
         case .position(let value):
             guard phase == .locating, WeatherLocationEvent.isRecent(value) else { return }
             timeout?.cancel()
@@ -479,18 +544,11 @@ final class IslandWeather: ObservableObject {
                     throw ShortcutFailure.unreadable
                 }
                 self.shortcutError = nil
-                self.shortcutFailures = 0
                 self.remember(reading)
-                self.phase = .idle
-                self.nextUpdate = Date().addingTimeInterval(1800)
             } catch {
                 guard let self, !Task.isCancelled, self.apple else { return }
                 self.shortcutError = error as? ShortcutFailure ?? .unavailable
-                let delays: [TimeInterval] = [15, 60, 300]
-                let delay = delays[min(self.shortcutFailures, delays.count - 1)]
-                self.shortcutFailures += 1
-                self.phase = .networkFailed
-                self.nextUpdate = Date().addingTimeInterval(delay)
+                self.retry(.networkFailed)
             }
         }
     }
@@ -516,12 +574,9 @@ final class IslandWeather: ObservableObject {
                 guard (-200...200).contains(result.current.temperature_2m) else { throw URLError(.cannotParseResponse) }
                 guard !Task.isCancelled, let self else { return }
                 self.remember(result.current)
-                self.phase = .idle
-                self.nextUpdate = Date().addingTimeInterval(1800)
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                self.phase = .networkFailed
-                self.nextUpdate = Date().addingTimeInterval(300)
+                self.retry(.networkFailed)
             }
         }
     }
