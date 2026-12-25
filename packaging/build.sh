@@ -20,7 +20,7 @@ for key in CFBundleVersion CFBundleShortVersionString; do
 done
 cp install.sh "$contents/Resources/"
 for arch in arm64 x86_64; do
-    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandChat.swift ChatLogin.swift \
+    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift \
         -o "$work/NotchIsland-$arch"
     swiftc -O -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"
 done
