@@ -33,7 +33,8 @@ NotchIsland stores the player preference and the latest track identifier and pos
 | To do this | Use these controls |
 | --- | --- |
 | Play music | Click Play in the bottom center when idle. With the player open, previous, play/pause and next sit to the right of the song title. Use the seek bar below the track title. |
-| Follow lyrics | Click a line to jump to its timestamp. Choose **Full-screen Lyrics** from the capsule menu or click the expand icon at the top. Scroll to browse, then click **Follow lyrics** or wait five seconds. Exit with **Escape** or **Close**. |
+| Follow lyrics | Click the album cover at either size or choose **Full-screen Lyrics** from the capsule menu. Click a line to jump to its timestamp. Scroll to browse, then click **Follow lyrics** or wait five seconds. Exit with **Escape** or **Close**. |
+| Use the camera | Click the camera beside the weather for a live mirror. Allow camera access on first use. Click **×**, press **Escape**, or click outside to stop the preview. It uses video only and never saves or sends images. |
 | Fix a held word | While playing in full-screen lyrics, tap **T** as each word of a line starts, beginning with the first. Wait while the singer holds a note. Completing the line saves your timing locally. **Escape** cancels an unfinished take. Right-click the line and choose **Reset Word Timing** to undo a saved take. |
 | Run several timers | Scroll over the timer icon to set minutes, even while a timer is running or paused. Scroll over seconds for finer control. Use **+** for another countdown, the arrows to switch timers and **×** to remove the selected one. Backing out of the duration picker resets it to one minute and keeps existing timers. |
 | Change the volume | Scroll over the speaker to adjust volume or hover for audio controls. Click the speaker or timer icon to keep that row open while using the panel. |
@@ -76,7 +77,7 @@ In full-screen apps, the cover, countdown and answer previews disappear. Hover a
 
 ## How it works
 
-- **Panel and pointer.** [main.swift](main.swift) hosts SwiftUI in a transparent AppKit panel. The collapsed panel lets clicks pass through. Mouse movement and drag tracking tell it when to expand. The trigger gets wider while you drag a file.
+- **Panel and pointer.** [main.swift](main.swift) hosts SwiftUI in a transparent AppKit panel. In the collapsed music view, clicks pass through everywhere except the album cover. Mouse movement and drag tracking tell the panel when to expand. The trigger gets wider while you drag a file.
 - **Now playing.** The app asks running Spotify and Music instances for playback state through AppleScript. It prefers a playing track and reads the artwork when the track changes. Allow Automation access for the player if macOS asks. A separate countdown clock follows the track’s end time and updates the collapsed display at second boundaries between player samples.
 - **Synced lyrics.** On track changes, NotchIsland reads the lyrics field Music exposes locally. It uses timestamped lyrics directly and displays plain text in a scrollable view when available. If local timing is unavailable, the app sends the artist and title to [LRCLIB](https://lrclib.net/) and compares duration, title, artist, album and word cues. For recordings without word timestamps it estimates the vocal pace from denser lines. Manual corrections save only timing values under a local identifier for the track and lyric version. It uses word timestamps when available and estimates timing for lyrics with only line timestamps. Spotify artwork also loads from the URL supplied by Spotify. Some songs have no matching lyrics. If the usual lookup misses, a broader title search accepts only a strong match. When no synced match is found, matching plain LRCLIB lyrics can be shown without timing.
 - **Timers and audio.** Each countdown has its own deadline. When one finishes, the island shows **Done** and plays the system alert sound. Core Audio controls the selected output device. A Bluetooth battery percentage appears only when macOS supplies a matching reading.
@@ -113,7 +114,7 @@ To build the universal installer, run `bash packaging/build.sh` followed by `bas
 To check compilation and run the feature tests without installing or changing login items, run these commands from the repository folder.
 
 ```sh
-swiftc -typecheck main.swift StudyReader.swift IslandTools.swift IslandChat.swift ChatLogin.swift
+swiftc -typecheck main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift
 bash Tests/run.sh
 # Optional local sign-in callback test with sample data
 bash Tests/run.sh --loopback

@@ -3,7 +3,7 @@ import AppKit
 import CoreLocation
 import UniformTypeIdentifiers
 
-enum IslandPage { case home, chat, weather }
+enum IslandPage { case home, chat, weather, camera }
 
 // Keep the cadence independent of SwiftUI updates and AppleScript sampling jitter.
 final class PlaybackClock: ObservableObject {
@@ -556,6 +556,7 @@ final class IslandWeather: ObservableObject {
 
 struct WeatherBadge: View {
     @ObservedObject var weather: IslandWeather
+    var compact = false
     let open: () -> Void
 
     private var summary: String {
@@ -585,12 +586,12 @@ struct WeatherBadge: View {
 
     var body: some View {
         Button(action: refresh) {
-            HStack(spacing: 4) {
+            HStack(spacing: compact ? 2 : 4) {
                 if let reading = weather.conditions {
                     Image(systemName: reading.symbol)
                         .symbolRenderingMode(.multicolor)
                         .foregroundStyle(reading.symbol == "sun.max.fill" ? Color.yellow : .white)
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: compact ? 12 : 14, weight: .medium))
                         .overlay(alignment: .bottomTrailing) {
                             if weather.showingLastReading {
                                 Image(systemName: "clock.fill")
@@ -610,7 +611,7 @@ struct WeatherBadge: View {
                         .foregroundStyle(.white.opacity(0.8))
                 }
                 Text(weather.conditions?.degrees ?? "—°F")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                    .font(.system(size: compact ? 11 : 12, weight: .semibold, design: .rounded).monospacedDigit())
                     .lineLimit(1).minimumScaleFactor(0.84)
             }
             .frame(height: 28)

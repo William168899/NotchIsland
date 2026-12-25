@@ -13,6 +13,7 @@
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSCameraUsageDescription</key><string>Show a live mirror in the notch when you click the camera button. No photos or video are saved.</string>
     <key>NSLocationUsageDescription</key><string>Show local weather using approximate coordinates sent to Open-Meteo.</string>
     <key>NSLocationWhenInUseUsageDescription</key><string>Show local weather using approximate coordinates sent to Open-Meteo.</string>
     <key>NSAppleEventsUsageDescription</key><string>NotchIsland reads the current song and sends playback controls to your music app.</string>

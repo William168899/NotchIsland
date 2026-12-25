@@ -14,6 +14,13 @@ struct Geo {
     let notchW: CGFloat
     let side: CGFloat = 49
     var cw: CGFloat { notchW + side * 2 }
+    let coverSide: CGFloat = 27
+    let coverRadius: CGFloat = 7
+    func collapsedCover(on screen: CGRect) -> Path {
+        let rect = CGRect(x: screen.midX - cw / 2 + (side - coverSide) / 2,
+                          y: screen.maxY - (notchH + coverSide) / 2, width: coverSide, height: coverSide)
+        return RoundedRectangle(cornerRadius: coverRadius, style: .continuous).path(in: rect)
+    }
     // An even panel width keeps idle Play centered on odd-width camera cutouts.
     var ow: CGFloat { max(504, ceil(notchW / 2) * 2 + 272) }
     var oh: CGFloat { notchH + 180 }
@@ -1948,6 +1955,11 @@ private struct AlbumGlass: View {
 }
 
 
+// Preserve the cover exactly, including when the pointer passes over it.
+private struct CoverButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
 struct IslandView: View {
     @ObservedObject var m: Model
     @ObservedObject var study: IslandStudy
@@ -1957,6 +1969,7 @@ struct IslandView: View {
     @StateObject private var timer = IslandTimer()
     @StateObject private var sound = IslandSoundPanel()
     @ObservedObject var shelf: IslandShelfPanel
+    let camera: IslandCamera
     @StateObject private var headphones = HeadphoneMonitor()
 
     @StateObject private var weather = IslandWeather()
@@ -1968,7 +1981,7 @@ struct IslandView: View {
     private var expandedWidth: CGFloat { wide ? g.ow : g.idleWidth }
     private var expandedHeight: CGFloat {
         if m.page == .weather { return g.notchH + weather.contentHeight }
-        if m.page == .chat { return g.pageHeight }
+        if m.page == .chat || m.page == .camera { return g.pageHeight }
         return (wide ? g.oh : g.idleHeight) + (shelfVisible ? g.shelfHeight : 0)
     }
 
@@ -2017,7 +2030,11 @@ struct IslandView: View {
                     .zIndex(-1)
                     .transition(.opacity)
             }
-            if m.expanded {
+            if m.expanded && m.page == .camera {
+                CameraPage(camera: camera, notchHeight: g.notchH) { m.page = .home }
+                    .frame(width: expandedWidth, height: expandedHeight)
+                    .transition(.opacity)
+            } else if m.expanded {
                 expandedBody
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
             } else if !m.hidesIndicators {
@@ -2034,7 +2051,7 @@ struct IslandView: View {
         }
         .frame(width: islandWidth, height: islandHeight, alignment: .top)
         .background {
-            if m.expanded && study.page == nil {
+            if m.expanded && study.page == nil && m.page != .camera {
                 BeatAlbumGlass(m: m, shape: silhouette)
                     .transition(.opacity)
             }
@@ -2063,6 +2080,8 @@ struct IslandView: View {
         }
         .onChange(of: expandedHeight, initial: true) { _, height in m.visiblePageHeight = height }
         .onChange(of: m.page) { _, page in
+            if page == .camera && m.expanded { camera.open() }
+            else { camera.stop() }
             if page != .home {
                 timer.hovered = false
                 sound.hovered = false
@@ -2071,6 +2090,7 @@ struct IslandView: View {
             m.onPageChange?(page)
         }
         .onAppear { weather.start() }
+        .onDisappear { camera.stop() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
             weather.resume()
         }
@@ -2079,6 +2099,7 @@ struct IslandView: View {
         }
         .onChange(of: m.expanded) { _, expanded in
             if !expanded {
+                camera.stop()
                 timer.hovered = false
                 timer.pinned = false
                 timer.resetDuration()
@@ -2097,14 +2118,19 @@ struct IslandView: View {
 
     // Album art, shared between collapsed and expanded states (it flies between them).
     func artView(size: CGFloat, radius: CGFloat) -> some View {
-        AlbumCover(art: m.art, side: size, radius: radius)
-            .matchedGeometryEffect(id: "art", in: ns)
+        Button { m.onFullscreen?() } label: {
+            AlbumCover(art: m.art, side: size, radius: radius)
+                .matchedGeometryEffect(id: "art", in: ns)
+                .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        }
+        .buttonStyle(CoverButtonStyle())
+        .accessibilityLabel(m.fullScreen ? "Close full-screen lyrics" : "Open full-screen lyrics")
     }
 
     var collapsedBody: some View {
         HStack(spacing: 0) {
             if m.musicAppOpen && m.hasTrack {
-                artView(size: 27, radius: 7)
+                artView(size: g.coverSide, radius: g.coverRadius)
                     .frame(width: g.side, height: g.notchH)
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
             } else if timer.remaining > 0 || timer.completed {
@@ -2219,21 +2245,20 @@ struct IslandView: View {
             .help(m.now.formatted(date: .complete, time: .shortened))
     }
 
-    private var fullScreenButton: some View {
-        let label = m.fullScreen ? "Close full-screen lyrics" : "Open full-screen lyrics"
-        return Button { m.onFullscreen?() } label: {
-            Image(systemName: m.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 12, weight: .semibold))
-                .frame(width: 26, height: 28)
+    private var cameraButton: some View {
+        Button { m.page = .camera } label: {
+            Image(systemName: "camera.fill")
+                .font(.system(size: wide ? 13 : 12, weight: .medium))
+                .frame(width: wide ? 26 : 21, height: 28)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
-        .help(label)
-        .accessibilityLabel(label)
+        .help("Open camera")
+        .accessibilityLabel("Open camera")
     }
 
     private var statusStrip: some View {
-        let inset: CGFloat = wide ? 22 : 15
+        let inset: CGFloat = wide ? 22 : 10
         let wing = (expandedWidth - g.notchW) / 2 - inset
         return HStack(spacing: 0) {
             HStack(spacing: 9) {
@@ -2241,16 +2266,14 @@ struct IslandView: View {
                 batteryStatus
                 if wide { headphoneStatus }
             }
+            .padding(.leading, wide ? 0 : 5)
             .frame(width: wing, alignment: .leading)
             Color.clear.frame(width: g.notchW)
             Group {
                 if m.page == .home && study.page == nil {
-                    HStack(spacing: 5) {
-                        if m.musicAppOpen {
-                            fullScreenButton
-                        }
-                        WeatherBadge(weather: weather) { m.page = .weather }
-                            .layoutPriority(1)
+                    HStack(spacing: wide ? 5 : 2) {
+                        cameraButton.fixedSize()
+                        WeatherBadge(weather: weather, compact: !wide) { m.page = .weather }
                     }
                 } else {
                     Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
@@ -3109,6 +3132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
     let study = IslandStudy()
     let shelf = IslandShelfPanel()
+    let camera = IslandCamera()
     var panel: NotchPanel!
     var statusItem: NSStatusItem!
     var fullWindow: FullWindow?
@@ -3118,6 +3142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hover = IslandHover.idle
     private var returnUntil: TimeInterval = 0
     var collapsedRect = NSRect.zero
+    private var coverPath = Path()
     var dragRect = NSRect.zero
     var previewRect = NSRect.zero
     var idleHoverRect = NSRect.zero
@@ -3137,6 +3162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             notchW = s.frame.width - l.width - r.width
         }
         let g = Geo(notchH: notchH, notchW: notchW)
+        coverPath = g.collapsedCover(on: s.frame)
         shelfHeight = g.shelfHeight
 
         let top = s.frame.maxY, mid = s.frame.midX
@@ -3187,9 +3213,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         model.otherAppFullScreen = FullScreenDisplay.isActive(on: s)
         configureStudy()
-        panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, g: g, shelf: shelf))
+        panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, g: g, shelf: shelf, camera: camera))
         panel.orderFrontRegardless()
         observeFullScreen()
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(closeCamera),
+                                                             name: name, object: nil)
+        }
 
         model.onPageChange = { [weak self] page in
             guard let self else { return }
@@ -3268,6 +3299,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit NotchIsland", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
+    }
+
+    @objc private func closeCamera() {
+        if model.page == .camera { setOpen(false) }
     }
 
     private func observeFullScreen() {
@@ -3418,9 +3453,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             study.hoverPreview(inside)
             return
         }
-        if !model.expanded && !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
         let musicAppOpen = model.musicAppOpen
         if !model.expanded {
+            // Only the visible artwork accepts clicks. Hovering still requires
+            // the very top edge, and a file drag still has its own wide target.
+            let overCover = musicAppOpen && model.hasTrack && !model.hidesIndicators
+                && !dragging && coverPath.contains(p)
+            if panel.ignoresMouseEvents == overCover { panel.ignoresMouseEvents = !overCover }
             let target = musicAppOpen ? collapsedRect : idleHoverRect
             let now = ProcessInfo.processInfo.systemUptime
             if model.dropOn || model.airDropOn || hover.shouldOpen(
@@ -3442,7 +3481,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // and Back return to normal hover behavior.
                 let inside = pageRect.contains(p) && p.y >= pageRect.maxY - model.visiblePageHeight - 10
                 if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
-                if !inside && (event == .leftMouseDown || event == .rightMouseDown) { setOpen(false) }
+                // The system permission dialog receives its own outside click.
+                if !inside && (event == .leftMouseDown || event == .rightMouseDown)
+                    && !(model.page == .camera && camera.phase == .requesting) { setOpen(false) }
                 return
             }
             var activeRect = musicAppOpen || study.page != nil ? openRect : idleOpenRect
@@ -3461,7 +3502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func setOpen(_ open: Bool) {
         hover = .idle
         returnUntil = 0
-        if !open { study.close(); model.page = .home; model.fileDrag = false }
+        if !open { camera.stop(); study.close(); model.page = .home; model.fileDrag = false }
         model.expanded = open
         panel.ignoresMouseEvents = !open
         if open {

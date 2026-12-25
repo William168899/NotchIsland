@@ -44,7 +44,7 @@ job="$HOME/Library/LaunchAgents/com.local.notchisland.plist"
 test -x "$contents/MacOS/Setup"
 plutil -lint "$contents/Info.plist"
 plutil -lint "$payload/Contents/Info.plist"
-for key in NSLocationUsageDescription NSLocationWhenInUseUsageDescription NSAppleEventsUsageDescription; do
+for key in NSLocationUsageDescription NSLocationWhenInUseUsageDescription NSAppleEventsUsageDescription NSCameraUsageDescription; do
     test -n "$(plutil -extract "$key" raw -o - "$payload/Contents/Info.plist")"
 done
 for executable in "$player" "$contents/MacOS/Setup"; do

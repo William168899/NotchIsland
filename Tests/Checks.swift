@@ -2,11 +2,13 @@ import AppKit
 import SwiftUI
 import CoreLocation
 import Combine
+import AVFoundation
 
 // These checks need no personal account, active players, preferences, system
-// volume, actual location, network weather request or AirDrop recipient.
+// volume, camera access, actual location, network weather request or AirDrop recipient.
 @MainActor func runIslandChecks() {
     do {
+        checkCamera()
         checkArtworkPalette()
         precondition(IslandWeather.appleReading("52°F and Sunny", hour: 11)?.symbol == "sun.max.fill")
         let apple = IslandWeather.appleReading("10°C and Partly Cloudy", hour: 22)
@@ -99,6 +101,12 @@ import Combine
         print("Passed automatic title fallback and confident plain/synced matching.")
         for width: CGFloat in [164, 185, 187, 210, 239] {
             let geometry = Geo(notchH: 32, notchW: width)
+            let display = CGRect(x: -1512, y: 40, width: 1512, height: 982)
+            let cover = geometry.collapsedCover(on: display)
+            let center = CGPoint(x: display.midX - (width + geometry.side) / 2, y: display.maxY - 16)
+            precondition(cover.contains(center))
+            precondition(!cover.contains(CGPoint(x: center.x, y: display.maxY - 1)))
+            precondition(!cover.contains(CGPoint(x: center.x + 14, y: center.y)))
             precondition(geometry.idleWidth.truncatingRemainder(dividingBy: 2) == 0)
             precondition(geometry.ow.truncatingRemainder(dividingBy: 2) == 0)
             precondition((geometry.idleWidth - width) / 2 - 15 >= 68)
@@ -176,6 +184,65 @@ import Combine
         print("Passed approximate weather coordinates, Fahrenheit, night icons and ordered file drops.")
         try checkChat()
     } catch { fatalError("Check failed: \(error)") }
+}
+
+@MainActor private final class TestCameraFeed: CameraFeed {
+    let preview = CALayer()
+    var report: (@MainActor (IslandCamera.Phase) -> Void)?
+    var stops = 0
+
+    func start(_ update: @escaping @MainActor (IslandCamera.Phase) -> Void) { report = update }
+    func stop() { stops += 1 }
+}
+
+@MainActor private func checkCamera() {
+    var permission = AVAuthorizationStatus.notDetermined
+    var answer: CheckedContinuation<Bool, Never>?
+    var feeds: [TestCameraFeed] = []
+    let camera = IslandCamera(authorization: { permission }, request: {
+        await withCheckedContinuation { answer = $0 }
+    }, makeFeed: {
+        let feed = TestCameraFeed()
+        feeds.append(feed)
+        return feed
+    })
+    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    precondition(camera.phase == .idle && answer == nil && feeds.isEmpty)
+    camera.open()
+    settle()
+    precondition(camera.phase == .requesting && answer != nil && feeds.isEmpty)
+    camera.stop()
+    answer?.resume(returning: true)
+    settle()
+    precondition(camera.phase == .idle && feeds.isEmpty)
+    permission = .denied
+    camera.open()
+    precondition(camera.phase == .denied && feeds.isEmpty)
+    permission = .restricted
+    camera.open()
+    precondition(camera.phase == .restricted && feeds.isEmpty)
+    permission = .notDetermined
+    camera.open()
+    settle()
+    answer?.resume(returning: true)
+    settle()
+    precondition(camera.phase == .starting && feeds.count == 1)
+    feeds[0].report?(.live)
+    precondition(camera.phase == .live && camera.preview === feeds[0].preview)
+    camera.stop()
+    camera.stop()
+    precondition(camera.preview == nil && feeds[0].stops == 1)
+    permission = .authorized
+    camera.open()
+    feeds[0].report?(.live)
+    precondition(camera.phase == .starting && feeds.count == 2)
+    feeds[1].report?(.missing)
+    precondition(camera.phase == .missing && camera.preview == nil && feeds[1].stops == 1)
+    camera.open()
+    feeds[2].report?(.live)
+    feeds[2].report?(.unavailable)
+    precondition(camera.phase == .unavailable && camera.preview == nil && feeds[2].stops == 1)
+    print("Passed camera permission, late response, stop, reopen, missing device and interruption checks.")
 }
 
 private func checkArtworkPalette() {
