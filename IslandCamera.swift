@@ -1,3 +1,4 @@
+import Vision
 import AppKit
 @preconcurrency import AVFoundation
 import SwiftUI
@@ -7,14 +8,19 @@ protocol CameraFeed: AnyObject {
     var preview: CALayer { get }
     func start(_ update: @escaping @MainActor (IslandCamera.Phase) -> Void)
     func stop()
+    func setTrackingEnabled(_ enabled: Bool)
 }
+
 
 @MainActor
 final class IslandCamera: ObservableObject {
     enum Phase { case idle, requesting, starting, live, denied, restricted, missing, unavailable }
     @Published private(set) var phase: Phase = .idle
+    private static let trackingPreferenceKey = "cameraTrackingEnabled"
+    @Published private(set) var trackingEnabled: Bool
     var preview: CALayer? { feed?.preview }
 
+    private let preferences: UserDefaults
     private let authorization: () -> AVAuthorizationStatus
     private let request: () async -> Bool
     private let makeFeed: () -> CameraFeed
@@ -24,7 +30,10 @@ final class IslandCamera: ObservableObject {
 
     init(authorization: @escaping () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .video) },
          request: @escaping () async -> Bool = { await AVCaptureDevice.requestAccess(for: .video) },
+         preferences: UserDefaults = MusicPlayer.preferences,
          makeFeed: @escaping @MainActor () -> CameraFeed = { MacCameraFeed() }) {
+        self.preferences = preferences
+        self.trackingEnabled = preferences.object(forKey: Self.trackingPreferenceKey) as? Bool ?? true
         self.authorization = authorization
         self.request = request
         self.makeFeed = makeFeed
@@ -50,6 +59,7 @@ final class IslandCamera: ObservableObject {
     private func start() {
         let source = makeFeed()
         feed = source
+        source.setTrackingEnabled(trackingEnabled)
         phase = .starting
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
@@ -63,6 +73,12 @@ final class IslandCamera: ObservableObject {
             if result != .live { self.stop() }
             self.phase = result
         }
+    }
+
+    func toggleTracking() {
+        trackingEnabled.toggle()
+        preferences.set(trackingEnabled, forKey: Self.trackingPreferenceKey)
+        feed?.setTrackingEnabled(trackingEnabled)
     }
 
     func stop() {
@@ -84,17 +100,35 @@ private final class MacCameraFeed: CameraFeed {
     private static let queue = DispatchQueue(label: "notchisland.camera", qos: .userInitiated)
     private let session = AVCaptureSession()
     private let video: AVCaptureVideoPreviewLayer
-    var preview: CALayer { video }
+    var preview: CALayer { container }
+    private let container = CALayer()
+    private var tracker: FaceTracker?
+    private nonisolated static let trackingQueue = DispatchQueue(label: "notchisland.face", qos: .userInitiated)
     private var observers: [NSObjectProtocol] = []
     private var active = false
+    private var trackingEnabled = true
+    private var trackingGeneration = 0
+    private var trackingZoom: CGFloat = 1
+    private var trackingOffset = CGPoint.zero
+    private var lastFollowTime: CFTimeInterval = 0
 
     init() {
         video = AVCaptureVideoPreviewLayer(session: session)
         video.videoGravity = .resizeAspectFill
+        container.bounds = CGRect(x: 0, y: 0, width: 1, height: 1)
+        container.masksToBounds = true
+        video.frame = container.bounds
+        video.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        container.addSublayer(video)
     }
 
     func start(_ update: @escaping @MainActor (IslandCamera.Phase) -> Void) {
         active = true
+        let tracker = FaceTracker(enabled: trackingEnabled, generation: trackingGeneration) { [weak self] point, size, generation in
+            guard let self, self.active, self.trackingEnabled, self.trackingGeneration == generation else { return }
+            self.follow(point, imageSize: size)
+        }
+        self.tracker = tracker
         for name in [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification,
                      AVCaptureSession.didStopRunningNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: session, queue: .main) { _ in
@@ -113,7 +147,14 @@ private final class MacCameraFeed: CameraFeed {
             }
             session.beginConfiguration()
             session.addInput(input)
+            let output = AVCaptureVideoDataOutput()
+            output.alwaysDiscardsLateVideoFrames = true
+            
+            if session.canAddOutput(output) { session.addOutput(output); output.setSampleBufferDelegate(tracker, queue: Self.trackingQueue) }
+            if let dataConnection = output.connection(with: .video), dataConnection.isVideoMirroringSupported { dataConnection.automaticallyAdjustsVideoMirroring = false; dataConnection.isVideoMirrored = false }
             if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
+            let format = output.availableVideoPixelFormatTypes.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
             session.commitConfiguration()
             DispatchQueue.main.async {
                 guard let self, self.active else { return }
@@ -129,6 +170,74 @@ private final class MacCameraFeed: CameraFeed {
                 }
             }
         }
+    }
+    func setTrackingEnabled(_ enabled: Bool) {
+        guard trackingEnabled != enabled else { return }
+        trackingEnabled = enabled
+        trackingGeneration += 1
+        let generation = trackingGeneration
+        if let tracker { Self.trackingQueue.async { tracker.setEnabled(enabled, generation: generation) } }
+        guard !enabled else { return }
+        trackingZoom = 1
+        trackingOffset = .zero
+        lastFollowTime = 0
+        let fromPosition = video.presentation()?.position ?? video.position
+        let fromTransform = video.presentation()?.transform ?? video.transform
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        video.bounds = container.bounds
+        video.position = CGPoint(x: container.bounds.midX, y: container.bounds.midY)
+        video.transform = CATransform3DIdentity
+        CATransaction.commit()
+        let position = CABasicAnimation(keyPath: "position")
+        position.fromValue = NSValue(point: fromPosition)
+        position.toValue = NSValue(point: video.position)
+        position.duration = 0.2
+        position.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        video.add(position, forKey: "followPosition")
+        let transform = CABasicAnimation(keyPath: "transform")
+        transform.fromValue = NSValue(caTransform3D: fromTransform)
+        transform.toValue = NSValue(caTransform3D: video.transform)
+        transform.duration = 0.2
+        transform.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        video.add(transform, forKey: "followTransform")
+    }
+
+    private func follow(_ face: CGPoint?, imageSize _: CGSize) {
+        guard container.bounds.width > 0, container.bounds.height > 0 else { return }
+        let now = CACurrentMediaTime()
+        let duration = min(max(lastFollowTime == 0 ? 1.0 / 30.0 : now - lastFollowTime, 1.0 / 60.0), 0.08)
+        lastFollowTime = now
+        let displayedPosition = video.presentation()?.position ?? video.position
+        let displayedTransform = video.presentation()?.transform ?? video.transform
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        video.bounds = container.bounds
+        let desiredZoom: CGFloat = face == nil ? 1 : 1.35
+        trackingZoom += (desiredZoom - trackingZoom) * 0.25
+        let zoom = trackingZoom
+        let target = face.map { video.layerPointConverted(fromCaptureDevicePoint: CGPoint(x: $0.x, y: 1 - $0.y)) } ?? CGPoint(x: video.bounds.midX, y: video.bounds.midY)
+        let dx = min(max((target.x - video.bounds.midX) * zoom, -container.bounds.width * (zoom - 1) / 2), container.bounds.width * (zoom - 1) / 2)
+        let dy = min(max((video.bounds.midY - target.y) * zoom + (face == nil ? 0 : container.bounds.height * 0.15), -container.bounds.height * (zoom - 1) / 2), container.bounds.height * (zoom - 1) / 2)
+        let limitX = container.bounds.width * (zoom - 1) / 2
+        let limitY = container.bounds.height * (zoom - 1) / 2
+        trackingOffset.x = min(max(trackingOffset.x * 0.15 + dx * 0.85, -limitX), limitX)
+        trackingOffset.y = min(max(trackingOffset.y * 0.15 + dy * 0.85, -limitY), limitY)
+        video.setAffineTransform(CGAffineTransform(scaleX: zoom, y: zoom))
+        video.position = CGPoint(x: container.bounds.midX - trackingOffset.x, y: container.bounds.midY - trackingOffset.y)
+        CATransaction.commit()
+        let positionAnimation = CABasicAnimation(keyPath: "position")
+        positionAnimation.fromValue = NSValue(point: displayedPosition)
+        positionAnimation.toValue = NSValue(point: video.position)
+        positionAnimation.duration = duration
+        positionAnimation.timingFunction = CAMediaTimingFunction(name: .linear)
+        video.add(positionAnimation, forKey: "followPosition")
+        let transformAnimation = CABasicAnimation(keyPath: "transform")
+        transformAnimation.fromValue = NSValue(caTransform3D: displayedTransform)
+        transformAnimation.toValue = NSValue(caTransform3D: video.transform)
+        transformAnimation.duration = duration
+        transformAnimation.timingFunction = CAMediaTimingFunction(name: .linear)
+        video.add(transformAnimation, forKey: "followTransform")
     }
 
     func stop() {
@@ -189,6 +298,21 @@ struct CameraPage: View {
                     .background(.black.opacity(0.46), in: Capsule())
                 }
                 Spacer()
+                if camera.phase == .live {
+                    Button(action: camera.toggleTracking) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.crop.rectangle")
+                                }
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 8).frame(height: 24)
+                        .background(camera.trackingEnabled ? Color.blue.opacity(0.75) : Color.black.opacity(0.54), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.7))
+                    }
+                    .buttonStyle(PressStyle())
+                    .accessibilityLabel(camera.trackingEnabled ? "Turn head tracking off" : "Turn head tracking on")
+                    .accessibilityValue(camera.trackingEnabled ? "On" : "Off")
+                    .help(camera.trackingEnabled ? "Turn head tracking off" : "Turn head tracking on")
+                }
                 Button(action: close) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .bold))
@@ -246,5 +370,53 @@ struct CameraPage: View {
                 }
             }
         }
+    }
+}
+// Detect faces locally from camera frames; no images are saved.
+// Mutable tracking state is confined to the serial tracking queue.
+private final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let onFace: @MainActor (CGPoint?, CGSize, Int) -> Void
+    private let sequence = VNSequenceRequestHandler()
+    private var trackingRequest: VNTrackObjectRequest?
+    private var lastDetection = 0.0
+    private var lastSeen = 0.0
+    private var center: CGPoint?
+    private var enabled: Bool
+    private var generation: Int
+    init(enabled: Bool, generation: Int, onFace: @escaping @MainActor (CGPoint?, CGSize, Int) -> Void) {
+        self.enabled = enabled
+        self.generation = generation
+        self.onFace = onFace
+    }
+    func setEnabled(_ enabled: Bool, generation: Int) {
+        self.enabled = enabled
+        self.generation = generation
+        trackingRequest = nil
+        center = nil
+        lastDetection = 0
+        lastSeen = 0
+    }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard enabled, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let size = CGSize(width: CGFloat(CVPixelBufferGetWidth(pixel)), height: CGFloat(CVPixelBufferGetHeight(pixel)))
+        var box: CGRect?
+        let shouldDetect = now - lastDetection >= (trackingRequest == nil ? 0.15 : 2.0)
+        if shouldDetect {
+            lastDetection = now
+            let detection = VNDetectFaceRectanglesRequest()
+            try? VNImageRequestHandler(cvPixelBuffer: pixel, orientation: .up, options: [:]).perform([detection])
+            if let face = detection.results?.max(by: { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height }) { box = face.boundingBox; let request = VNTrackObjectRequest(detectedObjectObservation: face); request.trackingLevel = .fast; trackingRequest = request } else { trackingRequest = nil }
+
+        }
+        if !shouldDetect, let request = trackingRequest {
+            do { try sequence.perform([request], on: pixel, orientation: .up) } catch { trackingRequest = nil }
+            if let result = request.results?.first as? VNDetectedObjectObservation, result.confidence >= 0.4, trackingRequest != nil { box = result.boundingBox; request.inputObservation = result } else { trackingRequest = nil }
+
+        }
+        if let box = box { center = CGPoint(x: box.midX, y: box.midY); lastSeen = now } else if now - lastSeen > 1.0 { center = nil }
+        let target = center
+        let callbackGeneration = generation
+        DispatchQueue.main.async { [onFace] in onFace(target, size, callbackGeneration) }
     }
 }
