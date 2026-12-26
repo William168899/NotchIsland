@@ -163,6 +163,7 @@ private func checkDownloadEvents() throws {
     let done = try tracker.scan(directory, now: date)
     guard case .showing(let completed) = done.first else { preconditionFailure("No completion") }
     precondition(completed.kind == .downloaded && completed.action == .reveal(final))
+    precondition(initial.presentationID == updated.presentationID && updated.presentationID == completed.presentationID)
 
     try Data([5]).write(to: old)
     _ = try tracker.scan(directory, now: date)
@@ -239,18 +240,42 @@ private final class ReleaseFixture: URLProtocol {
     activities.tick(power: IslandPower(percent: 35, connected: true, charging: true), now: now)
     precondition(activities.sweepStart == now)
     guard let card = activities.current else { preconditionFailure("Missing charging card") }
+    let capped = IslandActivity.power(.limit, IslandPower(percent: 80, connected: true, charging: false), limit: 80)
+    precondition(capped.progress == 1 && capped.battery?.percent == 80)
+    let connected = IslandActivity.power(.pluggedIn, .init(percent: 35, connected: true, charging: false), limit: nil)
+    let charging = IslandActivity.power(.charging, .init(percent: 35, connected: true, charging: true), limit: nil)
+    precondition(connected.id == charging.id && connected.title != charging.title)
+    let timer = IslandActivity(kind: .timer, id: "timer", title: "Almost done", reading: "0:09",
+                               progress: 0.9, action: .timer(UUID()))
+    let finished = IslandActivity(kind: .timerDone, id: "done", title: "Time’s up", reading: "Done", action: timer.action)
+    precondition(timer.presentationID == finished.presentationID)
+    let event = IslandActivity(kind: .calendar, id: "event", title: "Calendar event", reading: "In 1m",
+                               trailing: "11:45 AM", action: .calendar)
+    let file = IslandActivity(kind: .download, id: "file", title: "A very long filename.zip", reading: "58%", progress: 0.58)
     for width: CGFloat in [164, 190, 239] {
         let geo = Geo(notchH: 32, notchW: width)
-        precondition(geo.activityWidth - geo.notchW >= 184)
-        let view = LiveActivityView(card: card, geometry: geo, expanded: false, perform: {})
-        let image = ImageRenderer(content: view).cgImage
-        precondition(image?.width == Int(geo.activityWidth) && image?.height == Int(geo.activityHeight))
-        let size = CGSize(width: geo.activityWidth, height: geo.activityHeight)
-        let path = ChargingSweep.perimeter(size: size, radius: 20)
-        precondition(path.boundingRect.width >= size.width - 4 && path.boundingRect.maxY <= size.height)
-        precondition(path.boundingRect.height >= size.height - 2)
+        for sample in [card, capped, timer, finished, event, file] {
+            let layout = ActivityLayout(sample, in: geo)
+            precondition(layout.width <= geo.ow && layout.width - geo.notchW >= 184)
+            precondition(layout.twoRows == (sample == event || sample == file))
+            let view = LiveActivityView(card: sample, geometry: geo, expanded: false, perform: {})
+                .background(ActivityBackdrop(layout: layout, geometry: geo))
+            let image = ImageRenderer(content: view).cgImage
+            precondition(image?.width == Int(layout.width) && image?.height == Int(layout.height))
+            let size = CGSize(width: layout.width, height: layout.height)
+            let path = ChargingSweep.perimeter(size: size, radius: layout.radius)
+            precondition(path.boundingRect.width >= size.width - 4 && path.boundingRect.maxY <= size.height)
+            precondition(path.boundingRect.height >= size.height - 2)
+            if sample.action != nil {
+                let rect = layout.actionRect(at: CGPoint(x: 0, y: layout.height))
+                precondition(rect.minX >= width / 2 && rect.maxX < layout.width / 2)
+                precondition(rect.minY > 0 && rect.maxY < layout.height)
+                if sample == event { precondition(rect.maxY <= layout.height - geo.notchH) }
+                if sample == timer { precondition(rect.midY == layout.height / 2) }
+            }
+        }
     }
     activities.tick(power: IslandPower(percent: 36, connected: true, charging: true), now: now.addingTimeInterval(5))
     precondition(activities.current == nil && activities.sweepStart == nil)
-    print("Passed permission defaults, alert lifecycle, charging path and three camera widths.")
+    print("Passed alert identities, actual charge vs. limit, ring paths, action bounds and three camera widths.")
 }

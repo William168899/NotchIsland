@@ -154,6 +154,8 @@ struct IslandActivity: Identifiable, Equatable {
     var progress: Double? = nil
     var trailing: String? = nil
     var action: Action? = nil
+    // A charge target can be complete while the battery itself is only 80% full.
+    var battery: IslandPower? = nil
 
     var channel: Channel {
         switch kind {
@@ -206,7 +208,8 @@ struct IslandActivity: Identifiable, Equatable {
         // the same card so the label changes without a second entrance.
         let identity = event == .pluggedIn ? PowerAlerts.Event.charging : event
         return Self(kind: .power(event), id: "power-\(identity)", title: title,
-                    reading: "\(reading.percent)%", progress: min(1, Double(reading.percent) / Double(maximum)))
+                    reading: "\(reading.percent)%", progress: min(1, Double(reading.percent) / Double(maximum)),
+                    battery: reading)
     }
 }
 

@@ -50,13 +50,13 @@ The shelf holds references to the original files in memory. Removing an item lea
 
 ## Live Activities
 
-Click the menu bar capsule and choose **Live Activities**. A short card appears around the camera cutout when the island is closed. When open, the island adds a strip beneath the controls. Cards clear automatically. Full-screen apps keep the idle island hidden.
+Click the menu bar capsule and choose **Live Activities**. Battery and timer alerts briefly expand on either side of the camera. File names and event titles appear below it. When the island is open, the same information appears beneath the controls. Alerts clear automatically. Full-screen apps keep the idle island hidden.
 
 ![Sample charging, charge limit, file, timer, event, update and low battery cards](docs/activities.png)
 
-- **Battery Alerts** are on by default. A green light travels around the island when you plug in. An amber alert appears below 20%, with a separate red alert at 2% or lower. Reduce Motion replaces the traveling light with a still edge.
+- **Battery Alerts** are on by default. A green light travels around the island when you plug in. The battery shows your actual charge, even at a custom charge limit. An amber alert appears below 20%, with a separate red alert at 2% or lower. Reduce Motion keeps the island and its green edge still.
 - **Charge Limit Alert → Automatic** uses macOS’s charged signal and watches for charging to settle near the top of the range while the Mac stays connected. For a specific target such as 80%, choose the matching percentage. This sets a reminder only. Your Mac still controls charging.
-- **Timer Highlights** show starts, resumes, the final ten seconds and completion. Choose **Dismiss** to remove the finished timer.
+- **Timer Highlights** show starts, resumes, the final ten seconds and completion. Click the countdown to open its timer. An orange ring counts down the last ten seconds. Choose **Dismiss** to remove the finished timer.
 - **Downloads…** lets you choose the folder your browser uses. The island watches that folder for common browser transfers, including Safari, Chrome and Firefox. It shows the byte count when the total is unknown. A finished download’s **Show** button reveals the file in Finder. Browsers that keep partial files elsewhere may only show completion or no activity.
 - **Upcoming Events…** asks once for calendar access. macOS requires full calendar access to read events. NotchIsland reads upcoming event titles and times locally, skips all-day, canceled and declined events, and never edits events. Look for a reminder ten minutes before, one minute before and at the start.
 

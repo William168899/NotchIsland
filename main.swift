@@ -2225,6 +2225,7 @@ struct IslandView: View {
               !shelfVisible, m.expanded || !m.hidesIndicators else { return nil }
         return activities.current
     }
+    private var activityLayout: ActivityLayout? { activity.map { ActivityLayout($0, in: g) } }
     private var expandedWidth: CGFloat { wide ? g.ow : g.idleWidth }
     private var expandedHeight: CGFloat {
         if m.page == .weather { return g.notchH + weather.contentHeight }
@@ -2241,16 +2242,16 @@ struct IslandView: View {
     }
     private var islandWidth: CGFloat {
         if m.expanded { return expandedWidth }
-        return activity != nil ? g.activityWidth : preview != nil ? g.previewWidth : g.cw
+        return activityLayout?.width ?? (preview != nil ? g.previewWidth : g.cw)
     }
     private var islandHeight: CGFloat {
         if m.expanded { return expandedHeight }
-        if activity != nil { return g.activityHeight }
+        if let activityLayout { return activityLayout.height }
         return preview.map { g.previewHeight + $0.extraHeight } ?? g.notchH
     }
     private var cornerRadius: CGFloat {
         if m.expanded { return wide ? 27 : 22 }
-        return activity != nil ? 20 : preview != nil ? 26 : 12
+        return activityLayout?.radius ?? (preview != nil ? 26 : 12)
     }
     private var silhouette: UnevenRoundedRectangle {
         UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius, bottomTrailingRadius: cornerRadius,
@@ -2307,10 +2308,12 @@ struct IslandView: View {
             }
         }
         .frame(width: islandWidth, height: islandHeight, alignment: .top)
-        .background {
+        .background(alignment: .top) {
             if m.expanded && study.page == nil && m.page != .camera {
                 BeatAlbumGlass(m: m, shape: silhouette, showWave: showWave)
                     .transition(.opacity)
+            } else if !m.expanded && !m.hidesIndicators && preview == nil && !m.receivingFiles {
+                ActivityBackdrop(layout: activityLayout, geometry: g)
             }
         }
         .overlay {
@@ -2327,7 +2330,7 @@ struct IslandView: View {
         .animation(reduceMotion || m.receivingFiles ? nil : openSpring, value: wide)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.17), value: study.page != nil)
         .animation(previewAnimation, value: preview?.id)
-        .animation(reduceMotion || m.receivingFiles ? nil : .spring(response: 0.32, dampingFraction: 0.91),
+        .animation(reduceMotion || m.receivingFiles ? nil : activity == nil ? ActivityMotion.close : ActivityMotion.open,
                    value: activity?.id)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.30), value: m.title)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.30), value: m.art == nil)
@@ -2414,8 +2417,8 @@ struct IslandView: View {
             case nil: break
             }
         }
-        .id(item.id)
-        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -4)))
+        .id(item.presentationID)
+        .transition(reduceMotion ? .opacity : ActivityMotion.content)
     }
 
     // Album art, shared between collapsed and expanded states (it flies between them).
@@ -3458,7 +3461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var swipe = TrackSwipe()
     private var collapsedSwipeArea = NSRect.zero
     private var expandedSwipeArea = NSRect.zero
-    private var activityButtonArea = NSRect.zero
+    private var activityButtonArea: (IslandActivity) -> NSRect = { _ in .zero }
     let study = IslandStudy()
     let shelf = IslandShelfPanel()
     let camera = IslandCamera()
@@ -3504,8 +3507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Keep horizontal gestures out of the bottom row of scroll controls.
         let playerHeight = g.notchH + 122   // cover, lyrics and their top padding
         expandedSwipeArea = NSRect(x: mid - g.ow / 2, y: top - playerHeight, width: g.ow, height: playerHeight + 1)
-        activityButtonArea = NSRect(x: mid + g.activityWidth / 2 - 91, y: top - g.activityHeight + 10,
-                                    width: 76, height: 22)
+        activityButtonArea = { ActivityLayout($0, in: g).actionRect(at: CGPoint(x: mid, y: top)) }
         let idleWidth = min(g.notchW, 100)
         idleHoverRect = NSRect(x: mid - idleWidth / 2, y: collapsedRect.minY,
                                width: idleWidth, height: collapsedRect.height)
@@ -3831,7 +3833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Only the artwork or an activity action accepts clicks. Hovering
             // still requires the top edge, and a file drag has its own target.
             let card = model.hidesIndicators || model.receivingFiles ? nil : activities.current
-            let overAction = card?.action != nil && card?.progress == nil && activityButtonArea.contains(p)
+            let overAction = card.map { $0.action != nil && activityButtonArea($0).contains(p) } ?? false
             let overCover = card == nil && musicAppOpen && model.hasTrack && !model.hidesIndicators
                 && !dragging && coverPath.contains(p)
             let interactive = overCover || overAction

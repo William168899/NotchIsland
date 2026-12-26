@@ -1,4 +1,4 @@
-## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/download/v1.2.0/NotchIsland-Setup.zip)
+## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/download/v1.2.1/NotchIsland-Setup.zip)
 
 For Apple silicon and Intel Macs running macOS 15 or later.
 
@@ -8,11 +8,11 @@ For Apple silicon and Intel Macs running macOS 15 or later.
 
 Once NotchIsland is running, you can move **NotchIsland Setup** to the Trash. Download Setup again when you want to update or uninstall. Restarting clears timers, temporary shelf entries and the open island chat.
 
-## What’s new in 1.2.0
+## What’s new in 1.2.1
 
-- Plug in for a soft green light around the notch. Battery alerts cover charge targets, below 20% and a separate warning at 2%.
-- Swipe left or right with two fingers over the player to skip tracks. Music lighting is softer, especially on strong beats.
-- Timer highlights appear automatically. To add downloads or event reminders, choose **Live Activities** in the capsule menu and enable each feature you want.
-- Daily update checks show a link when a newer stable GitHub release is available. You choose when to install.
+- Battery alerts expand from the camera in a single row. A green light sweeps around the edge on connection. Watch for amber below 20% and a red double pulse at 2%.
+- Click the countdown to open a timer. An orange ring counts down the final ten seconds, then the bell and **Dismiss** appear in place.
+- Downloads show a blue progress ring when the total is known. Upcoming events show the title and start time. Enable either in **Live Activities** in the menu bar.
+- Turn on **Reduce Motion** in macOS for a still version of each alert.
 
 This community build is ad-hoc signed and has no Apple notarization. macOS may block it. Review [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445) before deciding whether to proceed. Only approve a copy you trust.

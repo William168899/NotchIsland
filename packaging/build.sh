@@ -2,8 +2,8 @@
 # Build locally by default. Only --notarize may use a Developer ID or submit to Apple.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.2.0}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.2.0" >&2; exit 1; }
+VERSION="${1:-1.2.1}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.2.1" >&2; exit 1; }
 if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize ]]; then
     echo "Usage: bash packaging/build.sh [version] [--notarize]" >&2
     exit 2
