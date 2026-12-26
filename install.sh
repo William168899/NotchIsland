@@ -68,7 +68,7 @@ else
     mkdir -p "$bundle/Contents"/{MacOS,Resources}
     cp "$DIR/packaging/Player.plist" "$bundle/Contents/Info.plist"
     swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" "$DIR/IslandTools.swift" "$DIR/IslandCamera.swift" \
-        "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" -o "$bundle/Contents/MacOS/NotchIsland"
+        "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" "$DIR/IslandActivities.swift" "$DIR/ActivitySources.swift" "$DIR/LiveActivityView.swift" -o "$bundle/Contents/MacOS/NotchIsland"
     swift "$DIR/packaging/Icon.swift" "$bundle/Contents/Resources/NotchIsland.icns"
     codesign --force --sign - "$bundle"
 fi

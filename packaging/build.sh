@@ -1,9 +1,34 @@
 #!/bin/bash
-# Build a universal, ad-hoc signed setup app on macOS with the macOS 26 SDK or later.
+# Build locally by default. Only --notarize may use a Developer ID or submit to Apple.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.1.10}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.1.10" >&2; exit 1; }
+VERSION="${1:-1.2.0}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.2.0" >&2; exit 1; }
+if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize ]]; then
+    echo "Usage: bash packaging/build.sh [version] [--notarize]" >&2
+    exit 2
+fi
+mode="${2:-local}"
+signing=(--options runtime --sign -)
+destination=Release
+if [[ "$mode" == --notarize ]]; then
+    destination="Release/notarized/$VERSION"
+    [[ ! -e "$destination" ]] || { echo "$destination already exists. Use a new version." >&2; exit 1; }
+    : "${DEVELOPER_ID_APPLICATION:?Set the SHA-1 fingerprint of the authorized Developer ID Application identity}"
+    : "${NOTARY_PROFILE:?Set the name of a notarytool Keychain profile}"
+    identity=$(printf '%s' "$DEVELOPER_ID_APPLICATION" | tr '[:lower:]' '[:upper:]')
+    if [[ ! "$identity" =~ ^[0-9A-F]{40}$ ]] ||
+        ! security find-identity -v -p codesigning | awk -v id="$identity" '
+            $2 == id && $0 ~ /"Developer ID Application: / { found = 1 }
+            END { exit !found }'; then
+        echo "No matching Developer ID Application identity. Nothing was submitted." >&2
+        exit 1
+    fi
+    xcrun --find notarytool >/dev/null
+    xcrun --find stapler >/dev/null
+    command -v syspolicy_check >/dev/null
+    signing=(--options runtime --timestamp --sign "$identity")
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchIsland.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 app="$work/NotchIsland Setup.app"
@@ -20,7 +45,7 @@ for key in CFBundleVersion CFBundleShortVersionString; do
 done
 cp install.sh "$contents/Resources/"
 for arch in arm64 x86_64; do
-    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift \
+    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift \
         -o "$work/NotchIsland-$arch"
     swiftc -O -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"
 done
@@ -28,17 +53,43 @@ swift packaging/Icon.swift "$contents/Resources/NotchIsland.icns"
 cp "$contents/Resources/NotchIsland.icns" "$player/Contents/Resources/"
 lipo -create "$work"/NotchIsland-* -output "$binary"
 lipo -create "$work"/Setup-* -output "$contents/MacOS/Setup"
-codesign --force --sign - "$player"
-codesign --force --sign - "$app"
+# Sign inside out. Only the player needs access to hardware and Apple events.
+codesign --force "${signing[@]}" --entitlements packaging/Player.entitlements "$player"
+codesign --force "${signing[@]}" "$app"
 codesign --verify --deep --strict "$app"
 for binary in "$binary" "$contents/MacOS/Setup"; do
     lipo "$binary" -verify_arch arm64
     lipo "$binary" -verify_arch x86_64
 done
 archive=NotchIsland-Setup.zip
-ditto -c -k --norsrc --keepParent "$app" "$work/$archive"
-ditto -x -k "$work/$archive" "$work/check"
-codesign --verify --deep --strict "$work/check/NotchIsland Setup.app"
-mv "$work/$archive" "Release/$archive"
-(cd Release && shasum -a 256 "$archive" > "$archive.sha256")
-echo "Created Release/$archive"
+# Preserve the stapled tickets when creating and checking the final ZIP.
+unset COPYFILE_DISABLE
+if [[ "$mode" == --notarize ]]; then
+    ditto -c -k --keepParent "$app" "$work/submission.zip"
+    result="$work/notarization.plist"
+    if ! xcrun notarytool submit "$work/submission.zip" --keychain-profile "$NOTARY_PROFILE" \
+        --wait --output-format plist > "$result" ||
+        [[ "$(plutil -extract status raw -o - "$result")" != Accepted ]]; then
+        echo "Apple did not confirm acceptance. No release was created." >&2
+        if [[ -s "$result" ]]; then plutil -p "$result" >&2; fi
+        exit 1
+    fi
+    # Setup copies the player out of its bundle. Both must work offline.
+    xcrun stapler staple "$player"
+    xcrun stapler staple "$app"
+fi
+
+mkdir "$work/final"
+ditto -c -k --keepParent "$app" "$work/final/$archive"
+(cd "$work/final" && shasum -a 256 "$archive" > "$archive.sha256")
+if [[ "$mode" == --notarize ]]; then
+    bash packaging/test.sh "$work/final" --notarized
+    mkdir -p Release/notarized
+    mv "$work/final" "$destination"
+else
+    ditto -x -k "$work/final/$archive" "$work/check"
+    codesign --verify --deep --strict "$work/check/NotchIsland Setup.app"
+    mv "$work/final/$archive" "$work/final/$archive.sha256" "$destination/"
+    echo "Local test build only. This ZIP has no Apple notarization."
+fi
+echo "Created $destination/$archive"

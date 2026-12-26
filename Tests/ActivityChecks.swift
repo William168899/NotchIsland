@@ -1,0 +1,256 @@
+import SwiftUI
+import AppKit
+import IOKit.ps
+
+@MainActor func checkActivities() throws {
+    checkPowerEvents()
+    checkTwoFingerSwipe()
+    checkActivityPriority()
+    try checkDownloadEvents()
+    checkReleaseVersions()
+    checkActivityUI()
+}
+
+private func checkPowerEvents() {
+    var data: [String: Any] = [kIOPSTypeKey: kIOPSInternalBatteryType, kIOPSIsPresentKey: true,
+                               kIOPSCurrentCapacityKey: 40, kIOPSMaxCapacityKey: 200,
+                               kIOPSPowerSourceStateKey: kIOPSBatteryPowerValue]
+    precondition(IslandPower.reading(data)?.percent == 20)
+    data[kIOPSMaxCapacityKey] = 0
+    precondition(IslandPower.reading(data) == nil)
+    data[kIOPSMaxCapacityKey] = 100
+    data[kIOPSTypeKey] = kIOPSUPSType
+    precondition(IslandPower.reading(data) == nil)
+
+    let origin = Date()
+    var alerts = PowerAlerts()
+    func step(_ level: Int, _ offset: Double, plugged: Bool = false, charging: Bool = false,
+              charged: Bool = false, limit: Int? = nil) -> PowerAlerts.Event? {
+        alerts.observe(IslandPower(percent: level, connected: plugged, charging: charging, charged: charged),
+                       limit: limit, now: origin.addingTimeInterval(offset))
+    }
+    precondition(step(20, 0) == nil)
+    precondition(step(19, 1) == .low)
+    precondition(step(20, 2) == nil && step(19, 3) == nil)
+    precondition(step(2, 4) == .critical && step(1, 5) == nil)
+    precondition(step(1, 6, plugged: true) == .pluggedIn)
+    precondition(step(2, 7, plugged: true, charging: true) == .charging)
+    precondition(step(79, 8, plugged: true, charging: true, limit: 80) == nil)
+    precondition(step(80, 9, plugged: true, charging: true, limit: 80) == .limit)
+    precondition(step(80, 10, plugged: true, limit: 80) == nil)
+    precondition(step(78, 11) == nil && step(1, 12) == .critical)
+    alerts = PowerAlerts()
+    precondition(step(77, 0, plugged: true, charging: true) == nil)
+    precondition(step(79, 1, plugged: true, limit: 80) == nil)
+    precondition(step(79, 9, plugged: true, limit: 80) == .limit)
+    alerts = PowerAlerts()
+    precondition(step(80, 0, plugged: true, charging: true) == nil)
+    precondition(step(80, 1, plugged: true) == nil)
+    precondition(step(80, 10, plugged: true) == .stopped)
+    precondition(step(80, 20, plugged: true) == nil)
+    alerts = PowerAlerts()
+    precondition(step(90, 0) == nil)
+    precondition(step(91, 3, plugged: true, charging: true) == .pluggedIn)
+    precondition(step(92, 4, plugged: true) == nil)
+    precondition(step(92, 5, plugged: true, charging: true) == .charging)
+    precondition(step(100, 20, plugged: true, charged: true) == .full)
+    precondition(step(100, 40, plugged: true, charged: true) == nil)
+    print("Passed internal battery, charge limits, AC transitions, sleep jumps, 19% and 2% alerts.")
+}
+
+private func checkTwoFingerSwipe() {
+    var swipe = TrackSwipe()
+    func send(_ x: CGFloat, y: CGFloat = 0, phase: NSEvent.Phase = .changed,
+              momentum: Bool = false, inside: Bool = true, precise: Bool = true,
+              natural: Bool = true) -> TrackSwipe.Direction? {
+        swipe.consume(inside: inside, phase: phase, momentum: momentum, precise: precise,
+                      inverted: natural, x: x, y: y)
+    }
+    precondition(send(-100) == nil)
+    precondition(send(-5, phase: .began) == nil)
+    precondition(send(-25, y: 4) == nil && swipe.capturesScroll)
+    precondition(send(-20) == .next && send(-70) == nil)
+    precondition(send(-70, phase: .ended) == nil && !swipe.capturesScroll)
+    precondition(send(-80, momentum: true) == nil)
+    precondition(send(60, phase: .began) == .previous)
+    precondition(send(70, phase: .began, natural: false) == .next)
+    precondition(send(-70, phase: .began, natural: false) == .previous)
+    precondition(send(3, y: 13, phase: .began) == nil && send(100) == nil)
+    precondition(send(-60, y: 50, phase: .began) == nil)
+    precondition(send(70, phase: .began, inside: false) == nil && send(100) == nil)
+    precondition(send(65, phase: .began, precise: false) == nil)
+    precondition(send(-25, phase: .began) == nil && send(-25, phase: .cancelled) == nil)
+    precondition(send(100, phase: []) == nil)
+    print("Passed left/right, natural scroll, one track per gesture, diagonal, wheel and momentum checks.")
+}
+
+private func checkActivityPriority() {
+    let date = Date()
+    var board = ActivityBoard()
+    var agenda = AgendaHighlights()
+    var countdown = CountdownHighlights()
+    let file = IslandActivity(kind: .download, id: "one", title: "Example.zip", reading: "45%")
+    let warning = IslandActivity.power(.critical, IslandPower(percent: 2, connected: false, charging: false), limit: nil)
+    let event = IslandAppointment(id: "sample", title: "Class", start: date.addingTimeInterval(601))
+    let at: (Double) -> Date = { date.addingTimeInterval($0) }
+    board.put(file, now: date)
+    agenda.update([event], at: date, board: &board)
+    precondition(board.visible(at: date) == file)
+    agenda.update([event], at: at(1), board: &board)
+    precondition(board.visible(at: at(1))?.reading == "In 10m")
+    agenda.update([event], at: at(8), board: &board)
+    precondition(board.visible(at: at(8)) == nil)
+    agenda.update([event], at: at(541), board: &board)
+    precondition(board.visible(at: at(541))?.reading == "In 1m")
+    agenda.update([event], at: at(601), board: &board)
+    precondition(board.visible(at: at(601))?.reading == "Now")
+    agenda.update([], at: at(602), board: &board)
+    precondition(board.visible(at: at(602)) == nil)
+
+    var first = IslandCountdown(label: "Long", remaining: 60, deadline: at(60))
+    var short = IslandCountdown(label: "Short", remaining: 12, deadline: at(12))
+    countdown.update([first, short], now: date, board: &board)
+    precondition(board.visible(at: date)?.reading == "0:12")
+    precondition(board.visible(at: at(4)) == nil)
+    short.remaining = 8
+    countdown.update([first, short], now: at(4), board: &board)
+    precondition(board.visible(at: at(4))?.progress == 0.8)
+    short.completed = true
+    short.deadline = nil
+    short.remaining = 0
+    countdown.update([first, short], now: at(12), board: &board)
+    precondition(board.visible(at: at(12))?.action == .timer(short.id))
+    board.put(warning, now: at(12))
+    precondition(board.visible(at: at(12)) == warning)
+    board.refreshPower(IslandPower(percent: 1, connected: false, charging: false), limit: nil)
+    precondition(board.visible(at: at(13))?.reading == "1%")
+    board.clear(.power)
+    first.remaining = 9
+    countdown.update([first, short], now: at(14), board: &board)
+    precondition(board.visible(at: at(14))?.kind == .timerDone)
+    first.remaining = 7
+    countdown.update([first], now: at(53), board: &board)
+    precondition(board.visible(at: at(53))?.action == .timer(first.id))
+    first.deadline = nil
+    countdown.update([first], now: at(54), board: &board)
+    precondition(board.visible(at: at(54)) == nil)
+    print("Passed competing activities, expiry, calendar lead times, multiple timers and pause checks.")
+}
+
+private func checkDownloadEvents() throws {
+    let fm = FileManager.default
+    let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: directory) }
+    let date = Date()
+    var tracker = DownloadTracker()
+    let old = directory.appendingPathComponent("stale.part")
+    try Data([1]).write(to: old)
+    let baseline = try tracker.scan(directory, now: date)
+    precondition(baseline.isEmpty)
+    try fm.removeItem(at: old)
+    let partial = directory.appendingPathComponent("sample.zip.crdownload")
+    try Data(count: 2048).write(to: partial)
+    let changes = try tracker.scan(directory, now: date)
+    guard case .showing(let initial) = changes.first else { preconditionFailure("No download activity") }
+    precondition(initial.title == "sample.zip" && initial.progress == nil)
+    try Data(count: 4096).write(to: partial)
+    let growth = try tracker.scan(directory, now: date, namesChanged: false)
+    guard case .refreshing(let updated) = growth.first else { preconditionFailure("No byte update") }
+    precondition(updated.reading != initial.reading)
+    let final = partial.deletingPathExtension()
+    try fm.moveItem(at: partial, to: final)
+    let done = try tracker.scan(directory, now: date)
+    guard case .showing(let completed) = done.first else { preconditionFailure("No completion") }
+    precondition(completed.kind == .downloaded && completed.action == .reveal(final))
+
+    try Data([5]).write(to: old)
+    _ = try tracker.scan(directory, now: date)
+    try fm.removeItem(at: old)
+    let cancelled = try tracker.scan(directory, now: date)
+    precondition(cancelled == [.cancelled("stale.part")])
+    let safari = directory.appendingPathComponent("Photo.png.download", isDirectory: true)
+    try fm.createDirectory(at: safari, withIntermediateDirectories: true)
+    let info = ["DownloadEntryProgressBytesSoFar": 240, "DownloadEntryProgressTotalToLoad": 600]
+    try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
+        .write(to: safari.appendingPathComponent("Info.plist"))
+    let package = try tracker.scan(directory, now: date)
+    guard case .showing(let file) = package.first else { preconditionFailure("No Safari progress") }
+    precondition(file.title == "Photo.png" && file.reading == "40%" && file.progress == 0.4)
+    print("Passed temporary download start, progress, rename, cancellation, abandoned file and Safari package checks.")
+}
+
+private final class ReleaseFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        precondition(request.url == IslandRelease.endpoint && request.httpMethod == "GET")
+        precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
+        let response = HTTPURLResponse(url: IslandRelease.endpoint, statusCode: 200,
+                                        httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        let data = #"{"tag_name":"v1.10.0","draft":false,"prerelease":false,"html_url":"https://example.org/ignored"}"#
+        client?.urlProtocol(self, didLoad: Data(data.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor private func checkReleaseVersions() {
+    precondition(IslandRelease.newer("v1.10.0", than: "1.9.99"))
+    precondition(!IslandRelease.newer("v1.1.10", than: "1.2.0"))
+    precondition(!IslandRelease.newer("v1.2.0", than: "1.2.0"))
+    for invalid in ["v1.2.3-beta", "2", "v9.9.9/other", "v0..1", "v3.1.2.3", "-2.5.0"] {
+        precondition(IslandVersion(invalid) == nil)
+    }
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ReleaseFixture.self]
+    let transport = URLSession(configuration: config)
+    var passed = false
+    let operation = Task {
+        defer { transport.invalidateAndCancel() }
+        let newer = try await IslandRelease.check(installed: "1.9.99", session: transport)
+        let same = try await IslandRelease.check(installed: "1.10.0", session: transport)
+        passed = newer == "v1.10.0" && same == nil
+    }
+    let timeout = Date().addingTimeInterval(4)
+    while !passed && Date() < timeout { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+    operation.cancel()
+    precondition(passed && IslandRelease.page.host == "github.com")
+    print("Passed numerical GitHub version checks and an anonymous update query using an offline response.")
+}
+
+@MainActor private func checkActivityUI() {
+    _ = NSApplication.shared
+    let domain = "NotchIslandActivityTests." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: domain)!
+    defer { prefs.removePersistentDomain(forName: domain) }
+    prefs.set(false, forKey: "activities.updates")
+    let activities = IslandActivities(prefs: prefs, installed: "1.2.0")
+    let menu = NSMenu()
+    activities.addMenu(to: menu)
+    let live = menu.item(withTitle: "Live Activities")!.submenu!
+    precondition(live.item(withTitle: "Upcoming Events…")?.state == .off)
+    precondition(live.item(withTitle: "Downloads…")?.state == .off)
+    precondition(activities.swipesEnabled)
+    let now = Date()
+    activities.tick(power: IslandPower(percent: 35, connected: false, charging: false), now: now)
+    precondition(activities.current == nil && activities.sweepStart == nil)
+    activities.tick(power: IslandPower(percent: 35, connected: true, charging: true), now: now)
+    precondition(activities.sweepStart == now)
+    guard let card = activities.current else { preconditionFailure("Missing charging card") }
+    for width: CGFloat in [164, 190, 239] {
+        let geo = Geo(notchH: 32, notchW: width)
+        precondition(geo.activityWidth - geo.notchW >= 184)
+        let view = LiveActivityView(card: card, geometry: geo, expanded: false, perform: {})
+        let image = ImageRenderer(content: view).cgImage
+        precondition(image?.width == Int(geo.activityWidth) && image?.height == Int(geo.activityHeight))
+        let size = CGSize(width: geo.activityWidth, height: geo.activityHeight)
+        let path = ChargingSweep.perimeter(size: size, radius: 20)
+        precondition(path.boundingRect.width >= size.width - 4 && path.boundingRect.maxY <= size.height)
+        precondition(path.boundingRect.height >= size.height - 2)
+    }
+    activities.tick(power: IslandPower(percent: 36, connected: true, charging: true), now: now.addingTimeInterval(5))
+    precondition(activities.current == nil && activities.sweepStart == nil)
+    print("Passed permission defaults, alert lifecycle, charging path and three camera widths.")
+}

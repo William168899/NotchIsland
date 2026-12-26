@@ -2,6 +2,23 @@
 # Exercise the packaged installer in an isolated home. No real jobs are loaded.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+release="${1:-Release}"
+if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarized ]]; then
+    echo "Usage: bash packaging/test.sh [release-directory] [--notarized]" >&2
+    exit 2
+fi
+verify_distribution() {
+    local details
+    details=$(codesign -dvvv "$1" 2>&1)
+    grep -q '^Authority=Developer ID Application: ' <<< "$details" || {
+        echo "Missing Developer ID Application signature on $1" >&2
+        exit 1
+    }
+    grep -q '^Timestamp=' <<< "$details"
+    grep -q '^CodeDirectory .*runtime' <<< "$details"
+    xcrun stapler validate "$1"
+    syspolicy_check distribution "$1"
+}
 bash Tests/run.sh
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchTest.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
@@ -29,13 +46,17 @@ esac
 MOCK
 chmod +x "$work/launchctl"
 [[ "$(command -v launchctl)" == "$work/launchctl" ]]
-(cd Release && shasum -a 256 -c NotchIsland-Setup.zip.sha256)
-ditto -x -k Release/NotchIsland-Setup.zip "$work"
+(cd "$release" && shasum -a 256 -c NotchIsland-Setup.zip.sha256)
+ditto -x -k "$release/NotchIsland-Setup.zip" "$work"
 app="$work/NotchIsland Setup.app"
 codesign --verify --deep --strict "$app"
 contents="$app/Contents"
 script="$contents/Resources/install.sh"
 payload="$contents/Helpers/NotchIsland.app"
+if [[ "${2:-}" == --notarized ]]; then
+    verify_distribution "$app"
+    verify_distribution "$payload"
+fi
 player="$payload/Contents/MacOS/NotchIsland"
 installed="$HOME/Applications/NotchIsland.app"
 bin="$installed/Contents/MacOS/NotchIsland"
@@ -44,7 +65,7 @@ job="$HOME/Library/LaunchAgents/com.local.notchisland.plist"
 test -x "$contents/MacOS/Setup"
 plutil -lint "$contents/Info.plist"
 plutil -lint "$payload/Contents/Info.plist"
-for key in NSLocationUsageDescription NSLocationWhenInUseUsageDescription NSAppleEventsUsageDescription NSCameraUsageDescription; do
+for key in NSLocationUsageDescription NSLocationWhenInUseUsageDescription NSAppleEventsUsageDescription NSCameraUsageDescription NSAudioCaptureUsageDescription NSCalendarsFullAccessUsageDescription NSDownloadsFolderUsageDescription; do
     test -n "$(plutil -extract "$key" raw -o - "$payload/Contents/Info.plist")"
 done
 for executable in "$player" "$contents/MacOS/Setup"; do
@@ -56,6 +77,10 @@ bash "$script" --prebuilt "$payload"
 cmp "$player" "$bin"
 [[ -L "$legacy" && "$legacy" -ef "$bin" ]]
 codesign --verify --deep --strict "$installed"
+if [[ "${2:-}" == --notarized ]]; then
+    # Verify the actual installed copy also retained the offline ticket.
+    verify_distribution "$installed"
+fi
 [[ -e "$HOME/active" ]]
 [[ "$(plutil -extract ProgramArguments.0 raw -o - "$job")" == "$bin" ]]
 if plutil -extract ProgramArguments.1 raw -o - "$job" >/dev/null 2>&1; then exit 1; fi

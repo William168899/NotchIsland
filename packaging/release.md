@@ -1,4 +1,4 @@
-## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/download/v1.1.10/NotchIsland-Setup.zip)
+## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/download/v1.2.0/NotchIsland-Setup.zip)
 
 For Apple silicon and Intel Macs running macOS 15 or later.
 
@@ -8,10 +8,11 @@ For Apple silicon and Intel Macs running macOS 15 or later.
 
 Once NotchIsland is running, you can move **NotchIsland Setup** to the Trash. Download Setup again when you want to update or uninstall. Restarting clears timers, temporary shelf entries and the open island chat.
 
-## What’s new in 1.1.10
+## What’s new in 1.2.0
 
-- Weather refreshes after wake and retries when Wi-Fi or Location Services are slow to reconnect. With your permission, NotchIsland sends rounded coordinates to Open-Meteo. Apple Weather via Shortcuts is still available.
-- Music lights up the rim with colors from the album. A softer wave stays in the center so the controls remain easy to see.
-- Previous, play or pause, and next have a cleaner look without outlines.
+- Plug in for a soft green light around the notch. Battery alerts cover charge targets, below 20% and a separate warning at 2%.
+- Swipe left or right with two fingers over the player to skip tracks. Music lighting is softer, especially on strong beats.
+- Timer highlights appear automatically. To add downloads or event reminders, choose **Live Activities** in the capsule menu and enable each feature you want.
+- Daily update checks show a link when a newer stable GitHub release is available. You choose when to install.
 
 This community build is ad-hoc signed and has no Apple notarization. macOS may block it. Review [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445) before deciding whether to proceed. Only approve a copy you trust.

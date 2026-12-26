@@ -35,6 +35,7 @@ NotchIsland stores the player preference and the latest track identifier and pos
 | To do this | Use these controls |
 | --- | --- |
 | Play music | Click Play in the bottom center when idle. With the player open, previous, play/pause and next sit to the right of the song title. Use the seek bar below the track title. |
+| Skip a track | With a song loaded, put the pointer over the compact player or the expanded artwork, title or lyrics. Swipe left with two fingers for the next track, right for the previous track. Turn this off with **Swipe to Change Tracks** in the capsule menu. |
 | Follow lyrics | Click the album cover at either size or choose **Full-screen Lyrics** from the capsule menu. Click a line to jump to its timestamp. Scroll to browse, then click **Follow lyrics** or wait five seconds. Exit with **Escape** or **Close**. |
 | Use the camera | Click the camera beside the weather for a live mirror. Allow camera access on first use. Click **×**, press **Escape**, or click outside to stop the preview. It uses video only and never saves or sends images. |
 | Fix a held word | While playing in full-screen lyrics, tap **T** as each word of a line starts, beginning with the first. Wait while the singer holds a note. Completing the line saves your timing locally. **Escape** cancels an unfinished take. Right-click the line and choose **Reset Word Timing** to undo a saved take. |
@@ -46,6 +47,24 @@ NotchIsland stores the player preference and the latest track identifier and pos
 | Hold a file | Drag a file from Finder to the top center, even if the tray is hidden. Drop it, then hover over the tray to open the file or drag it to another app. Right-click to remove one item or choose **Clear**. |
 
 The shelf holds references to the original files in memory. Removing an item leaves the file on disk. Moving the original can break its reference. Quitting clears the shelf and timers.
+
+## Live Activities
+
+Click the menu bar capsule and choose **Live Activities**. A short card appears around the camera cutout when the island is closed. When open, the island adds a strip beneath the controls. Cards clear automatically. Full-screen apps keep the idle island hidden.
+
+![Sample charging, charge limit, file, timer, event, update and low battery cards](docs/activities.png)
+
+- **Battery Alerts** are on by default. A green light travels around the island when you plug in. An amber alert appears below 20%, with a separate red alert at 2% or lower. Reduce Motion replaces the traveling light with a still edge.
+- **Charge Limit Alert → Automatic** uses macOS’s charged signal and watches for charging to settle near the top of the range while the Mac stays connected. For a specific target such as 80%, choose the matching percentage. This sets a reminder only. Your Mac still controls charging.
+- **Timer Highlights** show starts, resumes, the final ten seconds and completion. Choose **Dismiss** to remove the finished timer.
+- **Downloads…** lets you choose the folder your browser uses. The island watches that folder for common browser transfers, including Safari, Chrome and Firefox. It shows the byte count when the total is unknown. A finished download’s **Show** button reveals the file in Finder. Browsers that keep partial files elsewhere may only show completion or no activity.
+- **Upcoming Events…** asks once for calendar access. macOS requires full calendar access to read events. NotchIsland reads upcoming event titles and times locally, skips all-day, canceled and declined events, and never edits events. Look for a reminder ten minutes before, one minute before and at the start.
+
+Downloads and calendar reminders start off. Toggle either off again in the same menu. Download names and calendar details stay on the Mac.
+
+## Update notifications
+
+Once a day, NotchIsland checks the public [latest GitHub release](https://github.com/William168899/NotchIsland/releases/latest). A newer stable version gets a brief island notice and a persistent link in the capsule menu. **Check for Updates…** checks immediately. Turn off **Automatically Check for Updates** to check only on demand. Downloading and installing remain manual.
 
 ## Local weather
 
@@ -113,13 +132,14 @@ bash install.sh
 
 Both installation methods install `~/Applications/NotchIsland.app` so macOS can associate the location prompt with the app. A compatibility link at `~/Applications/NotchIsland` preserves the executable path that existing versions of Margin Study check. The LaunchAgent at `~/Library/LaunchAgents/com.local.notchisland.plist` starts it at login and registers the local Margin Study connection. Run `bash install.sh remove` to uninstall from the command line.
 
-To build the universal installer, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/`.
+To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/`.
 
+For an Apple-verified download, see [Signing and notarizing the Mac installer](packaging/NOTARIZATION.md). The default local build and the existing GitHub tag workflow use ad-hoc signatures.
 
 To check compilation and run the feature tests without installing or changing login items, run these commands from the repository folder.
 
 ```sh
-swiftc -typecheck main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift
+swiftc -typecheck main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift
 bash Tests/run.sh
 # Optional local sign-in callback test with sample data
 bash Tests/run.sh --loopback

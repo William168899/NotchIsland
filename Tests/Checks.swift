@@ -11,6 +11,7 @@ import AVFoundation
         checkCamera()
         checkArtworkPalette()
         checkBeatResponse()
+        try checkActivities()
         precondition(IslandWeather.appleReading("52°F and Sunny", hour: 11)?.symbol == "sun.max.fill")
         let apple = IslandWeather.appleReading("10°C and Partly Cloudy", hour: 22)
         precondition(apple?.degrees == "50°F" && apple?.symbol == "cloud.moon.fill")
@@ -270,6 +271,13 @@ import AVFoundation
 }
 
 private func checkBeatResponse() {
+    let peak = BeatLevels(impact: 1, glow: 1, detail: 1).forGlass
+    let quiet = BeatLevels(impact: 0.2).forGlass
+    precondition((0.4...0.45).contains(peak.impact))
+    precondition((0.55...0.65).contains(peak.glow) && (0.5...0.6).contains(peak.detail))
+    precondition((0.09...0.12).contains(quiet.impact) && quiet.impact > 0.2 * peak.impact)
+    precondition(BeatLevels().forGlass.impact == 0)
+
     // A stereo test tone with opposite polarity would cancel when mixed to mono.
     for frames in [128, 480, 1024] {
         let rate = 48_000.0

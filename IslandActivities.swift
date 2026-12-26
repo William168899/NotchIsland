@@ -1,0 +1,680 @@
+import AppKit
+import SwiftUI
+import IOKit.ps
+import EventKit
+
+// Use the built-in pack, never a headset or a UPS. Max Capacity is the scale
+// used for Current Capacity, not the user's charge limit.
+struct IslandPower: Equatable {
+    let percent: Int
+    let connected: Bool
+    let charging: Bool
+    var charged = false
+
+    static func reading(_ properties: [String: Any]) -> Self? {
+        guard properties[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+              (properties[kIOPSIsPresentKey] as? Bool) != false,
+              let current = properties[kIOPSCurrentCapacityKey] as? Int,
+              let maximum = properties[kIOPSMaxCapacityKey] as? Int,
+              maximum > 0, (0...maximum).contains(current),
+              let source = properties[kIOPSPowerSourceStateKey] as? String,
+              source == kIOPSBatteryPowerValue || source == kIOPSACPowerValue else { return nil }
+        let charging = properties[kIOPSIsChargingKey] as? Bool == true
+        return Self(percent: Int((Double(current) * 100 / Double(maximum)).rounded()),
+                    connected: source == kIOPSACPowerValue || charging, charging: charging,
+                    charged: properties[kIOPSIsChargedKey] as? Bool == true)
+    }
+
+    static func read() -> Self? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+        for source in sources {
+            if let data = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+               let reading = reading(data) { return reading }
+        }
+        return nil
+    }
+}
+
+struct PowerAlerts {
+    enum Event: Equatable {
+        case pluggedIn, charging, full, limit, stopped, low, critical
+    }
+    private(set) var previous: IslandPower?
+    private var stoppedAt: Date?
+    private var announcedFull = false
+    private var announcedLow = false
+    private var announcedCritical = false
+
+    mutating func observe(_ power: IslandPower, limit: Int?, now: Date) -> Event? {
+        let prior = previous
+        defer { previous = power }
+        let level = power.percent
+        // Re-arm only after a recovery, not on a one-point fluctuation.
+        if level >= 22 { announcedLow = false }
+        if level >= 5 { announcedCritical = false }
+        guard power.connected else {
+            stoppedAt = nil
+            announcedFull = false
+            if level <= 2 && !announcedCritical {
+                announcedLow = true
+                announcedCritical = true
+                return .critical
+            }
+            if level < 20 && !announcedLow {
+                announcedLow = true
+                return .low
+            }
+            return nil
+        }
+
+        let reachedTarget = limit.map { level >= $0 } ?? false
+        let full = level == 100 || (power.charged && !power.charging)
+        guard let prior else {
+            announcedFull = full || reachedTarget
+            return nil
+        }
+        if !prior.connected {
+            announcedFull = full || reachedTarget
+            return .pluggedIn
+        }
+        if power.charging {
+            stoppedAt = nil
+            if level <= (limit ?? 100) - 5 { announcedFull = false }
+        } else if prior.charging {
+            stoppedAt = now
+        }
+        // Charge management may stop a little below the selected cap. Wait
+        // through short pauses and describe the measured level in automatic mode.
+        let settled = stoppedAt.map { now.timeIntervalSince($0) >= 8 } ?? false
+        let nearTarget = limit.map { level >= $0 - 3 } ?? false
+        if !announcedFull {
+            if full || reachedTarget || (settled && (nearTarget || (limit == nil && level >= 77))) {
+                announcedFull = true
+                if level == 100 { return .full }
+                if reachedTarget || nearTarget { return .limit }
+                return .stopped
+            }
+        }
+        if !prior.charging && power.charging && !announcedFull { return .charging }
+        return nil
+    }
+}
+
+// Physical two-finger travel, independent of the user's natural scrolling
+// preference. Lock the axis early, and never start midway through a scroll.
+struct TrackSwipe {
+    enum Direction { case next, previous }
+    private enum Axis { case pending, horizontal, vertical }
+    private var axis = Axis.pending
+    private var tracking = false
+    private var dx: CGFloat = 0
+    private var dy: CGFloat = 0
+    private var fired = false
+    var capturesScroll: Bool { tracking && axis == .horizontal }
+
+    mutating func consume(inside: Bool, phase: NSEvent.Phase, momentum: Bool, precise: Bool,
+                          inverted: Bool, x: CGFloat, y: CGFloat) -> Direction? {
+        guard inside, precise, !momentum, !phase.isEmpty,
+              phase.isDisjoint(with: [.cancelled, .ended, .mayBegin]) else {
+            self = Self()
+            return nil
+        }
+        if phase.contains(.began) {
+            self = Self()
+            tracking = true
+        }
+        guard tracking, !fired, axis != .vertical else { return nil }
+        dx += inverted ? x : -x
+        dy += abs(y)
+        if axis == .pending && max(abs(dx), dy) >= 9 {
+            axis = abs(dx) > dy * 1.65 ? .horizontal : .vertical
+        }
+        guard axis == .horizontal, abs(dx) >= 48, abs(dx) > dy * 1.65 else { return nil }
+        fired = true
+        return dx < 0 ? .next : .previous
+    }
+}
+
+// An activity has a stable identity while the reading or progress changes.
+// A later tick never extends a card's lifetime just because its digits changed.
+struct IslandActivity: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case power(PowerAlerts.Event), timer, timerDone, download, downloaded, calendar, update
+    }
+    enum Action: Equatable {
+        case reveal(URL), release, calendar, timer(UUID)
+    }
+    enum Channel: Hashable { case power, timer, download, calendar, update }
+
+    let kind: Kind
+    let id: String
+    let title: String
+    let reading: String
+    var progress: Double? = nil
+    var trailing: String? = nil
+    var action: Action? = nil
+
+    var channel: Channel {
+        switch kind {
+        case .power: return .power
+        case .timer, .timerDone: return .timer
+        case .download, .downloaded: return .download
+        case .calendar: return .calendar
+        case .update: return .update
+        }
+    }
+
+    var priority: Int {
+        switch kind {
+        case .power(.critical): return 100
+        case .power(.low): return 95
+        case .timerDone: return 90
+        case .power: return 85
+        case .calendar: return 75
+        case .downloaded: return 70
+        case .timer: return 65
+        case .update: return 55
+        case .download: return 45
+        }
+    }
+
+    var duration: TimeInterval {
+        switch kind {
+        case .power(.critical): return 10
+        case .power(.low), .timerDone, .calendar, .downloaded: return 6
+        case .update: return 9
+        case .power: return 3.6
+        case .download: return 7
+        case .timer: return 3
+        }
+    }
+
+    static func power(_ event: PowerAlerts.Event, _ reading: IslandPower, limit: Int?) -> Self {
+        let title: String
+        switch event {
+        case .pluggedIn: title = reading.charging ? "Charging" : "Power connected"
+        case .charging: title = "Charging"
+        case .full: title = "Fully charged"
+        case .limit: title = "Charge limit reached"
+        case .stopped: title = "Charged to \(reading.percent)%"
+        case .low: title = "Low battery"
+        case .critical: title = "Connect power now"
+        }
+        let maximum = event == .limit ? (limit ?? 100) : 100
+        // Some adapters report connection before delivering current. Reuse
+        // the same card so the label changes without a second entrance.
+        let identity = event == .pluggedIn ? PowerAlerts.Event.charging : event
+        return Self(kind: .power(event), id: "power-\(identity)", title: title,
+                    reading: "\(reading.percent)%", progress: min(1, Double(reading.percent) / Double(maximum)))
+    }
+}
+
+struct ActivityBoard {
+    private struct Entry {
+        var card: IslandActivity
+        var expires: Date
+    }
+    private var entries: [IslandActivity.Channel: Entry] = [:]
+
+    mutating func put(_ card: IslandActivity, now: Date, duration: TimeInterval? = nil) {
+        entries[card.channel] = Entry(card: card, expires: now.addingTimeInterval(duration ?? card.duration))
+    }
+
+    mutating func refresh(_ card: IslandActivity) {
+        if entries[card.channel]?.card.id == card.id { entries[card.channel]?.card = card }
+    }
+
+    mutating func clear(_ channel: IslandActivity.Channel) { entries[channel] = nil }
+
+    mutating func cancelDownload(id: String) {
+        if entries[.download]?.card.id == id { clear(.download) }
+    }
+
+    mutating func refreshPower(_ reading: IslandPower, limit: Int?) {
+        guard case .power(let event) = entries[.power]?.card.kind else { return }
+        refresh(.power(event, reading, limit: limit))
+    }
+
+    func showingFinishedTimer(at now: Date) -> Bool {
+        guard let timer = entries[.timer] else { return false }
+        return timer.card.kind == .timerDone && timer.expires > now
+    }
+
+    mutating func visible(at date: Date) -> IslandActivity? {
+        entries = entries.filter { $0.value.expires > date }
+        return entries.values.max(by: { $0.card.priority < $1.card.priority })?.card
+    }
+}
+
+struct CountdownHighlights {
+    private var previous: [UUID: IslandCountdown] = [:]
+    private(set) var featured: UUID?
+
+    mutating func update(_ timers: [IslandCountdown], now: Date, board: inout ActivityBoard) {
+        defer { previous = Dictionary(uniqueKeysWithValues: timers.map { ($0.id, $0) }) }
+        if let finished = timers.first(where: { $0.completed && previous[$0.id]?.completed != true }) {
+            featured = finished.id
+            board.put(IslandActivity(kind: .timerDone, id: "done-\(finished.id)", title: "Time’s up",
+                                     reading: "Done", action: .timer(finished.id)), now: now)
+            return
+        }
+        if let featured, !timers.contains(where: { $0.id == featured && ($0.running || $0.completed) }) {
+            self.featured = nil
+            board.clear(.timer)
+        }
+        // Don't let the next second of a parallel timer hide the Dismiss button.
+        if board.showingFinishedTimer(at: now) { return }
+        let running = timers.filter(\.running).sorted { $0.remaining < $1.remaining }
+        let urgent = running.first { $0.remaining <= 10 }
+        let started = running.first { previous[$0.id]?.running != true }
+        guard let item = urgent ?? started ?? running.first(where: { $0.id == featured }) else { return }
+        let lastSeconds = item.remaining <= 10
+        let card = IslandActivity(kind: .timer, id: "timer-\(item.id)", title: lastSeconds ? "Almost done" : "Timer running",
+                                  reading: fmt(item.remaining),
+                                  progress: lastSeconds ? Double(item.remaining) / 10 : nil,
+                                  action: .timer(item.id))
+        if lastSeconds || started != nil {
+            featured = item.id
+            board.put(card, now: now, duration: lastSeconds ? 1.6 : nil)
+        } else {
+            board.refresh(card)
+        }
+    }
+}
+
+@MainActor
+final class IslandActivities: NSObject, ObservableObject {
+    @Published private(set) var current: IslandActivity?
+    @Published private(set) var sweepStart: Date?
+    @Published private(set) var swipeFeedback: TrackSwipe.Direction?
+    private var swipeReset: DispatchWorkItem?
+    private var board = ActivityBoard()
+    private var battery = PowerAlerts()
+    private var highlights = CountdownHighlights()
+    private var agenda = AgendaHighlights()
+    private var appointments = [IslandAppointment]()
+    private var calendar: IslandCalendar?
+    private var calendarPending = false
+    private var calendarGeneration = 0
+    private var nextRefresh = Date.distantPast
+    private var downloads: DownloadFolderObserver?
+    private var downloadGeneration = 0
+    private var inactive = false
+    private let prefs: UserDefaults
+    private var updateTask: Task<Void, Never>?
+    private var nextCheck: Date
+    private let installed: String
+    private var available: String?
+    private weak var updateItem: NSMenuItem?
+    private weak var checkItem: NSMenuItem?
+    private weak var calendarItem: NSMenuItem?
+    private weak var downloadsItem: NSMenuItem?
+    private weak var folderItem: NSMenuItem?
+    private var observesCalendar = false
+
+    private enum Option: String {
+        case power, timers, swipes, updates, calendar, folder, chargeTarget, lastCheck, availableTag
+        var key: String { "activities." + rawValue }
+    }
+
+    private func enabled(_ option: Option) -> Bool {
+        (prefs.object(forKey: option.key) as? Bool) ?? (option != .calendar)
+    }
+
+    var swipesEnabled: Bool { enabled(.swipes) }
+    private var chargeTarget: Int? {
+        let limit = prefs.integer(forKey: Option.chargeTarget.key)
+        return (50...100).contains(limit) ? limit : nil
+    }
+
+    init(prefs: UserDefaults = MusicPlayer.preferences,
+         installed: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") {
+        self.prefs = prefs
+        self.installed = installed
+        let last = prefs.object(forKey: Option.lastCheck.key) as? Date ?? .distantPast
+        nextCheck = last > Date() ? .distantPast : last.addingTimeInterval(24 * 60 * 60)
+        if let tag = prefs.string(forKey: Option.availableTag.key), IslandRelease.newer(tag, than: installed) {
+            available = tag
+        }
+        super.init()
+    }
+
+    func start() {
+        if let folder = prefs.url(forKey: Option.folder.key), folder.isFileURL { observe(folder: folder) }
+        if enabled(.calendar), IslandCalendar.allowed { enableCalendar() }
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            center.addObserver(self, selector: #selector(suspend), name: name, object: nil)
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(self, selector: #selector(resume), name: name, object: nil)
+        }
+        if enabled(.updates), Date() >= nextCheck { checkRelease(manual: false) }
+        updateLabels()
+    }
+
+    @objc private func suspend() {
+        inactive = true
+        downloads?.setPaused(true)
+        current = nil
+        sweepStart = nil
+        board = ActivityBoard()
+        appointments = []
+        calendarGeneration += 1
+    }
+
+    @objc private func resume() {
+        inactive = false
+        downloads?.setPaused(false)
+        nextRefresh = .distantPast
+    }
+
+    func tick(power: IslandPower?, now: Date) {
+        guard !inactive else { return }
+        if let power, enabled(.power) {
+            let previous = battery.previous
+            if previous?.connected != power.connected { board.clear(.power) }
+            if let event = battery.observe(power, limit: chargeTarget, now: now) {
+                if event == .pluggedIn { sweepStart = now }
+                board.put(.power(event, power, limit: chargeTarget), now: now)
+            } else if previous?.percent != power.percent {
+                board.refreshPower(power, limit: chargeTarget)
+            }
+            if !power.connected || (sweepStart.map { now.timeIntervalSince($0) > 2 } ?? false) {
+                if sweepStart != nil { sweepStart = nil }
+            }
+        }
+        if enabled(.calendar) {
+            if now >= nextRefresh { refreshCalendar(now) }
+            agenda.update(appointments, at: now, board: &board)
+        }
+        if now >= nextCheck && enabled(.updates) { checkRelease(manual: false) }
+        publish(now)
+    }
+
+    func timersChanged(_ timers: [IslandCountdown], now: Date = Date()) {
+        guard !inactive, enabled(.timers) else { return }
+        highlights.update(timers, now: now, board: &board)
+        publish(now)
+    }
+
+    private func publish(_ now: Date = Date()) {
+        let next = inactive ? nil : board.visible(at: now)
+        if next != current { current = next }
+    }
+
+    func acknowledge(_ card: IslandActivity) {
+        guard current?.id == card.id else { return }
+        board.clear(card.channel)
+        publish()
+    }
+
+    func showSwipe(_ direction: TrackSwipe.Direction) {
+        swipeReset?.cancel()
+        swipeFeedback = direction
+        let work = DispatchWorkItem { [weak self] in self?.swipeFeedback = nil }
+        swipeReset = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: work)
+    }
+
+    // MARK: Calendar and Downloads are enabled only from the user's menu.
+
+    private func refreshCalendar(_ now: Date) {
+        nextRefresh = now.addingTimeInterval(60)
+        guard IslandCalendar.allowed else {
+            appointments = []
+            board.clear(.calendar)
+            updateLabels()
+            return
+        }
+        if calendar == nil { enableCalendar(); return }
+        calendarGeneration += 1
+        let generation = calendarGeneration
+        calendar?.fetch(now: now) { [weak self] items in
+            guard let self, self.calendarGeneration == generation, self.enabled(.calendar), !self.inactive else { return }
+            self.appointments = items
+            let date = Date()
+            self.agenda.update(items, at: date, board: &self.board)
+            self.publish(date)
+        }
+    }
+
+    @objc nonisolated private func calendarChanged() {
+        Task { @MainActor [weak self] in self?.nextRefresh = .distantPast }
+    }
+
+    private func enableCalendar() {
+        if calendar == nil { calendar = IslandCalendar() }
+        if !observesCalendar {
+            observesCalendar = true
+            NotificationCenter.default.addObserver(self, selector: #selector(calendarChanged),
+                                                   name: .EKEventStoreChanged, object: nil)
+        }
+        prefs.set(true, forKey: Option.calendar.key)
+        refreshCalendar(Date())
+        updateLabels()
+    }
+
+    @objc private func toggleCalendar() {
+        if enabled(.calendar) && IslandCalendar.allowed {
+            calendarGeneration += 1
+            prefs.set(false, forKey: Option.calendar.key)
+            appointments = []
+            agenda = AgendaHighlights()
+            calendar = nil
+            board.clear(.calendar)
+            publish()
+            updateLabels()
+            return
+        }
+        guard !calendarPending else { return }
+        if IslandCalendar.allowed { enableCalendar(); return }
+        let store = IslandCalendar()
+        calendar = store
+        calendarPending = true
+        updateLabels()
+        NSApp.activate(ignoringOtherApps: true)
+        store.request { [weak self] granted in
+            guard let self else { return }
+            self.calendarPending = false
+            if granted {
+                self.enableCalendar()
+            } else {
+                self.calendar = nil
+                self.prefs.set(false, forKey: Option.calendar.key)
+                self.updateLabels()
+                let alert = NSAlert()
+                alert.messageText = "Calendar access is off"
+                alert.informativeText = "To see upcoming events, allow full access for NotchIsland in System Settings → Privacy & Security → Calendars. NotchIsland only reads upcoming events."
+                alert.runModal()
+            }
+        }
+    }
+
+    private func observe(folder: URL?) {
+        downloadGeneration += 1
+        let generation = downloadGeneration
+        downloads = nil
+        board.clear(.download)
+        publish()
+        prefs.set(folder, forKey: Option.folder.key)
+        if let folder {
+            let observer = DownloadFolderObserver(folder: folder) { [weak self] changes in
+                guard let self, generation == self.downloadGeneration else { return }
+                guard let changes else {
+                    self.observe(folder: nil)
+                    let date = Date()
+                    self.board.put(IslandActivity(kind: .download, id: "folder-missing",
+                                                  title: "Choose the downloads folder again", reading: "Offline"), now: date)
+                    self.publish(date)
+                    return
+                }
+                let date = Date()
+                for change in changes {
+                    switch change {
+                    case .showing(let card): self.board.put(card, now: date)
+                    case .refreshing(let card): self.board.refresh(card)
+                    case .cancelled(let id): self.board.cancelDownload(id: id)
+                    }
+                }
+                self.publish(date)
+            }
+            downloads = observer
+            observer.start()
+        }
+        updateLabels()
+    }
+
+    @objc private func toggleDownloads() {
+        if downloads != nil { observe(folder: nil) }
+        else { chooseFolder() }
+    }
+
+    @objc private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.directoryURL = prefs.url(forKey: Option.folder.key) ??
+            FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.message = "Choose the folder your browser downloads to. NotchIsland checks download names and progress on this Mac."
+        panel.prompt = "Watch Folder"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url { observe(folder: url) }
+    }
+
+    // MARK: GitHub notifications, never an unattended app replacement.
+
+    @objc private func checkNow() { checkRelease(manual: true) }
+    @objc func openRelease() { NSWorkspace.shared.open(IslandRelease.page) }
+
+    private func checkRelease(manual: Bool) {
+        guard updateTask == nil, IslandVersion(installed) != nil else { return }
+        updateTask = Task { [weak self, installed] in
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            do {
+                let version = try await IslandRelease.check(installed: installed, session: session)
+                guard let self, !Task.isCancelled else { return }
+                self.receivedRelease(version, manual: manual, now: Date())
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.nextCheck = Date().addingTimeInterval(60 * 60)
+                if manual {
+                    self.board.put(IslandActivity(kind: .update, id: "offline",
+                                                  title: "Couldn’t check for updates", reading: "Retry later"), now: Date())
+                }
+            }
+            self?.updateTask = nil
+            self?.updateLabels()
+            self?.publish()
+        }
+        updateLabels()
+    }
+
+    private func receivedRelease(_ tag: String?, manual: Bool, now: Date) {
+        let changed = tag != available
+        available = tag
+        prefs.set(tag, forKey: Option.availableTag.key)
+        prefs.set(now, forKey: Option.lastCheck.key)
+        nextCheck = now.addingTimeInterval(24 * 60 * 60)
+        if let tag, changed || manual {
+            board.put(IslandActivity(kind: .update, id: "release-" + tag, title: "NotchIsland update",
+                                     reading: tag, action: .release), now: now)
+        } else if tag == nil && manual {
+            board.put(IslandActivity(kind: .update, id: "current", title: "You’re up to date",
+                                     reading: installed), now: now, duration: 4)
+        }
+    }
+
+    // MARK: Menu
+
+    func addMenu(to menu: NSMenu) {
+        func add(_ title: String, _ target: NSMenu, _ selector: Selector) -> NSMenuItem {
+            let item = target.addItem(withTitle: title, action: selector, keyEquivalent: "")
+            item.target = self
+            return item
+        }
+        func toggle(_ option: Option, title: String, in target: NSMenu) {
+            let item = add(title, target, #selector(toggleOption(_:)))
+            item.representedObject = option.rawValue
+            item.state = enabled(option) ? .on : .off
+        }
+        let live = NSMenu(title: "Live Activities")
+        live.autoenablesItems = false
+        toggle(.power, title: "Battery Alerts", in: live)
+        let limits = NSMenu(title: "Charge Limit Alert")
+        for percent in [0, 50, 60, 70, 75, 80, 85, 90, 95, 100] {
+            let item = add(percent == 0 ? "Automatic" : "\(percent)%", limits, #selector(selectLimit(_:)))
+            item.tag = percent
+            item.state = percent == (chargeTarget ?? 0) ? .on : .off
+        }
+        let threshold = live.addItem(withTitle: limits.title, action: nil, keyEquivalent: "")
+        threshold.submenu = limits
+        threshold.toolTip = "Sets the alert only. Your Mac still manages charging."
+        toggle(.timers, title: "Timer Highlights", in: live)
+        live.addItem(.separator())
+        downloadsItem = add("Downloads…", live, #selector(toggleDownloads))
+        folderItem = add("Change Downloads Folder…", live, #selector(chooseFolder))
+        calendarItem = add("Upcoming Events…", live, #selector(toggleCalendar))
+        menu.addItem(withTitle: live.title, action: nil, keyEquivalent: "").submenu = live
+        toggle(.swipes, title: "Swipe to Change Tracks", in: menu)
+        menu.addItem(.separator())
+        updateItem = add("View Release on GitHub", menu, #selector(openRelease))
+        checkItem = add("Check for Updates…", menu, #selector(checkNow))
+        toggle(.updates, title: "Automatically Check for Updates", in: menu)
+        updateLabels()
+    }
+
+    private func updateLabels() {
+        downloadsItem?.state = downloads == nil ? .off : .on
+        downloadsItem?.title = downloads == nil ? "Downloads…" : "Downloads"
+        folderItem?.isHidden = downloads == nil
+        let events = enabled(.calendar) && IslandCalendar.allowed
+        calendarItem?.state = events ? .on : .off
+        calendarItem?.title = events ? "Upcoming Events" : "Upcoming Events…"
+        calendarItem?.isEnabled = !calendarPending
+        updateItem?.isHidden = available == nil
+        if let available { updateItem?.title = "View \(available) on GitHub ↗" }
+        checkItem?.title = updateTask == nil ? "Check for Updates…" : "Checking for Updates…"
+    }
+
+    @objc private func selectLimit(_ item: NSMenuItem) {
+        item.menu?.items.forEach { $0.state = $0 === item ? .on : .off }
+        prefs.set(item.tag, forKey: Option.chargeTarget.key)
+        battery = PowerAlerts()
+        board.clear(.power)
+        publish()
+    }
+
+    @objc private func toggleOption(_ item: NSMenuItem) {
+        guard let key = item.representedObject as? String, let option = Option(rawValue: key) else { return }
+        let on = !enabled(option)
+        item.state = on ? .on : .off
+        prefs.set(on, forKey: option.key)
+        switch option {
+        case .power:
+            battery = PowerAlerts()
+            sweepStart = nil
+            board.clear(.power)
+        case .timers:
+            highlights = CountdownHighlights()
+            board.clear(.timer)
+        case .updates:
+            if on {
+                checkRelease(manual: false)
+            } else {
+                updateTask?.cancel()
+                updateTask = nil
+                board.clear(.update)
+                updateLabels()
+            }
+        default: break
+        }
+        publish()
+    }
+}

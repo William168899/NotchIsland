@@ -368,8 +368,10 @@ final class Model: ObservableObject {
     @Published var scrubProgress: Double?
     @Published var art: NSImage?
     @Published var palette = AlbumPalette.graphite
-    @Published var battery = 0
-    @Published var charging = false
+    @Published private(set) var power: IslandPower?
+    var battery: Int { power?.percent ?? 0 }
+    var charging: Bool { power?.charging == true }
+    var onShowTimer: (() -> Void)?
     @Published var now = Date()
     @Published var shelf: [URL] = []
     @Published var dropOn = false
@@ -430,6 +432,7 @@ final class Model: ObservableObject {
     var hasTrack: Bool { !title.isEmpty }
     @Published private(set) var activeApp = ""
     private var ticks = 0
+    private var powerSource: CFRunLoopSource?
     private var busy = false
     private var lastKey = ""                       // touched only on `queue`
     private let queue = DispatchQueue(label: "notchisland.music")
@@ -438,6 +441,13 @@ final class Model: ObservableObject {
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t, forMode: .common)
         readBattery()
+        // React to cable changes immediately. The periodic read below also
+        // recovers if an event is coalesced while the Mac is asleep.
+        powerSource = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            Unmanaged<Model>.fromOpaque(context).takeUnretainedValue().readBattery()
+        }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue()
+        if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes) }
         readMusic()
         // The player keeps running independently while the screen is locked. Refresh
         // immediately when the session or display returns instead of showing stale art.
@@ -456,16 +466,21 @@ final class Model: ObservableObject {
                      NSWorkspace.screensDidWakeNotification,
                      NSWorkspace.didWakeNotification] {
             workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.readBattery()
                 self?.readMusic()
             }
         }
     }
 
+    deinit {
+        if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
+    }
+
     func tick() {
         ticks += 1
-        now = Date()
         refreshMusicAppState()
-        readBattery()
+        if powerSource == nil || ticks % 15 == 0 { readBattery() }
+        now = Date()
         if expanded || fullScreen || ticks % 3 == 0 { readMusic() }
     }
 
@@ -475,13 +490,7 @@ final class Model: ObservableObject {
     }
 
     func readBattery() {
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef],
-              let first = list.first,
-              let d = IOPSGetPowerSourceDescription(info, first)?.takeUnretainedValue() as? [String: Any]
-        else { return }
-        battery = d[kIOPSCurrentCapacityKey] as? Int ?? 0
-        charging = (d[kIOPSIsChargingKey] as? Bool) ?? false
+        if let reading = IslandPower.read(), power != reading { power = reading }
     }
 
     // Music runs on a background queue so animations never stutter.
@@ -1337,7 +1346,7 @@ private struct LyricScroller: View {
 }
 
 // Each countdown has its own deadline so several timers stay accurate across sleep.
-struct IslandCountdown: Identifiable {
+struct IslandCountdown: Identifiable, Equatable {
     let id = UUID()
     var label: String
     var remaining: Int
@@ -1417,6 +1426,13 @@ final class IslandTimer: ObservableObject {
     func select(_ delta: Int) {
         guard !timers.isEmpty else { return }
         selected = (selected + delta + timers.count) % timers.count
+    }
+
+    func focus(_ id: UUID) -> Bool {
+        guard let index = timers.firstIndex(where: { $0.id == id }) else { return false }
+        selected = index
+        adding = false
+        return true
     }
 
     private func update() {
@@ -1770,6 +1786,12 @@ struct BeatLevels {
     // supplying audio buffers. Each 10 ms window multiplies impact by 0.94.
     static let release = 0.94
 
+    // Soften strong kicks more than quiet ones without delaying the animation.
+    var forGlass: Self {
+        Self(impact: impact * (0.56 - 0.14 * impact),
+             glow: glow * 0.60, detail: detail * 0.56)
+    }
+
     func fading(after seconds: TimeInterval) -> Self {
         let age = max(0, seconds)
         let gap = max(0, age - 0.04)
@@ -1973,7 +1995,7 @@ private struct BeatAlbumGlass: View {
             AlbumGlass(shape: shape, palette: m.musicAppOpen ? m.palette : .graphite,
                        showWave: showWave && !reduceMotion,
                        motionTime: enabled ? m.livePos(at: tl.date) : 0,
-                       levels: enabled ? meter.levels(at: tl.date) : BeatLevels())
+                       levels: enabled ? meter.levels(at: tl.date).forGlass : BeatLevels())
         }
         .onAppear { meter.configure(enabled: enabled, bundleID: bundle) }
         .onChange(of: enabled) { meter.configure(enabled: enabled, bundleID: bundle) }
@@ -2101,7 +2123,7 @@ private struct AlbumGlass: View {
                 AudioRibbon(palette: palette, levels: levels, time: motionTime)
                     .padding(.horizontal, 56)
                     .frame(height: 64)
-                    .opacity(contrast == .increased ? 0.10 : 0.24)
+                    .opacity(contrast == .increased ? 0.08 : 0.19)
                     .transition(.opacity)
             }
             shape.fill(LinearGradient(colors: [
@@ -2177,6 +2199,7 @@ private struct CoverButtonStyle: ButtonStyle {
 struct IslandView: View {
     @ObservedObject var m: Model
     @ObservedObject var study: IslandStudy
+    @ObservedObject var activities: IslandActivities
     var g: Geo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var ns
@@ -2197,11 +2220,17 @@ struct IslandView: View {
             && !sound.hovered && !sound.pinned
     }
     private var wide: Bool { m.page != .home || m.musicAppOpen || study.page != nil }
+    private var activity: IslandActivity? {
+        guard m.page == .home, study.page == nil, preview == nil, !m.receivingFiles,
+              !shelfVisible, m.expanded || !m.hidesIndicators else { return nil }
+        return activities.current
+    }
     private var expandedWidth: CGFloat { wide ? g.ow : g.idleWidth }
     private var expandedHeight: CGFloat {
         if m.page == .weather { return g.notchH + weather.contentHeight }
         if m.page == .chat || m.page == .camera { return g.pageHeight }
         return (wide ? g.oh : g.idleHeight) + (shelfVisible ? g.shelfHeight : 0)
+            + (activity == nil ? 0 : g.activityStrip)
     }
 
     private let openSpring = Animation.spring(response: 0.34, dampingFraction: 0.89)
@@ -2210,12 +2239,19 @@ struct IslandView: View {
     private var preview: StudyPreview? {
         m.expanded || m.receivingFiles || m.hidesIndicators ? nil : study.preview
     }
-    private var islandWidth: CGFloat { m.expanded ? expandedWidth : preview != nil ? g.previewWidth : g.cw }
+    private var islandWidth: CGFloat {
+        if m.expanded { return expandedWidth }
+        return activity != nil ? g.activityWidth : preview != nil ? g.previewWidth : g.cw
+    }
     private var islandHeight: CGFloat {
         if m.expanded { return expandedHeight }
+        if activity != nil { return g.activityHeight }
         return preview.map { g.previewHeight + $0.extraHeight } ?? g.notchH
     }
-    private var cornerRadius: CGFloat { m.expanded ? (wide ? 27 : 22) : preview != nil ? 26 : 12 }
+    private var cornerRadius: CGFloat {
+        if m.expanded { return wide ? 27 : 22 }
+        return activity != nil ? 20 : preview != nil ? 26 : 12
+    }
     private var silhouette: UnevenRoundedRectangle {
         UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius, bottomTrailingRadius: cornerRadius,
                                style: .continuous)
@@ -2256,6 +2292,8 @@ struct IslandView: View {
             } else if m.expanded {
                 expandedBody
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
+            } else if let activity {
+                activityView(activity, expanded: false)
             } else if !m.hidesIndicators {
                 collapsedBody.transition(.opacity)
                 if let preview {
@@ -2275,8 +2313,13 @@ struct IslandView: View {
                     .transition(.opacity)
             }
         }
+        .overlay {
+            if let start = activities.sweepStart, activity != nil {
+                ChargingSweep(start: start, radius: cornerRadius)
+            }
+        }
         .clipShape(silhouette)
-        .shadow(color: .black.opacity(m.expanded || preview != nil ? 0.34 : 0), radius: 14, y: 7)
+        .shadow(color: .black.opacity(m.expanded || preview != nil || activity != nil ? 0.34 : 0), radius: 14, y: 7)
         .shadow(color: .black.opacity(m.expanded ? 0.32 : 0), radius: 2, y: 1.5)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? nil : m.expanded ? openSpring : closeSpring, value: m.expanded)
@@ -2284,6 +2327,8 @@ struct IslandView: View {
         .animation(reduceMotion || m.receivingFiles ? nil : openSpring, value: wide)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.17), value: study.page != nil)
         .animation(previewAnimation, value: preview?.id)
+        .animation(reduceMotion || m.receivingFiles ? nil : .spring(response: 0.32, dampingFraction: 0.91),
+                   value: activity?.id)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.30), value: m.title)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.30), value: m.art == nil)
         // The island itself is the drop target; an empty shelf has no visible UI.
@@ -2309,6 +2354,9 @@ struct IslandView: View {
             m.onPageChange?(page)
         }
         .onAppear { weather.start() }
+        .onChange(of: m.power) { _, power in activities.tick(power: power, now: Date()) }
+        .onChange(of: m.now, initial: true) { _, date in activities.tick(power: m.power, now: date) }
+        .onChange(of: timer.timers) { _, timers in activities.timersChanged(timers) }
         .onDisappear { camera.stop() }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
             weather.prepareForSleep()
@@ -2341,6 +2389,35 @@ struct IslandView: View {
         }
     }
 
+    private func activityView(_ item: IslandActivity, expanded: Bool) -> some View {
+        LiveActivityView(card: item, geometry: g, expanded: expanded) {
+            guard activities.current?.id == item.id else { return }
+            activities.acknowledge(item)
+            switch item.action {
+            case .reveal(let file):
+                NSWorkspace.shared.activateFileViewerSelecting([file])
+            case .release:
+                activities.openRelease()
+            case .calendar:
+                if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal") {
+                    NSWorkspace.shared.openApplication(at: app, configuration: .init())
+                }
+            case .timer(let id):
+                if timer.focus(id) {
+                    if item.kind == .timerDone { timer.removeCurrent() }
+                    else {
+                        m.onShowTimer?()
+                        showTimerControls()
+                        timer.pinned = true
+                    }
+                }
+            case nil: break
+            }
+        }
+        .id(item.id)
+        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -4)))
+    }
+
     // Album art, shared between collapsed and expanded states (it flies between them).
     func artView(size: CGFloat, radius: CGFloat) -> some View {
         Button { m.onFullscreen?() } label: {
@@ -2364,7 +2441,7 @@ struct IslandView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(timer.completed ? .orange : .white)
                     .frame(width: g.side, height: g.notchH)
-            } else if preview != nil {
+            } else if preview != nil && m.power != nil {
                 HStack(spacing: 3) {
                     if m.charging { Image(systemName: "bolt.fill") }
                     Text("\(m.battery)%")
@@ -2380,7 +2457,11 @@ struct IslandView: View {
 
             if m.musicAppOpen && m.hasTrack {
                 HStack(spacing: 2) {
-                    if m.playing {
+                    if let feedback = activities.swipeFeedback {
+                        Image(systemName: feedback == .next ? "forward.fill" : "backward.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(m.palette.accent)
+                    } else if m.playing {
                         EQ(tint: m.palette.accent)
                     } else {
                         Image(systemName: "pause.fill")
@@ -2488,7 +2569,7 @@ struct IslandView: View {
         return HStack(spacing: 0) {
             HStack(spacing: 9) {
                 if m.page == .home && study.page == nil { chatButton }
-                batteryStatus
+                if m.power != nil { batteryStatus }
                 if wide { headphoneStatus }
             }
             .padding(.leading, wide ? 0 : 5)
@@ -2533,6 +2614,7 @@ struct IslandView: View {
                     .onHover { shelf.rowHovered = $0; updateShelfHover($0) }
             }
             Spacer(minLength: 0)
+            if let activity { activityView(activity, expanded: true) }
         }
         .foregroundColor(.white)
         .environment(\.colorScheme, .dark)
@@ -2937,12 +3019,16 @@ struct IslandView: View {
         HStack(spacing: 5) {
             Button { m.control("previous track") } label: {
                 Image(systemName: "backward.fill").frame(width: 28, height: 32).contentShape(Rectangle())
+                    .offset(x: !reduceMotion && activities.swipeFeedback == .previous ? -3 : 0)
+                    .foregroundStyle(activities.swipeFeedback == .previous ? m.palette.accent : .white)
             }
             .accessibilityLabel("Previous track")
             .disabled(!m.hasTrack)
             playButton
             Button { m.control("next track") } label: {
                 Image(systemName: "forward.fill").frame(width: 28, height: 32).contentShape(Rectangle())
+                    .offset(x: !reduceMotion && activities.swipeFeedback == .next ? 3 : 0)
+                    .foregroundStyle(activities.swipeFeedback == .next ? m.palette.accent : .white)
             }
             .accessibilityLabel("Next track")
             .disabled(!m.hasTrack)
@@ -2950,6 +3036,7 @@ struct IslandView: View {
         .buttonStyle(PressStyle())
         .font(.system(size: 14, weight: .semibold))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: m.playing)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: activities.swipeFeedback)
     }
 
     var shelfRow: some View {
@@ -3367,6 +3454,11 @@ private enum IslandHover {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = Model()
+    let activities = IslandActivities()
+    private var swipe = TrackSwipe()
+    private var collapsedSwipeArea = NSRect.zero
+    private var expandedSwipeArea = NSRect.zero
+    private var activityButtonArea = NSRect.zero
     let study = IslandStudy()
     let shelf = IslandShelfPanel()
     let camera = IslandCamera()
@@ -3387,6 +3479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var idleOpenRect = NSRect.zero
     var pageRect = NSRect.zero
     var shelfHeight: CGFloat = 0
+    private var stripHeight: CGFloat = 0
 
     private var islandScreen: NSScreen? {
         NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? panel?.screen ?? NSScreen.main
@@ -3401,11 +3494,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let g = Geo(notchH: notchH, notchW: notchW)
         coverPath = g.collapsedCover(on: s.frame)
         shelfHeight = g.shelfHeight
+        stripHeight = g.activityStrip
 
         let top = s.frame.maxY, mid = s.frame.midX
         // Only the topmost screen point triggers hover. Include maxY itself.
         collapsedRect = NSRect(x: mid - g.cw / 2, y: top - 1, width: g.cw, height: 2)
         dragRect = NSRect(x: mid - g.cw / 2, y: top - g.notchH - 4, width: g.cw, height: g.notchH + 6)
+        collapsedSwipeArea = NSRect(x: mid - g.cw / 2, y: top - g.notchH, width: g.cw, height: g.notchH + 1)
+        // Keep horizontal gestures out of the bottom row of scroll controls.
+        let playerHeight = g.notchH + 122   // cover, lyrics and their top padding
+        expandedSwipeArea = NSRect(x: mid - g.ow / 2, y: top - playerHeight, width: g.ow, height: playerHeight + 1)
+        activityButtonArea = NSRect(x: mid + g.activityWidth / 2 - 91, y: top - g.activityHeight + 10,
+                                    width: 76, height: 22)
         let idleWidth = min(g.notchW, 100)
         idleHoverRect = NSRect(x: mid - idleWidth / 2, y: collapsedRect.minY,
                                width: idleWidth, height: collapsedRect.height)
@@ -3450,7 +3550,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         model.otherAppFullScreen = FullScreenDisplay.isActive(on: s)
         configureStudy()
-        panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, g: g, shelf: shelf, camera: camera))
+        panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, activities: activities,
+                                                              g: g, shelf: shelf, camera: camera))
         panel.orderFrontRegardless()
         observeFullScreen()
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
@@ -3494,6 +3595,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         model.onFullscreen = { [weak self] in self?.toggleFull() }
+        model.onShowTimer = { [weak self] in self?.setOpen(true) }
+        NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, event.window === self.panel else { return event }
+            return self.handleSwipe(event) ? nil : event
+        }
+        // The collapsed island is normally click-through. Observe only the
+        // visible notch strip without adding a larger hover or click target.
+        NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, !self.model.expanded else { return }
+            _ = self.handleSwipe(event)
+        }
 
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] e in self?.update(event: e.type) }
@@ -3534,8 +3646,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(withTitle: "Preview duration", action: nil, keyEquivalent: "").submenu = timing
         menu.addItem(.separator())
+        activities.addMenu(to: menu)
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit NotchIsland", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
+        activities.start()
+    }
+
+    private func handleSwipe(_ event: NSEvent) -> Bool {
+        let point = NSEvent.mouseLocation
+        let area = model.expanded ? expandedSwipeArea : collapsedSwipeArea
+        let overPlayer = area.contains(point) && model.musicAppOpen && model.hasTrack
+            && model.page == .home && study.page == nil && study.preview == nil
+            && !model.receivingFiles && model.scrubProgress == nil
+            && (model.expanded || (!model.hidesIndicators && activities.current == nil))
+            && NSEvent.pressedMouseButtons == 0 && event.modifierFlags.isDisjoint(with: [.control, .option, .command, .shift])
+            && activities.swipesEnabled
+        let wasCaptured = swipe.capturesScroll
+        if let direction = swipe.consume(inside: overPlayer, phase: event.phase,
+                                         momentum: !event.momentumPhase.isEmpty,
+                                         precise: event.hasPreciseScrollingDeltas,
+                                         inverted: event.isDirectionInvertedFromDevice,
+                                         x: event.scrollingDeltaX, y: event.scrollingDeltaY) {
+            model.control(direction == .next ? "next track" : "previous track")
+            activities.showSwipe(direction)
+        }
+        return swipe.capturesScroll || (overPlayer && wasCaptured && !event.phase.contains(.began))
     }
 
     @objc private func closeCamera() {
@@ -3692,11 +3828,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let musicAppOpen = model.musicAppOpen
         if !model.expanded {
-            // Only the visible artwork accepts clicks. Hovering still requires
-            // the very top edge, and a file drag still has its own wide target.
-            let overCover = musicAppOpen && model.hasTrack && !model.hidesIndicators
+            // Only the artwork or an activity action accepts clicks. Hovering
+            // still requires the top edge, and a file drag has its own target.
+            let card = model.hidesIndicators || model.receivingFiles ? nil : activities.current
+            let overAction = card?.action != nil && card?.progress == nil && activityButtonArea.contains(p)
+            let overCover = card == nil && musicAppOpen && model.hasTrack && !model.hidesIndicators
                 && !dragging && coverPath.contains(p)
-            if panel.ignoresMouseEvents == overCover { panel.ignoresMouseEvents = !overCover }
+            let interactive = overCover || overAction
+            if panel.ignoresMouseEvents == interactive { panel.ignoresMouseEvents = !interactive }
             let target = musicAppOpen ? collapsedRect : idleHoverRect
             let now = ProcessInfo.processInfo.systemUptime
             if model.dropOn || model.airDropOn || hover.shouldOpen(
@@ -3724,8 +3863,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             var activeRect = musicAppOpen || study.page != nil ? openRect : idleOpenRect
-            if study.page == nil && shelf.isVisible(in: model) {
-                activeRect = activeRect.union(activeRect.offsetBy(dx: 0, dy: -shelfHeight))
+            if study.page == nil {
+                let extra = shelf.isVisible(in: model) ? shelfHeight : (activities.current == nil ? 0 : stripHeight)
+                activeRect = activeRect.union(activeRect.offsetBy(dx: 0, dy: -extra))
             }
             if activeRect.contains(p) {
                 returnUntil = 0
