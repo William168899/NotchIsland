@@ -59,6 +59,16 @@ import SwiftUI
         func check(_ ok: Bool, _ label: String) {
             guard ok else { print("FAIL \(variant) \(label)"); exit(1) }
         }
+        click(481, 60)
+        click(478, 176)
+        check(performed == nil, "How to use shows help instead of requesting access")
+        if let directory = ProcessInfo.processInfo.environment["GUIDE_RENDER"] {
+            let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: rep)
+            let file = URL(fileURLWithPath: directory).appendingPathComponent(variant + "-help.png")
+            try! rep.representation(using: .png, properties: [:])!.write(to: file)
+        }
+        click(481, 60)
         click(478, 176)
         check(performed == rows.first?.action, "first feature")
         if action != .none {

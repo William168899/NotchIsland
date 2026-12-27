@@ -2,8 +2,8 @@
 # Build locally by default. Only --notarize may use a Developer ID or submit to Apple.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-2.0.0}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.0.0" >&2; exit 1; }
+VERSION="${1:-2.0.1}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.0.1" >&2; exit 1; }
 if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize && "${2:-}" != --personal ]]; then
     echo "Usage: bash packaging/build.sh [version] [--personal | --notarize]" >&2
     exit 2
@@ -53,7 +53,7 @@ for key in CFBundleVersion CFBundleShortVersionString; do
 done
 cp install.sh "$contents/Resources/"
 for arch in arm64 x86_64; do
-    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift FeatureSetup.swift \
+    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift IslandStartup.swift FeatureSetup.swift \
         -o "$work/NotchIsland-$arch"
     swiftc -O -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"
 done

@@ -61,8 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch action {
             case "setupStatus":
                 self.recheckPermission()
-                let folder = self.paused ? "paused" : self.folderError != nil ? "folder" :
-                    self.location.target != "file" ? "destination" : self.ready ? "ready" : "starting"
+                let folder = self.setupStatus.rawValue
                 let shortcut = self.scope == .off ? "off" : !self.permitted ? "permission" :
                     self.key.error != noErr ? "conflict" : "allowed"
                 return Data("\(folder)|\(shortcut)".utf8)
@@ -132,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ready = false
         folderError = nil
         failure = nil
-        guard !paused else { return }
+        guard !paused, location.target == "file" else { return }
         let watcher = ScreenshotWatcher(directory: location.directory, since: since) { [weak self] event in
             self?.accept(event)
         }
@@ -188,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func refresh() {
         let current = CaptureSettings.current()
         let now = Date()
-        if current.directory != location.directory {
+        if current != location {
             location = current
             lastShot = nil
             lastCopy = nil
@@ -257,8 +256,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     #endif
 
+    private var setupStatus: ScreenshotSetup {
+        ScreenshotSetup(paused: paused, target: location.target, folderError: folderError, watching: ready)
+    }
+
     private var summary: (String, NSColor) {
         if paused { return ("Paused", .systemOrange) }
+        if location.target != "file" { return ("Choose a save folder in ⇧⌘5", .systemOrange) }
         if let folderError {
             if folderError == EACCES || folderError == EPERM { return ("Folder access needed", .systemOrange) }
             return ("Waiting for screenshot folder", .systemOrange)
@@ -269,8 +273,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let lastCopy, session.screenshotIsCurrent {
             return ("Copied at " + lastCopy.formatted(date: .omitted, time: .shortened), .systemGreen)
         }
-        if location.target == "clipboard" { return ("Mac saves to Clipboard", .systemBlue) }
-        if location.target != "file" { return ("Choose a save folder in ⇧⌘5", .systemOrange) }
         return ("Watching for screenshots", .systemGreen)
     }
 
@@ -412,25 +414,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func presentSetup() {
-        recheckPermission()
+        refresh()
         configureWindow()
         window.present()
     }
 
     private func configureWindow() {
         let (detail, color) = summary
-        if paused {
+        if setupStatus == .paused {
             window.configure(title: "SnapPaste is paused",
                 body: "Resume to copy new screenshots when your Mac saves them. Existing files stay untouched.",
                 detail: detail, color: color, main: "Resume") { [weak self] in self?.togglePause() }
-        } else if folderError != nil {
+        } else if setupStatus == .destination {
+            window.configure(title: "Save screenshots to a folder",
+                body: "Press ⇧⌘5, choose Options → Save to, then select Desktop or another folder. Press Escape. SnapPaste will check again automatically.",
+                detail: detail, color: color, main: "Check Again") { [weak self] in self?.refresh() }
+        } else if setupStatus == .folder {
             window.configure(title: "Allow folder access",
                 body: "Choose “\(location.directory.lastPathComponent)” so SnapPaste can copy new screenshots. Your Mac keeps the originals in this folder.",
                 detail: detail, color: color, main: "Choose Folder…") { [weak self] in self?.allowDirectory() }
+        } else if setupStatus == .starting {
+            window.configure(title: "Checking screenshot folder",
+                body: "Allow access to your screenshot folder if macOS asks. SnapPaste will keep the original files.",
+                detail: detail, color: color, main: "Check Again") { [weak self] in self?.refresh() }
         } else if scope != .off && !permitted {
-            window.configure(title: "Paste with Control-V",
-                body: "Allow SnapPaste in Privacy & Security to send Command-V to the active app. You can skip this and paste screenshots with Command-V.",
-                detail: detail, color: color, main: "Enable Control-V…") { [weak self] in self?.requestPermission() }
+            let pane: String
+            if #available(macOS 27.3, *) { pane = "System & App Protection Override" }
+            else { pane = "Accessibility" }
+            window.configure(title: "SnapPaste is ready",
+                body: "Press ⇧⌘4, drag, then paste with ⌘V. For optional ⌃V, allow SnapPaste in Privacy & Security → \(pane).",
+                detail: detail, color: color, main: "Enable Control-V…", secondary: "Use ⌘V") { [weak self] in self?.requestPermission() }
         } else if key.error != noErr {
             window.configure(title: "Control-V is in use",
                 body: "Free this shortcut in the other app to try again. You can use Command-V to paste the screenshot in the meantime.",

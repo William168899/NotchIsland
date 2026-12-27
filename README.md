@@ -259,7 +259,7 @@ Subsequent `bash install.sh` source builds use that identity for the player and 
 To check compilation and run the feature tests without installing or changing login items, run these commands from the repository folder.
 
 ```sh
-swiftc -typecheck main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift FeatureSetup.swift
+swiftc -typecheck main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift IslandStartup.swift FeatureSetup.swift
 bash Tests/run.sh
 # Optional menu bar switch and relaunch test
 bash Tests/run.sh --menu-bar

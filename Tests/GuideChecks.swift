@@ -23,6 +23,11 @@ import EventKit
     precondition(shouldOpen())
     env["NOTCHISLAND_SETUP_ID"] = "invalid"
     precondition(!shouldOpen())
+    env.removeValue(forKey: "NOTCHISLAND_SETUP_ID")
+    env["NOTCHISLAND_REVIEW_ID"] = UUID().uuidString
+    precondition(shouldOpen())
+    prefs.set(env["NOTCHISLAND_REVIEW_ID"], forKey: "completedInstallGuide")
+    precondition(!shouldOpen())
 
     var tools = ToolSetupStatus()
     var online = Set<Companion>()
@@ -33,6 +38,10 @@ import EventKit
     }
     precondition(row(.clipboard).action == .start(.clipboard) && row(.screenshots).action == .start(.snapPaste))
     precondition(row(.paste).action == .none && row(.study).action == .start(.study))
+    let waiting = tools.rows(online: [], study: .unavailable, guidance: "", starting: [.clipboard, .snapPaste])
+    precondition(waiting.prefix(2).allSatisfy { $0.action == .none && !$0.ready && $0.button == "Connecting…" })
+    let unavailable = SnapPastePresentation(connected: false, starting: false, failed: true, tool: tools)
+    precondition(!unavailable.canCapture && unavailable.status == "Offline")
     online = Set(Companion.allCases)
     precondition(row(.study).action == .capture && !row(.study).ready)
     precondition(row(.study, .ready).ready && row(.study, .shortcutConflict).action == .study)
@@ -47,8 +56,13 @@ import EventKit
         for shortcut in ["allowed", "off", "conflict", "permission"] {
             tools.update(.snapPaste, response: Data("\(folder)|\(shortcut)".utf8))
             precondition(row(.screenshots).ready == (folder == "ready"))
-            precondition(row(.paste).ready == (shortcut == "allowed" && folder != "paused"))
-            precondition((row(.paste).action == .paste) == (shortcut == "permission" && folder != "paused"))
+            precondition(row(.paste).ready == (shortcut == "allowed" && folder == "ready"))
+            precondition((row(.paste).action == .paste) == (shortcut == "permission" && folder == "ready"))
+            let panel = SnapPastePresentation(connected: true, starting: false, failed: false, tool: tools)
+            precondition(panel.canCapture == (folder == "ready"))
+            if panel.canCapture { precondition(panel.instructions.contains("⌘V")) }
+            let disconnected = SnapPastePresentation(connected: false, starting: false, failed: false, tool: tools)
+            precondition(!disconnected.canCapture)
         }
     }
     for raw in ["ready|allowed|extra", "ready", "ready|", "hidden data", String(repeating: "a", count: 1000)] {

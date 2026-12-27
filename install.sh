@@ -41,33 +41,46 @@ elif exists "$OLD" || exists "$APP"; then
     conflict
 fi
 
-# Stop embedded processes before their bundle moves. Only match the exact
-# nested executable in this user's installation. Leave standalone apps alone.
+# A Finder reopen of 2.0.0 may still be running on a temporary macOS mount.
+# Recognize that exact build only during a confirmed user update. A matching
+# filename, an unrelated copy of the app or a standalone helper is insufficient.
+relocated_island() {
+    [[ "${NOTCHISLAND_UPDATE_FROM_SETUP:-0}" == 1 && -f "$BIN" &&
+       "$1" =~ /AppTranslocation/[a-fA-F0-9-]{36}/d/NotchIsland\.app/Contents/MacOS/NotchIsland$ &&
+       -f "$1" && ! -L "$1" ]] && cmp -s "$BIN" "$1"
+}
+
+# Stop the old session before moving its bundle. Check each path again just
+# before sending TERM. Fail explicitly if the process inventory is unavailable.
 stop_helpers() {
-    local root="$APP/Contents/Helpers" pid exe i
-    [[ -d "$root" && ! -L "$root" ]] || return 0
+    local root="$APP/Contents/Helpers" pid exe i inventory
+    [[ ! -L "$root" ]] || return 1
+    inventory=$(ps -xww -o pid=,comm=) || return 1
     while read -r pid exe; do
         case "$exe" in
+            "$BIN" | \
             "$root/Clipboard History.app/Contents/MacOS/ClipboardHistory" | \
             "$root/Margin Study.app/Contents/MacOS/MarginStudy" | \
             "$root/SnapPaste.app/Contents/MacOS/SnapPaste") ;;
+            */AppTranslocation/*/d/NotchIsland.app/Contents/MacOS/NotchIsland)
+                relocated_island "$exe" || continue ;;
             *) continue ;;
         esac
-        [[ "$pid" =~ ^[0-9]+$ && "$(ps -ww -p "$pid" -o comm= 2>/dev/null)" == "$exe" ]] || continue
+        [[ "$pid" =~ ^[0-9]+$ && "$(ps -xww -p "$pid" -o comm= 2>/dev/null)" == "$exe" ]] || continue
         kill -TERM "$pid" 2>/dev/null || true
         for ((i=0; i<30; ++i)); do
-            [[ "$(ps -ww -p "$pid" -o comm= 2>/dev/null)" == "$exe" ]] || break
+            [[ "$(ps -xww -p "$pid" -o comm= 2>/dev/null)" == "$exe" ]] || break
             sleep 0.1
         done
         if (( i == 30 )); then return 1; fi
-    done < <(ps -xww -o pid=,comm=)
+    done <<< "$inventory"
     return 0
 }
 stop_installed() {
     launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
     if ! stop_helpers; then
         launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || true
-        fail "A built-in tool is still active. Quit it and run Setup again."
+        fail "Couldn’t close the old session. Choose Quit NotchIsland from the capsule, then open Setup again."
     fi
 }
 
@@ -98,7 +111,7 @@ else
     mkdir -p "$bundle/Contents"/{MacOS,Resources}
     cp "$DIR/packaging/Player.plist" "$bundle/Contents/Info.plist"
     swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" "$DIR/IslandTools.swift" "$DIR/IslandCamera.swift" \
-        "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" "$DIR/IslandActivities.swift" "$DIR/ActivitySources.swift" "$DIR/LiveActivityView.swift" "$DIR/Companions.swift" "$DIR/IslandClipboard.swift" "$DIR/AirPods.swift" "$DIR/YouTubeMusic.swift" "$DIR/FeatureSetup.swift" -o "$bundle/Contents/MacOS/NotchIsland"
+        "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" "$DIR/IslandActivities.swift" "$DIR/ActivitySources.swift" "$DIR/LiveActivityView.swift" "$DIR/Companions.swift" "$DIR/IslandClipboard.swift" "$DIR/AirPods.swift" "$DIR/YouTubeMusic.swift" "$DIR/IslandStartup.swift" "$DIR/FeatureSetup.swift" -o "$bundle/Contents/MacOS/NotchIsland"
     swift "$DIR/packaging/Icon.swift" "$bundle/Contents/Resources/NotchIsland.icns"
     # Reuse the opted-in personal identity for all permission owners. This
     # branch runs only for a local source build, never for a downloaded ZIP.
@@ -186,6 +199,10 @@ rollback() {
 fresh=yes
 if [[ -f "$PLIST" ]]; then
     fresh=no
+    if [[ "${NOTCHISLAND_REVIEW_AFTER_UPDATE:-0}" == 1 ]]; then
+        # Reviewing permissions on an upgrade must never reset tool startup.
+        plutil -insert EnvironmentVariables.NOTCHISLAND_REVIEW_ID -string "$(/usr/bin/uuidgen)" "$STAGING/job.plist"
+    fi
     stop_installed
 else
     # Only a new installation presents the guide. The installed app remembers
@@ -201,9 +218,18 @@ fi
 mv "$bundle" "$APP"
 mv "$STAGING/NotchIsland" "$OLD"
 mv "$STAGING/job.plist" "$PLIST"
-launchctl bootstrap "$DOMAIN" "$PLIST" || fail "Could not start NotchIsland. Check Login Items in System Settings."
-sleep 1
-if ! launchctl print "$DOMAIN/$LABEL" | grep -Eq '^[[:space:]]*pid = [0-9]+'; then
-    fail "NotchIsland exited during startup. Check Login Items in System Settings before trying again."
+launchctl bootstrap "$DOMAIN" "$PLIST" || fail "Allow NotchIsland under System Settings → General → Login Items & Extensions, then run Setup again."
+# A slow first launch can take several seconds. Require the same running
+# process on two checks and reject a job which exited without an active app.
+previous_pid=""
+for ((attempt=0; attempt<28; ++attempt)); do
+    state="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)" || break
+    pid="$(awk '$1 == "pid" && $2 == "=" && $3 ~ /^[1-9][0-9]*$/ { print $3; exit }' <<< "$state")"
+    if [[ -n "$pid" && "$pid" == "$previous_pid" ]]; then break; fi
+    previous_pid="$pid"
+    sleep 0.35
+done
+if [[ -z "${pid:-}" || "$attempt" -ge 28 || "$pid" != "$previous_pid" || -z "$state" ]]; then
+    fail "NotchIsland exited during startup. Allow NotchIsland under System Settings → General → Login Items & Extensions, then reopen Setup."
 fi
 echo "NotchIsland is running and will start at login."

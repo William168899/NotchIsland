@@ -135,12 +135,6 @@ enum SnapPasteTool {
     private static let tool = IslandTool.snapPaste
     static var application: URL? { tool.runningURL ?? tool.installed }
     static var running: Bool { tool.runningURL != nil }
-    static var status: String {
-        if application == nil { return "Run NotchIsland Setup again." }
-        guard running else { return "Stopped" }
-        return UserDefaults(suiteName: tool.identifier)?.bool(forKey: "paused") == true ? "Paused" : "Running"
-    }
-
     static func open(background: Bool, completion: @escaping (Bool) -> Void = { _ in }) {
         guard let url = application else { completion(false); return }
         if background && running { completion(true); return }
@@ -163,10 +157,85 @@ enum SnapPasteTool {
     }
 }
 
+struct SnapPastePresentation: Equatable {
+    let status: String
+    let instructions: String
+    let canCapture: Bool
+
+    init(connected: Bool, starting: Bool, failed: Bool, tool: ToolSetupStatus) {
+        canCapture = connected && tool.folder == .ready
+        if !connected {
+            status = starting ? "Connecting…" : failed ? "Offline" : "Off"
+            instructions = starting ? "Waiting for the built-in screenshot tool." : failed
+                ? "Quit any separate SnapPaste app, then try again. If it stays offline, run NotchIsland Setup."
+                : "Choose Enable to copy new screenshots and keep the original files. SnapPaste will start with the island."
+            return
+        }
+        switch tool.folder {
+        case .ready:
+            status = "Ready"
+            instructions = tool.shortcut == .allowed
+                ? "Press ⇧⌘4 and drag. After the file saves, paste with ⌘V or ⌃V."
+                : "Press ⇧⌘4 and drag. After the file saves, paste with ⌘V. Control–V is optional."
+        case .folder:
+            status = "Folder access"
+            instructions = "Click Setup → Choose Folder and select the folder in ⇧⌘5 → Options → Save to."
+        case .destination:
+            status = "Save to folder"
+            instructions = "Press ⇧⌘5. In Options → Save to, choose a folder, then press Escape."
+        case .paused:
+            status = "Paused"
+            instructions = "Click Setup → Resume to copy new screenshots again."
+        case .starting:
+            status = "Checking…"
+            instructions = "Allow access to the screenshot folder if macOS asks."
+        case nil:
+            status = "Checking…"
+            instructions = "Use Setup to check the screenshot folder and shortcut."
+        }
+    }
+}
+
 private struct SnapPastePanel: View {
+    @ObservedObject var center: CompanionCenter
     let capture: () -> Void
     let images: () -> Void
-    @LyricState private var status = SnapPasteTool.status
+    @LyricState private var tool = ToolSetupStatus()
+    @LyricState private var failed = false
+    @LyricState private var polling = false
+    @LyricState private var token = UUID()
+    private var connected: Bool { center.online.contains(.snapPaste) }
+    private var starting: Bool { center.starting.contains(.snapPaste) }
+    private var state: SnapPastePresentation {
+        SnapPastePresentation(connected: connected, starting: starting, failed: failed, tool: tool)
+    }
+
+    private func refresh() {
+        guard connected, !polling else { return }
+        polling = true
+        let id = token
+        center.send(.snapPaste, "setupStatus") { data in
+            guard id == token else { return }
+            polling = false
+            tool.update(.snapPaste, response: data)
+        }
+    }
+
+    private func configure() {
+        let id = token
+        failed = false
+        func show() {
+            center.send(.snapPaste, "setup") { result in
+                if result != CompanionWire.ok { SnapPasteTool.open(background: false) }
+            }
+        }
+        if connected { show(); return }
+        center.enableForSetup(.snapPaste) { ok in
+            guard id == token else { return }
+            failed = !ok
+            if ok { show() }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -179,25 +248,24 @@ private struct SnapPastePanel: View {
             VStack(spacing: 6) {
                 HStack(spacing: 7) {
                     Text("SnapPaste").font(.system(size: 17, weight: .semibold))
-                    Text(status).font(.caption.bold())
-                        .foregroundStyle(status == "Running" ? Color.mint : .orange)
+                    Text(state.status).font(.caption.bold())
+                        .foregroundStyle(state.canCapture ? Color.mint : .orange)
                 }
-                Text("SnapPaste copies new screenshots and keeps the files.\nPaste with ⌘V or use ⌃V after setup.")
+                Text(state.instructions)
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(2)
             }
             HStack(spacing: 8) {
                 Button(action: capture) { Label("Screenshot…", systemImage: "camera.viewfinder") }
-                    .disabled(status != "Running")
+                    .disabled(!state.canCapture)
                     .padding(.horizontal, 13).frame(height: 33)
                     .background(.cyan.opacity(0.16), in: Capsule()).foregroundStyle(.cyan)
                 Button(action: images) { Label("Images", systemImage: "photo") }
                     .padding(.horizontal, 12).frame(height: 33)
                     .background(.white.opacity(0.09), in: Capsule())
-                Button {
-                    SnapPasteTool.open(background: false) { ok in status = ok ? SnapPasteTool.status : "Couldn’t open" }
-                } label: {
-                    Label(status == "Stopped" ? "Start" : "Setup", systemImage: "gearshape")
+                Button(action: configure) {
+                    Label(connected ? "Setup" : failed ? "Retry" : "Enable", systemImage: "gearshape")
                 }
+                .disabled(starting)
                 .padding(.horizontal, 12).frame(height: 33)
                 .background(.white.opacity(0.09), in: Capsule())
             }
@@ -205,9 +273,14 @@ private struct SnapPastePanel: View {
             .buttonStyle(PressStyle())
             Spacer(minLength: 0)
         }
-        .task {
+        .onDisappear { token = UUID(); polling = false }
+        .task(id: connected) {
+            token = UUID()
+            polling = false
+            tool.update(.snapPaste, response: nil)
+            guard connected else { return }
             while !Task.isCancelled {
-                status = SnapPasteTool.status
+                refresh()
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }
@@ -283,7 +356,7 @@ struct ClipboardPage: View {
             }
 
             if snapPaste {
-                SnapPastePanel(capture: capture, images: {
+                SnapPastePanel(center: center, capture: capture, images: {
                     browser.search = ""
                     browser.filter = .images
                     snapPaste = false
@@ -341,7 +414,7 @@ struct ClipboardPage: View {
         .buttonStyle(.plain)
         .font(.system(size: 13, weight: .medium))
         .padding(.horizontal, 21).padding(.bottom, 15)
-        .onAppear { if connected { begin() } else { connect() } }
+        .onAppear { if connected { begin() } else if center.startsClipboard { connect() } }
         .onChange(of: connected) { _, live in
             if live { begin() } else { browser.end(); waiting = false }
         }
@@ -363,12 +436,11 @@ struct ClipboardPage: View {
         let token = UUID()
         opening = token
         waiting = true
-        center.launch(.clipboard) { ok in
+        let completion: (Bool) -> Void = { ok in
             if opening == token && !ok { waiting = false }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-            if opening == token { waiting = false }
-        }
+        if center.startsClipboard { center.launch(.clipboard, completion: completion) }
+        else { center.enableForSetup(.clipboard, completion: completion) }
     }
 
     private var connectionState: some View {
@@ -378,10 +450,12 @@ struct ClipboardPage: View {
                 Text("Connecting to Clipboard History…")
             } else {
                 Image(systemName: "doc.on.clipboard").font(.system(size: 26))
-                Text("Clipboard History is offline").font(.headline)
-                Text("Reconnect to the built-in clipboard. If it stays offline, restart NotchIsland.")
+                Text(center.startsClipboard ? "Clipboard History is offline" : "Turn on Clipboard History").font(.headline)
+                Text(center.startsClipboard
+                     ? "Quit any separate Clipboard History app, then click Reconnect. If it stays offline, run NotchIsland Setup again."
+                     : "Remember your next 50 copies in memory. History clears when you quit and starts again with the island.")
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button("Reconnect", action: connect).bold().padding(.horizontal, 14).frame(height: 30)
+                Button(center.startsClipboard ? "Reconnect" : "Enable", action: connect).bold().padding(.horizontal, 14).frame(height: 30)
                     .background(IslandInset(shape: Capsule(), highlighted: true))
             }
         }

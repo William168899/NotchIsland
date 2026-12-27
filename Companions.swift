@@ -49,7 +49,8 @@ struct IslandTool {
     }
 
     private func location(of pid: pid_t) -> URL? {
-        if StudyLink.matches(pid, executable: binary(in: embedded)) { return embedded }
+        if StudyLink.matches(pid, executable: binary(in: embedded)) ||
+           RelocatedHelper.matches(pid, installed: embedded, executable: executable, name: name) { return embedded }
         let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
         let roots = identifier == Self.study.identifier ? [home] : [home, URL(fileURLWithPath: "/Applications")]
         for root in roots {
@@ -72,7 +73,7 @@ struct IslandTool {
 
     @MainActor func stopEmbedded() {
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
-            where !app.isTerminated && StudyLink.matches(app.processIdentifier, executable: binary(in: embedded)) {
+            where !app.isTerminated && location(of: app.processIdentifier) == embedded {
             app.terminate()
         }
     }
@@ -168,6 +169,11 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     private var listener: NSXPCListener?
     private var peers: [Companion: (id: UUID, link: NSXPCConnection)] = [:]
     @Published private(set) var online: Set<Companion> = []
+    // Launch Services completing a request does not mean a tool has connected.
+    // Pending clicks share a single launch until the verified peer is ready.
+    @Published private(set) var starting = Set<Companion>()
+    private var launches: [Companion: UUID] = [:]
+    private var waiters: [Companion: [(Bool) -> Void]] = [:]
     @Published private(set) var clipboardRevision = 0
     private weak var studyMenu: NSMenu?
     private weak var studyToggle: NSMenuItem?
@@ -189,6 +195,9 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     private var studyRevision = UUID()
     @Published private(set) var studyReadiness: StudyReadiness = .unavailable
     private var startupItems: [String: NSMenuItem] = [:]
+    var startsClipboard: Bool {
+        UserDefaults.standard.object(forKey: "startClipboard") as? Bool ?? true
+    }
     private var studyHidden: Bool {
         get { UserDefaults.standard.object(forKey: "studyInBackground") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "studyInBackground") }
@@ -240,15 +249,15 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     private func startTool(_ key: String) {
         if key == "startClipboard" {
-            if !Companion.clipboard.running { launch(.clipboard) }
+            launch(.clipboard)
         } else if key == "startSnapPaste" {
-            SnapPasteTool.open(background: true)
+            launch(.snapPaste)
         }
     }
 
-    func enableForSetup(_ app: Companion) {
+    func enableForSetup(_ app: Companion, completion: @escaping (Bool) -> Void = { _ in }) {
         if app == .study {
-            guard StudyLink.allowed else { return }
+            guard StudyLink.allowed else { completion(false); return }
             studyHidden = true
             refreshStudy()
         } else {
@@ -256,7 +265,7 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
             startupItems[key]?.state = .on
             UserDefaults.standard.set(true, forKey: key)
         }
-        launch(app)
+        launch(app, completion: completion)
     }
 
     @objc private func toggleStartup(_ item: NSMenuItem) {
@@ -267,19 +276,42 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     }
 
     func launch(_ app: Companion, completion: @escaping (Bool) -> Void = { _ in }) {
-        if app.running {
-            DistributedNotificationCenter.default().postNotificationName(CompanionWire.started, object: nil,
-                                                                          userInfo: nil, deliverImmediately: true)
-            completion(true)
-            return
+        if online.contains(app) { completion(true); return }
+        waiters[app, default: []].append(completion)
+        guard launches[app] == nil else { return }
+        let ticket = UUID()
+        launches[app] = ticket
+        starting.insert(app)
+        for delay in [0.0, 0.45, 1.4, 3.5, 6.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.launches[app] == ticket else { return }
+                if delay == 6 {
+                    self.finishLaunch(app, connected: self.online.contains(app))
+                    return
+                }
+                DistributedNotificationCenter.default().postNotificationName(CompanionWire.started, object: nil,
+                                                                              userInfo: nil, deliverImmediately: true)
+            }
         }
-        guard let url = app.installed else { completion(false); return }
+        guard !app.running else { return }
+        guard let url = app.installed else { finishLaunch(app, connected: false); return }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
         config.addsToRecentItems = false
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
-            DispatchQueue.main.async { completion(error == nil) }
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, error in
+            guard error != nil else { return }
+            DispatchQueue.main.async {
+                guard let self, self.launches[app] == ticket else { return }
+                self.finishLaunch(app, connected: false)
+            }
         }
+    }
+
+    private func finishLaunch(_ app: Companion, connected: Bool) {
+        launches.removeValue(forKey: app)
+        starting.remove(app)
+        let callbacks = waiters.removeValue(forKey: app) ?? []
+        callbacks.forEach { $0(connected) }
     }
 
     nonisolated func listener(_ listener: NSXPCListener, shouldAcceptNewConnection incoming: NSXPCConnection) -> Bool {
@@ -313,8 +345,19 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     fileprivate func ready(_ peer: Companion, id: UUID) {
         guard peers[peer]?.id == id, !online.contains(peer) else { return }
         online.insert(peer)
+        finishLaunch(peer, connected: true)
         log.notice("Connected to \(peer.name, privacy: .public)")
         if peer == .study { refreshStudy(); onStudyConnection?(true) }
+        else {
+            // A successful launch alone cannot tell us whether a reply can get
+            // back to the island. Probe a content-free command, never a list.
+            send(peer, "setupStatus") { [weak self] data in
+                var status = ToolSetupStatus()
+                status.update(peer, response: data)
+                let valid = peer == .clipboard ? status.clipboard != nil : status.folder != nil
+                self?.log.notice("Status reply from \(peer.name, privacy: .public) valid=\(valid, privacy: .public)")
+            }
+        }
     }
 
     fileprivate func changed(_ peer: Companion, id: UUID) {

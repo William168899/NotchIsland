@@ -3,6 +3,19 @@ import Darwin
 import ImageIO
 import UniformTypeIdentifiers
 
+// The save destination is independent of optional keystroke permission.
+// Use this same state for the helper window and its two NotchIsland views.
+enum ScreenshotSetup: String {
+    case paused, destination, folder, starting, ready
+
+    init(paused: Bool, target: String, folderError: Int32?, watching: Bool) {
+        if paused { self = .paused }
+        else if target != "file" { self = .destination }
+        else if folderError != nil { self = .folder }
+        else { self = watching ? .ready : .starting }
+    }
+}
+
 /// Read the same destination as the Mac Screenshot app. New releases keep
 /// separate destinations for stills and recordings.
 struct CaptureSettings: Equatable {

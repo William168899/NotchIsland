@@ -74,51 +74,54 @@ struct ToolSetupStatus {
         }
     }
 
-    func rows(online: Set<Companion>, study: StudyReadiness, guidance: String) -> [GuideRow] {
+    func rows(online: Set<Companion>, study: StudyReadiness, guidance: String,
+              starting: Set<Companion> = []) -> [GuideRow] {
         var rows: [GuideRow] = []
         let clip = "doc.on.clipboard"
         let history = "Clipboard History"
         if !online.contains(.clipboard) {
             rows.append(.init(.clipboard, clip, history,
-                "Keep up to 50 recent copies in memory until you quit. Start at login with the island.", "Enable", .start(.clipboard)))
+                "Keep up to 50 new copies in memory. Starts with the island and clears when you quit.", "Enable", .start(.clipboard)))
         } else {
             switch clipboard {
             case .running:
-                rows.append(.init(.clipboard, clip, history, "Open the clipboard in the island to search, pause or clear your history.", "Running", ready: true))
+                rows.append(.init(.clipboard, clip, history, "Copy text with ⌘C, then open History and pick the new entry.", "Open", .manageClipboard, ready: true))
             case .firstCopy:
-                rows.append(.init(.clipboard, clip, history, "Copy some text to try it. If prompted, allow Clipboard History to remember new copies.", "Running", ready: true))
+                rows.append(.init(.clipboard, clip, history, "Copy text with ⌘C. Allow pasting if asked, then open History.", "Open", .manageClipboard, ready: true))
             case .paused:
-                rows.append(.init(.clipboard, clip, history, "Collection is paused. Resume from the clipboard page.", "Open", .manageClipboard))
+                rows.append(.init(.clipboard, clip, history, "Click Open, then click ▶ in History to resume copying.", "Open", .manageClipboard))
             case .ask:
                 rows.append(.init(.clipboard, clip, history, "macOS may ask about pasting when you copy. Review access for Clipboard History in Settings.", "Settings", .privacy("")))
             case .denied:
                 rows.append(.init(.clipboard, clip, history, "Paste access is off. Check Clipboard History in Privacy & Security.", "Settings", .privacy("")))
             case nil:
-                rows.append(.init(.clipboard, clip, history, "Connected. Use the clipboard page to check your history.", "Open", .manageClipboard))
+                rows.append(.init(.clipboard, clip, history, "Checking the connection. Open History to see your list.", "Open", .manageClipboard))
             }
         }
         let snap = "camera.viewfinder"
-        let snapInfo = "Copy new screenshots and keep the originals. Allow the save folder if asked."
+        let snapInfo = "Copy new screenshots and keep the files. Allow the save folder if asked."
         let active = online.contains(.snapPaste)
         if !active {
             rows.append(.init(.screenshots, snap, "SnapPaste", snapInfo, "Enable", .start(.snapPaste)))
         } else {
             switch folder {
             case .ready:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Watching your screenshot folder. Use ⌘V to paste.", "Ready", ready: true))
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Press ⇧⌘4 and drag. When the screenshot saves, paste with ⌘V.", "Setup", .snap, ready: true))
             case .folder:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Choose your screenshot save folder to give SnapPaste access.", "Set Up", .snap))
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Click Set Up → Choose Folder. Select the folder where screenshots are saved.", "Set Up", .snap))
             case .destination:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Press ⇧⌘5 and choose a folder in Options → Save to.", "Set Up", .snap))
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Press ⇧⌘5. Choose Options → Save to → Desktop or another folder, then press Escape.", "Set Up", .snap))
             case .paused:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Screenshot copying is paused.", "Set Up", .snap))
-            case .starting, nil:
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Click Set Up → Resume to copy new screenshots again.", "Set Up", .snap))
+            case .starting:
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Allow access to the screenshot folder if macOS asks.", "Checking…"))
+            case nil:
                 rows.append(.init(.screenshots, snap, "SnapPaste", "Check the screenshot folder and shortcut in SnapPaste.", "Set Up", .snap))
             }
         }
-        let paste = "Paste with ⌃V"
-        if !active || folder == .paused {
-            rows.append(.init(.paste, "keyboard", paste, "Enable SnapPaste first. Standard ⌘V works without extra access.", "Optional"))
+        let paste = "Control–V  ·  Optional"
+        if !active || folder != .ready {
+            rows.append(.init(.paste, "keyboard", paste, "Set up SnapPaste first. You can paste with ⌘V without enabling this shortcut.", "Optional"))
         } else if shortcut == .allowed {
             rows.append(.init(.paste, "keyboard", paste, "SnapPaste can send the paste command to the active app.", "Allowed", ready: true))
         } else if shortcut == .permission {
@@ -127,12 +130,12 @@ struct ToolSetupStatus {
             else { pane = "Accessibility" }
             rows.append(.init(.paste, "keyboard", paste, "In \(pane), allow SnapPaste for the apps where you paste.", "Allow", .paste))
         } else {
-            rows.append(.init(.paste, "keyboard", paste, "Check the shortcut in SnapPaste → Controls → Control-V.", "Set Up", .snap))
+            rows.append(.init(.paste, "keyboard", paste, "To change the shortcut, use Setup → Controls → Control-V in SnapPaste.", "Set Up", .snap))
         }
         let book = "book.closed"
         let studyName = "Margin Study"
         if !online.contains(.study) {
-            rows.append(.init(.study, book, studyName, "Start area selection and show answers in your island.", "Start", .start(.study)))
+            rows.append(.init(.study, book, studyName, "Select a question with ⌃⌥R and see the answer in the island.", "Start", .start(.study)))
         } else if study == .ready {
             rows.append(.init(.study, book, studyName, guidance, "Ready", ready: true))
         } else if study == .screenPermission {
@@ -141,9 +144,12 @@ struct ToolSetupStatus {
             rows.append(.init(.study, book, studyName, guidance, "Set Up", .study))
         }
         if online.contains(.study) {
-            rows.append(.init(.answers, "text.bubble", "Study answers", "Choose a provider. If you use ChatGPT for study, sign in here too.", "Choose", .answers))
+            rows.append(.init(.answers, "text.bubble", "Study answers", "Choose how to answer questions. Sign in here if you use ChatGPT for study.", "Choose", .answers))
         }
-        return rows
+        return rows.map { row in
+            guard case .start(let app) = row.action, starting.contains(app) else { return row }
+            return .init(row.id, row.symbol, row.title, "Waiting for a reply from the built-in tool.", "Connecting…")
+        }
     }
 }
 
@@ -170,8 +176,8 @@ enum MusicAuthorization: Equatable {
         let icon = player == .music ? "music.note" : "waveform"
         switch self {
         case .missing: return .init(id, icon, player.label, "Install the desktop app if you use this player.", "Optional")
-        case .closed: return .init(id, icon, player.label, "Open the player to allow track info and playback controls.", "Open", .player(player))
-        case .granted: return .init(id, icon, player.label, "Track info and playback controls are allowed.", "Allowed", ready: true)
+        case .closed: return .init(id, icon, player.label, "Click Open. Once the app launches, return here and click Allow.", "Open", .player(player))
+        case .granted: return .init(id, icon, player.label, "Play a song and hover at the top center to see the controls.", "Allowed", ready: true)
         case .denied: return .init(id, icon, player.label, "In Automation, allow NotchIsland to control \(player.label).", "Settings", .privacy("Automation"))
         case .ask, .unavailable: return .init(id, icon, player.label, "Allow Automation for track info and playback controls.", "Allow", .player(player))
         }
@@ -242,10 +248,20 @@ extension GuideRow {
 
 @MainActor
 final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
+    nonisolated static var freshInstall: Bool {
+        ProcessInfo.processInfo.environment["NOTCHISLAND_SETUP_ID"] != nil
+    }
+
+    nonisolated static func installID(_ environment: [String: String]) -> String? {
+        guard environment["NOTCHISLAND_SUITE"] == "1",
+              let id = environment["NOTCHISLAND_SETUP_ID"] ?? environment["NOTCHISLAND_REVIEW_ID"],
+              UUID(uuidString: id) != nil else { return nil }
+        return id
+    }
+
     nonisolated static func pending(environment: [String: String] = ProcessInfo.processInfo.environment,
                                     prefs: UserDefaults = .standard) -> Bool {
-        guard environment["NOTCHISLAND_SUITE"] == "1",
-              let id = environment["NOTCHISLAND_SETUP_ID"], UUID(uuidString: id) != nil else { return false }
+        guard let id = installID(environment) else { return false }
         return prefs.string(forKey: "completedInstallGuide") != id
     }
 
@@ -285,6 +301,9 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
 
     func open() {
         if window == nil {
+            tools = ToolSetupStatus()
+            players.removeAll()
+            audioWorked = false
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 592),
                                   styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
@@ -335,7 +354,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
         window?.contentView = nil
         window = nil
         if model.settingUp {
-            if let id = ProcessInfo.processInfo.environment["NOTCHISLAND_SETUP_ID"] {
+            if let id = Self.installID(ProcessInfo.processInfo.environment) {
                 UserDefaults.standard.set(id, forKey: "completedInstallGuide")
             }
             model.settingUp = false
@@ -416,7 +435,8 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
         let next: [GuideRow]
         switch page {
         case .tools:
-            next = tools.rows(online: companions.online, study: companions.studyReadiness, guidance: companions.studyGuidance)
+            next = tools.rows(online: companions.online, study: companions.studyReadiness,
+                              guidance: companions.studyGuidance, starting: companions.starting)
         case .music:
             let access = youtubeInstalled && AXIsProcessTrusted()
             let seek = access && CGPreflightPostEventAccess()
@@ -457,18 +477,19 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
         switch action {
         case .none: break
         case .start(let app):
-            companions.enableForSetup(app)
             let ticket = generation
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self, ticket == self.generation, self.page == .tools,
-                      !self.companions.online.contains(app) else { return }
-                self.message = "Couldn’t connect to \(app.name). Close any standalone copy, then try again."
+            companions.enableForSetup(app) { [weak self] connected in
+                guard let self, ticket == self.generation, self.page == .tools else { return }
+                if !connected {
+                    self.message = "\(app.name) didn’t connect. Quit any separate copy, then try Enable again. If it stays offline, run NotchIsland Setup again."
+                }
+                self.refresh()
             }
         case .manageClipboard: openPage(.clipboard)
         case .snap: askHelper(.snapPaste, "setup")
         case .paste:
             askHelper(.snapPaste, "allowPaste")
-            message = "If SnapPaste is missing, click Show App and drag SnapPaste into the permission list."
+            message = "If SnapPaste isn’t listed, click Show App and add the selected app. Choose only the apps you paste into."
             noticeAction = .revealSnap
         case .revealSnap:
             if let url = IslandTool.snapPaste.installed { NSWorkspace.shared.activateFileViewerSelecting([url]) }
@@ -560,6 +581,8 @@ private struct GuideWindow: View {
     }
 }
 
+private typealias GuideState<Value> = SwiftUI.State<Value>
+
 struct GuideContent: View {
     let page: GuidePage
     let rows: [GuideRow]
@@ -568,6 +591,7 @@ struct GuideContent: View {
     let select: (GuidePage) -> Void
     let perform: (GuideRow.Action) -> Void
     let finish: () -> Void
+    @GuideState private var showHelp = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -582,8 +606,13 @@ struct GuideContent: View {
                 .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Set up NotchIsland").font(.system(size: 23, weight: .bold, design: .rounded))
-                    Text("Hover at the top center to open the island. All steps are optional.").foregroundStyle(.secondary)
+                    Text(page.subtitle).foregroundStyle(.secondary).font(.callout)
                 }
+                Spacer(minLength: 2)
+                Button(showHelp ? "Back to setup" : "How to use") {
+                    showHelp.toggle()
+                }
+                .accessibilityIdentifier("setup.instructions")
             }
             .padding(.horizontal, 24).padding(.top, 36).padding(.bottom, 18)
             Picker("Setup section", selection: Binding(get: { page }, set: select)) {
@@ -594,17 +623,22 @@ struct GuideContent: View {
             .padding(.horizontal, 22).padding(.bottom, 14)
             ScrollView {
                 VStack(spacing: 0) {
-                    ForEach(rows) { row in
-                        if row.id != rows.first?.id { Divider().padding(.leading, 56) }
-                        rowView(row)
+                    if showHelp {
+                        SetupInstructions(page: page)
+                    } else {
+                        ForEach(rows) { row in
+                            if row.id != rows.first?.id { Divider().padding(.leading, 56) }
+                            rowView(row)
+                        }
                     }
                 }
                 .background(.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(.primary.opacity(0.06)))
                 .padding(.horizontal, 22).padding(.bottom, 8)
             }
-            .id(page)
-            if let message {
+            .id(showHelp ? 10 + page.rawValue : page.rawValue)
+            .onChange(of: page) { _, _ in showHelp = false }
+            if let message, !showHelp {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle").foregroundStyle(.secondary)
                     Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -654,6 +688,10 @@ struct GuideContent: View {
                     Text(row.button).font(.callout.weight(.medium)).foregroundStyle(.secondary)
                 }
             } else {
+                if row.ready {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        .accessibilityLabel("Ready")
+                }
                 Button(row.button) { perform(row.action) }
                     .buttonStyle(.bordered).controlSize(.regular)
                     .accessibilityLabel(row.button + " " + row.title)
@@ -661,5 +699,66 @@ struct GuideContent: View {
             }
         }
         .frame(minHeight: 50).padding(.vertical, 11).padding(.horizontal, 14)
+    }
+}
+
+extension GuidePage {
+    var subtitle: String {
+        switch self {
+        case .tools: "Choose your tools. Each one is optional."
+        case .music: "Connect the players you use, then try a song."
+        case .extras: "Choose what else to show in the island."
+        }
+    }
+
+    var instructions: [(String, String)] {
+        switch self {
+        case .tools:
+            [
+                ("Open the island", "Move your pointer all the way to the top center and pause. Click the clipboard icon for History and SnapPaste."),
+                ("Try Clipboard History", "Click Enable. Copy a word with ⌘C and allow pasting if asked. Open History, click the word, then paste with ⌘V in another app."),
+                ("Try SnapPaste", "Click Enable. Press ⇧⌘5 and choose a folder under Options → Save to. Press Escape. Take a screenshot with ⇧⌘4, wait for it to save, then press ⌘V in Notes. Control–V is optional."),
+                ("Try Margin Study", "Choose an answer provider. To select a question, allow Screen Recording for the app macOS names. Press ⌃⌥R and drag over a question. Click the book to see the answer again.")
+            ]
+        case .music:
+            [
+                ("Apple Music or Spotify", "Click Open. Return here and choose Allow. If you see Settings, open Automation and turn on your player under NotchIsland."),
+                ("YouTube Music", "In Safari, visit music.youtube.com and choose File → Add to Dock. Open the new web app, then allow NotchIsland to control it. A normal browser tab won’t connect."),
+                ("Try a song", "Start a song, then pause your pointer at the top center. Use the triangle to open Now Playing. Choose your preferred player in the capsule → Default Music App."),
+                ("Test beat lighting", "Keep music playing and click Test. Allow system audio if asked. The test listens for up to ten seconds and saves nothing.")
+            ]
+        case .extras:
+            [
+                ("Weather and camera", "Use Location sends rounded coordinates to Open-Meteo. You can also choose a city in Weather. The camera opens only when you click its icon."),
+                ("Events and downloads", "Enable calendar access for upcoming events. Choose the folder where your browser saves files to see download progress."),
+                ("ChatGPT", "Click Open and sign in with your own account. Margin Study has a separate choice of answer provider."),
+                ("Return to setup", "Click the menu bar capsule → Set Up Features. If it’s hidden, right-click the open island → Settings → Set Up Features.")
+            ]
+        }
+    }
+}
+
+struct SetupInstructions: View {
+    let page: GuidePage
+    var body: some View {
+        let steps = page.instructions
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(steps.indices, id: \.self) { index in
+                if index != 0 { Divider().padding(.leading, 40) }
+                HStack(alignment: .top, spacing: 12) {
+                    Text(String(index + 1))
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .frame(width: 28, height: 28).foregroundStyle(Color.accentColor)
+                        .background(Color.accentColor.opacity(0.12), in: Circle())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(steps[index].0).font(.headline)
+                        Text(steps[index].1).foregroundStyle(.secondary).lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 13)
+            }
+        }.padding(.horizontal, 16)
     }
 }

@@ -20,9 +20,14 @@ final class Setup: NSObject, NSApplicationDelegate {
         let updating = installed
         let prompt = NSAlert()
         prompt.messageText = updating ? "Update NotchIsland?" : "Install NotchIsland?"
-        prompt.informativeText = "NotchIsland starts at login and includes Clipboard History, Margin Study and SnapPaste."
-            + (updating ? "" : "\n\nAfter installation, choose the features you want. The app will explain each permission. You can finish later.")
-            + (updating ? "\n\nRestarting clears timers, shelf entries, chat and any built-in clipboard history. Separate apps stay untouched." : "")
+        prompt.informativeText = updating
+            ? "Save anything you need from Clipboard History, the shelf or chat. Restarting clears these and stops timers. Original files and separate apps stay in place.\n\nmacOS may ask for permissions again. Review your tools after updating."
+            : "One app includes Clipboard History, SnapPaste and Margin Study. It opens now and at login.\n\nAfter installing, use the guide to turn on each tool you want. To open the island, pause your pointer at the very top center of the screen."
+        if updating {
+            prompt.showsSuppressionButton = true
+            prompt.suppressionButton?.title = "Open setup guide after updating"
+            prompt.suppressionButton?.state = .on
+        }
         prompt.addButton(withTitle: updating ? "Update and Restart" : "Install")
         prompt.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         if updating { prompt.addButton(withTitle: "Uninstall…") }
@@ -40,10 +45,10 @@ final class Setup: NSObject, NSApplicationDelegate {
         }
         let result = NSAlert()
         do {
-            try runSetup(removing: removing)
-            // A fresh install opens the guide in the actual login app. Do not
-            // put a second modal alert in front of its permission requests.
-            if !removing && !updating { return NSApp.terminate(nil) }
+            let review = updating && !removing && prompt.suppressionButton?.state == .on
+            try runSetup(removing: removing, review: review)
+            // The actual login app owns the guide and asks for permissions.
+            if !removing && (!updating || review) { return NSApp.terminate(nil) }
             result.messageText = removing ? "NotchIsland removed" : "NotchIsland is updated"
             result.informativeText = removing ? "NotchIsland and its built-in tools have been removed. Your original files and preferences are unchanged." :
                 "Choose Set Up Features from the menu bar capsule to check access after this update. If you hid the capsule, right-click the open island and choose Settings."
@@ -57,7 +62,7 @@ final class Setup: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
-    private func runSetup(removing: Bool) throws {
+    private func runSetup(removing: Bool, review: Bool) throws {
         guard let script = Bundle.main.url(forResource: "install", withExtension: "sh") else {
             throw CocoaError(.fileNoSuchFile)
         }
@@ -65,7 +70,9 @@ final class Setup: NSObject, NSApplicationDelegate {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
         task.arguments = [script.path] + (removing ? ["remove"] : ["--prebuilt", player.path])
-        task.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        task.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                            "NOTCHISLAND_UPDATE_FROM_SETUP": "1",
+                            "NOTCHISLAND_REVIEW_AFTER_UPDATE": review ? "1" : "0"]
         let errors = Pipe()
         task.standardError = errors
         try task.run()

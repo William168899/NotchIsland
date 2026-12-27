@@ -1,10 +1,10 @@
-## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/download/v2.0.0/NotchIsland-Setup.zip)
+## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/download/v2.0.1/NotchIsland-Setup.zip)
 
 For Apple silicon and Intel Macs running macOS 15 or later.
 
 NotchIsland brings music controls, timers, a file shelf and three built-in tools to the top of your Mac’s screen.
 
-<img src="https://raw.githubusercontent.com/William168899/NotchIsland/v2.0.0/docs/player.png" width="460" alt="NotchIsland music controls with a sample track">
+<img src="https://raw.githubusercontent.com/William168899/NotchIsland/v2.0.1/docs/player.png" width="460" alt="NotchIsland music controls with a sample track">
 
 ## Install or update
 
@@ -15,11 +15,17 @@ Save any temporary clipboard items, shelf entries or chat you need before restar
 3. On a fresh install, follow **Set up NotchIsland** or choose **Finish Later**. To check permissions after an update, click the menu bar capsule → **Set Up Features…**.
 4. Move your pointer to the top center of the screen and pause briefly to open the island.
 
-<img src="https://raw.githubusercontent.com/William168899/NotchIsland/v2.0.0/docs/setup.png" width="420" alt="Guided setup for the built-in tools">
+<img src="https://raw.githubusercontent.com/William168899/NotchIsland/v2.0.1/docs/setup.png" width="420" alt="Guided setup for the built-in tools">
 
-[See the illustrated setup and controls guide](https://github.com/William168899/NotchIsland/blob/v2.0.0/README.md)
+[See the illustrated setup and controls guide](https://github.com/William168899/NotchIsland/blob/v2.0.1/README.md)
 
 Once NotchIsland is running, you can move **NotchIsland Setup** to the Trash. Download Setup again when you want to update or uninstall. Restarting clears timers, temporary shelf entries, chat and the built-in clipboard list.
+
+## What's new in 2.0.1
+
+- Improved built-in tool connections and setup readiness, including Clipboard History and SnapPaste.
+- Added in-app How to use guidance for Clipboard History, Margin Study and SnapPaste.
+- Improved startup and update handling.
 
 ## What’s new in 2.0.0
 

@@ -10,6 +10,7 @@ import AVFoundation
     do {
         checkNotchNavigation()
         checkSetup()
+        try checkStartup()
         checkDisplayFit()
         checkPlayerPriority()
         checkYouTubeMusic()

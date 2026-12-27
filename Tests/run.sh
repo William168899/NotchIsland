@@ -38,8 +38,8 @@ if [[ "${1:-}" == --study-window ]]; then
     "$work/study-window"
     exit 0
 fi
-swiftc -D ISLAND_CHECKS main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift FeatureSetup.swift \
-    Tests/Checks.swift Tests/ActivityChecks.swift Tests/CompanionChecks.swift Tests/GuideChecks.swift -o "$work/checks"
+swiftc -D ISLAND_CHECKS main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift IslandStartup.swift FeatureSetup.swift \
+    Tests/Checks.swift Tests/ActivityChecks.swift Tests/CompanionChecks.swift Tests/GuideChecks.swift Tests/StartupChecks.swift -o "$work/checks"
 "$work/checks" "$@"
 if [[ $# -eq 0 ]]; then
     swiftc -swift-version 5 -warnings-as-errors Suite/SnapPaste/{Capture,Watcher,PasteKey}.swift \

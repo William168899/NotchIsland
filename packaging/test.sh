@@ -31,6 +31,8 @@ set -eu
 if [[ "$1" == print ]]; then
     [[ "$2" == "gui/$(id -u)/com.local.notchisland" && -e "$HOME/active" ]] || exit 1
     if [[ -e "$HOME/crash" ]]; then rm "$HOME/crash"; exit 1; fi
+    if [[ -e "$HOME/slow" ]]; then rm "$HOME/slow"; echo 'state = starting'; exit 0; fi
+    if [[ -e "$HOME/changed" ]]; then rm "$HOME/changed"; echo 'pid = 1233'; exit 0; fi
     echo "pid = 1234"
     exit 0
 fi
@@ -144,6 +146,13 @@ if plutil -extract EnvironmentVariables.NOTCHISLAND_SETUP_ID raw -o - "$job" >/d
     exit 1
 fi
 echo "PASS first install opens the guide, upgrades preserve preferences."
+touch "$HOME/slow" "$HOME/changed"
+NOTCHISLAND_REVIEW_AFTER_UPDATE=1 bash "$script" --prebuilt "$payload"
+[[ ! -e "$HOME/slow" && ! -e "$HOME/changed" ]]
+[[ "$(plutil -extract EnvironmentVariables.NOTCHISLAND_REVIEW_ID raw -o - "$job")" =~ ^[A-Fa-f0-9-]{36}$ ]]
+if plutil -extract EnvironmentVariables.NOTCHISLAND_SETUP_ID raw -o - "$job" >/dev/null 2>&1; then exit 1; fi
+check_standalone
+echo "PASS opt-in guide after updating, separate from fresh defaults, slow login and changing startup PID."
 codesign --verify --deep --strict "$installed"
 echo "Passed upgrade without overwriting standalone apps or unrelated files."
 echo 'keep this build' > "$installed/Contents/Helpers/SnapPaste.app/Contents/build-marker"

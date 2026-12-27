@@ -100,6 +100,18 @@ func runTests() throws {
     let settings = CaptureSettings(preferences: ["location": "~/test", "location-screenshot": folder.path,
                                                   "location-screenrecording": "/not/here", "target-screenshot": "file"])
     try expect(settings.directory.path == folder.path, "Use separate still capture folder")
+    try expect(ScreenshotSetup(paused: true, target: "file", folderError: nil, watching: true) == .paused,
+               "Paused remains paused")
+    for target in ["clipboard", "mail", "preview"] {
+        try expect(ScreenshotSetup(paused: false, target: target, folderError: EPERM, watching: true) == .destination,
+                   "Direct destination needs a folder, never Control-V")
+    }
+    try expect(ScreenshotSetup(paused: false, target: "file", folderError: EPERM, watching: false) == .folder,
+               "Ask for the selected folder before offering Control-V")
+    try expect(ScreenshotSetup(paused: false, target: "file", folderError: nil, watching: false) == .starting,
+               "Wait for the actual watcher")
+    try expect(ScreenshotSetup(paused: false, target: "file", folderError: nil, watching: true) == .ready,
+               "Command-V is ready without a control permission")
     try expect(CaptureSettings(preferences: [:]).directory.path == NSHomeDirectory()+"/Desktop", "Default Desktop")
     try expect(CaptureSettings(preferences: ["location": "~/Shots"]).directory.path == NSHomeDirectory()+"/Shots",
                "Expand tilde")

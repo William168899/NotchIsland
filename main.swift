@@ -533,7 +533,9 @@ final class Model: ObservableObject {
     private var playerObservers: [NSObjectProtocol] = []
     private var powerSource: CFRunLoopSource?
     private var busy = false
-    // Give a fresh installation a chance to explain Automation before polling.
+    // Keep authorized players live while the setup window is open.
+    private let requiresMusicConsent = InstallGuide.pending() ||
+        UserDefaults.standard.string(forKey: "completedInstallGuide") != nil
     var settingUp = InstallGuide.pending()
     // Only used on the music queue. A skipped player must not open a consent
     // dialog immediately after the user finishes the guide. Recheck periodically
@@ -655,7 +657,7 @@ final class Model: ObservableObject {
     }
 
     func readMusic(confirmingPosition: Bool = false) {
-        if busy || settingUp { return }
+        if busy { return }
         youtubeRefresh?.cancel()
         youtubeRefresh = nil
         busy = true
@@ -784,7 +786,7 @@ final class Model: ObservableObject {
         let name = player.rawValue
         guard let process = NSRunningApplication.runningApplications(withBundleIdentifier: player.bundleID)
             .first(where: { !$0.isTerminated }) else { return nil }
-        if UserDefaults.standard.string(forKey: "completedInstallGuide") != nil {
+        if requiresMusicConsent {
             let now = ProcessInfo.processInfo.systemUptime
             if let cached = automationChecks[player], cached.pid == process.processIdentifier, cached.until > now {
                 guard cached.allowed else { return nil }
@@ -4536,7 +4538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: players.title, action: nil, keyEquivalent: "").submenu = players
         let load = menu.addItem(withTitle: "Load LRC for Current Song…", action: #selector(loadLyrics), keyEquivalent: "")
         load.target = self
-        companions.start(menu: menu, firstInstall: model.settingUp)
+        companions.start(menu: menu, firstInstall: model.settingUp && InstallGuide.freshInstall)
         let previews = NSMenuItem(title: "Show Answer Previews", action: #selector(togglePreviews(_:)), keyEquivalent: "")
         previews.target = self
         previews.state = study.previewsEnabled ? .on : .off
@@ -4839,27 +4841,7 @@ if CommandLine.arguments.contains("--check-preferences") {
     exit(0)
 }
 
-// Only the LaunchAgent owns the two Mach services. A Finder launch must
-// start that job instead of creating a competing panel and XPC listener.
-if Bundle.main.bundleIdentifier == "com.local.notchisland",
-   ProcessInfo.processInfo.environment["NOTCHISLAND_AGENT"] != "1",
-   Bundle.main.bundleURL.standardizedFileURL.path == FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Applications/NotchIsland.app").standardizedFileURL.path {
-    let start = Process()
-    start.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    start.arguments = ["kickstart", "gui/\(getuid())/com.local.notchisland"]
-    do {
-        try start.run()
-        start.waitUntilExit()
-        if start.terminationStatus == 0 { exit(0) }
-    } catch {}
-    let alert = NSAlert()
-    alert.messageText = "NotchIsland couldn’t start"
-    alert.informativeText = "Check Login Items in System Settings or run NotchIsland Setup again."
-    alert.runModal()
-    exit(1)
-}
-
+MainActor.assumeIsolated { IslandStartup.handleLaunch() }
 let app = NSApplication.shared
 let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate

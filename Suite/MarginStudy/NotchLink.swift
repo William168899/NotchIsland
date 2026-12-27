@@ -37,6 +37,7 @@ final class NotchLink: NSObject, NotchCompanionClient {
 
     @objc private func wake() {
         guard connection == nil else { return }
+        reconnect?.cancel()
         retries = 0
         connect()
     }
@@ -53,9 +54,15 @@ final class NotchLink: NSObject, NotchCompanionClient {
     }
 
     private func connect() {
-        guard connection == nil, let peer = NSRunningApplication.runningApplications(
+        guard connection == nil else { return }
+        guard let peer = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.local.notchisland"
-        ).first(where: { !$0.isTerminated && verifiedIsland($0.processIdentifier) }) else { return }
+        ).first(where: { !$0.isTerminated && verifiedIsland($0.processIdentifier) }) else {
+            // Finder can finish handing off to the login job after we launch.
+            scheduleRetry()
+            return
+        }
+        reconnect?.cancel()
         let pid = peer.processIdentifier
         let ticket = UUID()
         generation = ticket
@@ -95,7 +102,11 @@ final class NotchLink: NSObject, NotchCompanionClient {
         connection = nil
         if joined { joined = false; disconnected?() }
         old?.invalidate()
-        guard retries < 3 else { return }
+        scheduleRetry()
+    }
+
+    private func scheduleRetry() {
+        guard retries < 5 else { return }
         retries += 1
         reconnect?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.connect() }

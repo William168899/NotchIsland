@@ -28,7 +28,11 @@ final class CompanionCenter {
     var studyGuidance = "Sample"
     var paste = "ready|permission"
     var requests = [String]()
-    func enableForSetup(_ app: Companion) { online.insert(app) }
+    var starting = Set<Companion>()
+    func enableForSetup(_ app: Companion, completion: @escaping (Bool) -> Void) {
+        online.insert(app)
+        completion(true)
+    }
     func requestStudyPermission() { studyReadiness = .ready }
     func send(_ helper: Companion, _ command: String, done: (Data?) -> Void = { _ in }) {
         if command == "setupStatus" {
