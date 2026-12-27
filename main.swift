@@ -6,31 +6,55 @@ import CryptoKit
 import CoreAudio
 import AudioToolbox
 import IOKit.ps
+import OSLog
 import UniformTypeIdentifiers
 
 // MARK: - Geometry
-struct Geo {
+struct Geo: Equatable {
     let notchH: CGFloat
     let notchW: CGFloat
+    var centerOffset: CGFloat = 0
     let side: CGFloat = 49
     var cw: CGFloat { notchW + side * 2 }
-    let coverSide: CGFloat = 27
-    let coverRadius: CGFloat = 7
+    var coverSide: CGFloat { min(27, notchH - 4) }
+    var coverRadius: CGFloat { min(7, coverSide / 3) }
+
+    // NSScreen areas are already expressed in the user's scaled points.
+    // Round outward once at the backing pixel boundary so controls never
+    // encroach on a half-point edge of the camera housing.
+    static func measured(frame: CGRect, top: CGFloat, left: CGRect?, right: CGRect?, scale: CGFloat) -> Self {
+        let pixels = scale.isFinite && scale >= 1 ? scale : 1
+        func up(_ n: CGFloat) -> CGFloat { ceil(n * pixels) / pixels }
+        let hasInset = top.isFinite && top > 0 && top <= 96
+        if hasInset, let left, let right, !left.isEmpty, !right.isEmpty {
+            let x1 = floor(left.width * pixels) / pixels
+            let x2 = up(frame.width - right.width)
+            let width = x2 - x1
+            let shift = (x1 + x2 - frame.width) / 2
+            if width >= 64, width <= min(480, frame.width * 0.5), abs(shift) < frame.width * 0.1 {
+                return Self(notchH: max(24, up(top)), notchW: width, centerOffset: shift)
+            }
+        }
+        // Displays without a cutout have no auxiliary areas. Keep a stable
+        // compact size across menu-bar auto-hide and full-screen changes.
+        let fallback = hasInset ? 190 : min(190, max(152, (frame.width * 0.12).rounded()))
+        return Self(notchH: hasInset ? max(24, up(top)) : 32, notchW: fallback)
+    }
+
+    func center(on screen: CGRect) -> CGFloat { screen.midX + centerOffset }
     func collapsedCover(on screen: CGRect) -> Path {
-        let rect = CGRect(x: screen.midX - cw / 2 + (side - coverSide) / 2,
+        let rect = CGRect(x: center(on: screen) - cw / 2 + (side - coverSide) / 2,
                           y: screen.maxY - (notchH + coverSide) / 2, width: coverSide, height: coverSide)
         return RoundedRectangle(cornerRadius: coverRadius, style: .continuous).path(in: rect)
     }
     // An even panel width keeps idle Play centered on odd-width camera cutouts.
     var ow: CGFloat { max(504, ceil(notchW / 2) * 2 + 272) }
     var oh: CGFloat { notchH + 180 }
-    var idleWidth: CGFloat { max(342, ceil(notchW / 2) * 2 + 166) }
+    var idleWidth: CGFloat { max(350, ceil(notchW / 2) * 2 + 180) }
     var idleHeight: CGFloat { notchH + 46 }
     let shelfHeight: CGFloat = 40
     var pageHeight: CGFloat { notchH + 312 }
 
-    var previewWidth: CGFloat { min(ow, max(cw, 348)) }
-    var previewHeight: CGFloat { notchH + 70 }
 }
 
 // MARK: - Helpers
@@ -261,10 +285,20 @@ struct LyricTiming {
 }
 
 enum MusicPlayer: String, CaseIterable {
-    case music = "Music", spotify = "Spotify"
+    case music = "Music", spotify = "Spotify", youtube = "YouTube Music"
 
     var label: String { self == .music ? "Apple Music" : rawValue }
-    var bundleID: String { self == .music ? "com.apple.Music" : "com.spotify.client" }
+    var bundleID: String {
+        switch self {
+        case .music: "com.apple.Music"
+        case .spotify: "com.spotify.client"
+        case .youtube: YouTubeMusicApp.running?.bundleIdentifier ?? ""
+        }
+    }
+    var applicationURL: URL? {
+        if self == .youtube { return YouTubeMusicApp.installed }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+    }
     // The packaged executable already uses this domain as its standard defaults.
     static let preferences: UserDefaults = {
         let domain = "com.local.notchisland"
@@ -279,7 +313,8 @@ enum MusicPlayer: String, CaseIterable {
     private var checkpoint: String { "resume." + rawValue }
 
     func remember(_ track: Track) {
-        guard track.dur > 0, track.pos.isFinite, track.pos >= 0 else { return }
+        // The web app owns its queue and resume position.
+        guard self != .youtube, track.dur > 0, track.pos.isFinite, track.pos >= 0 else { return }
         // A player may report a stopped track at zero just before quitting.
         guard track.playing || track.pos > 0 else { return }
         let position = track.pos >= track.dur - 1 ? 0 : Int(track.pos)
@@ -291,6 +326,7 @@ enum MusicPlayer: String, CaseIterable {
 
     // Prefer the player's queue. Only reopen a saved item if it has no current track.
     func resumeScript() -> String {
+        guard self != .youtube else { return "" }
         let entry = Self.preferences.dictionary(forKey: checkpoint)
         let id = entry?["id"] as? String ?? ""
         let position = max(0, entry?["position"] as? Int ?? 0)
@@ -345,6 +381,25 @@ struct Track {
     var artFetched = false
     var art: NSImage?
     var palette = AlbumPalette.graphite
+    var youtubeCover: YouTubeCover?
+
+    var artworkURL = ""
+
+    // A playing default wins even when another app was already active. Read
+    // the previous player next so a song change doesn't reshuffle fallbacks.
+    static func select(preferred: MusicPlayer, current: MusicPlayer?,
+                       read: (MusicPlayer) -> Track?) -> Track? {
+        var order = [preferred]
+        if let current, current != preferred { order.append(current) }
+        order += MusicPlayer.allCases.filter { !order.contains($0) }
+        var paused: Track?
+        for player in order {
+            guard let track = read(player) else { continue }
+            if track.playing { return track }
+            if paused == nil { paused = track }
+        }
+        return paused
+    }
 }
 
 final class Model: ObservableObject {
@@ -353,12 +408,30 @@ final class Model: ObservableObject {
     }
     @Published var startingPlayer = false
     let clock = PlaybackClock()
+    // The notch remains mounted while a separate window shows full-screen
+    // lyrics. Both surfaces sample the same audio tap across the handoff.
+    fileprivate let beatMeter = BeatMeter()
+    func beatSource(studyOpen: Bool, reduceMotion: Bool) -> MusicPlayer? {
+        guard playing, hasTrack, !reduceMotion,
+              fullScreen || (expanded && showsNowPlaying && page == .home && !studyOpen)
+        else { return nil }
+        return MusicPlayer(rawValue: activeApp)
+    }
     @Published var expanded = false
     @Published var page: IslandPage = .home
     @Published var fileDrag = false
     @Published var airDropOn = false
     var visiblePageHeight: CGFloat = 0
+    var visiblePageWidth: CGFloat = 0
+    var visiblePreviewSize: CGSize = .zero
     var onPageChange: ((IslandPage) -> Void)?
+    @Published var clipboardPinned = UserDefaults.standard.object(forKey: "pinClipboard") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(clipboardPinned, forKey: "pinClipboard") }
+    }
+    var onClipboardCopy: (() -> Void)?
+    var onScreenshot: (() -> Void)?
+    var onShowSettings: (() -> Void)?
+    var onShowMenu: (() -> Void)?
     var receivingFiles: Bool { dropOn || fileDrag || airDropOn }
     @Published var title = ""
     @Published var artist = ""
@@ -369,8 +442,6 @@ final class Model: ObservableObject {
     @Published var art: NSImage?
     @Published var palette = AlbumPalette.graphite
     @Published private(set) var power: IslandPower?
-    var battery: Int { power?.percent ?? 0 }
-    var charging: Bool { power?.charging == true }
     var onShowTimer: (() -> Void)?
     @Published var now = Date()
     @Published var shelf: [URL] = []
@@ -378,7 +449,34 @@ final class Model: ObservableObject {
     @Published var fullScreen = false
     @Published var otherAppFullScreen = false
     var hidesIndicators: Bool { fullScreen || otherAppFullScreen }
-    @Published var musicAppOpen = musicPlayerIsOpen()
+    // Choosing Home only changes the expanded view. Keep tracking the player
+    // for the compact artwork, countdown and a seamless return to Now Playing.
+    @Published var musicAppOpen = musicPlayerIsOpen() {
+        didSet { if oldValue && !musicAppOpen { playerSelection = nil } }
+    }
+    // Until a view is chosen, follow player launches. A user can also open
+    // the transport when no player is running, without launching anything.
+    @Published private var playerSelection: Bool?
+    var showsNowPlaying: Bool { playerSelection ?? musicAppOpen }
+    @Published private(set) var youtubeNeedsAccess = false
+    @Published private(set) var pendingPosition: YouTubeSeek.Pending?
+    @Published private(set) var confirmedYouTubeSeek = 0
+    private let youtube = YouTubeMusicBridge()
+    private var youtubeApp: NSRunningApplication?
+    private var youtubeRefresh: DispatchWorkItem?
+    private var youtubeSkip: (from: String, until: TimeInterval)?
+    private var youtubeSeek: YouTubeSeek?
+    private var youtubeSeekWork: DispatchWorkItem?
+    private var youtubeCalibration: YouTubeSeek.Calibration?
+    private var youtubeReconnectUntil: TimeInterval = 0
+    private var youtubeAnchor: YouTubeSeek.Anchor?
+    private var spotifyCoverTask: Task<Void, Never>?
+    private var coverTask: Task<Void, Never>?
+    private var coverTimeout: DispatchWorkItem?
+    private var coverSource: YouTubeCover?
+    private var coverRetry: TimeInterval?
+    private var loadCover: (YouTubeCover) async throws -> NSImage = YouTubeCoverLoader.shared.load
+    private let youtubeLog = Logger(subsystem: "com.local.notchisland", category: "YouTubeMusic")
     var onFullscreen: (() -> Void)?
     @Published var lyrics: [LyricLine] = []
     @Published var plainLyrics = ""
@@ -432,9 +530,15 @@ final class Model: ObservableObject {
     var hasTrack: Bool { !title.isEmpty }
     @Published private(set) var activeApp = ""
     private var ticks = 0
+    private var playerObservers: [NSObjectProtocol] = []
     private var powerSource: CFRunLoopSource?
     private var busy = false
-    private var lastKey = ""                       // touched only on `queue`
+    // Give a fresh installation a chance to explain Automation before polling.
+    var settingUp = InstallGuide.pending()
+    // Only used on the music queue. A skipped player must not open a consent
+    // dialog immediately after the user finishes the guide. Recheck periodically
+    // so later changes in System Settings and the guide take effect automatically.
+    private var automationChecks: [MusicPlayer: (pid: pid_t, until: TimeInterval, allowed: Bool)] = [:]
     private let queue = DispatchQueue(label: "notchisland.music")
 
     init() {
@@ -448,16 +552,30 @@ final class Model: ObservableObject {
             Unmanaged<Model>.fromOpaque(context).takeUnretainedValue().readBattery()
         }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue()
         if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes) }
+        refreshMusicAppState()
         readMusic()
+        // The notification is a wake-up signal only. Always read state from
+        // the player itself and keep polling for apps that don't send events.
+        for name in ["com.apple.Music.playerInfo", "com.spotify.client.PlaybackStateChanged"] {
+            let token = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name(name), object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.readMusic()
+            }
+            playerObservers.append(token)
+        }
         // The player keeps running independently while the screen is locked. Refresh
         // immediately when the session or display returns instead of showing stale art.
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.didActivateApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
             workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                       let id = app.bundleIdentifier,
-                      id == "com.spotify.client" || id == "com.apple.Music" else { return }
+                      id == "com.spotify.client" || id == "com.apple.Music" ||
+                      id.hasPrefix("com.apple.Safari.WebApp.") else { return }
                 guard let self = self else { return }
+                if id.hasPrefix("com.apple.Safari.WebApp."), !YouTubeMusicApp.isMusicApp(app.bundleURL) { return }
                 self.refreshMusicAppState()
                 self.readMusic()
             }
@@ -473,6 +591,12 @@ final class Model: ObservableObject {
     }
 
     deinit {
+        for token in playerObservers { DistributedNotificationCenter.default().removeObserver(token) }
+        spotifyCoverTask?.cancel()
+        coverTask?.cancel()
+        coverTimeout?.cancel()
+        youtubeRefresh?.cancel()
+        youtubeSeekWork?.cancel()
         if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
     }
 
@@ -481,12 +605,41 @@ final class Model: ObservableObject {
         refreshMusicAppState()
         if powerSource == nil || ticks % 15 == 0 { readBattery() }
         now = Date()
-        if expanded || fullScreen || ticks % 3 == 0 { readMusic() }
+        if expanded || fullScreen || musicAppOpen || (youtubeApp != nil && !youtubeNeedsAccess)
+            || activeApp == MusicPlayer.youtube.rawValue || ticks % 3 == 0 { readMusic() }
     }
 
     func refreshMusicAppState() {
-        let open = musicPlayerIsOpen()
+        let app = YouTubeMusicApp.running
+        let appChanged = youtubeApp?.processIdentifier != app?.processIdentifier
+        if appChanged {
+            youtubeSeekWork?.cancel()
+            youtubeSeekWork = nil
+            youtubeApp = app
+            pendingPosition = nil
+            youtubeSkip = nil
+            youtubeSeek = nil
+            youtubeAnchor = nil
+            youtubeCalibration = nil
+            youtubeReconnectUntil = 0
+        }
+        let needsAccess = (app != nil || defaultPlayer == .youtube) && !AXIsProcessTrusted()
+        if app != nil, !needsAccess, appChanged || youtubeNeedsAccess {
+            // WebKit often publishes the player after the launch notification.
+            // Reconnect on launch or a permission change without pressing Play.
+            youtubeReconnectUntil = ProcessInfo.processInfo.systemUptime + 5
+        }
+        if youtubeNeedsAccess != needsAccess { youtubeNeedsAccess = needsAccess }
+        let open = app != nil || musicPlayerIsOpen()
         if musicAppOpen != open { musicAppOpen = open }
+    }
+
+    func showNormalNotch() {
+        playerSelection = musicAppOpen ? false : nil
+    }
+
+    func openNowPlaying() {
+        playerSelection = true
     }
 
     func readBattery() {
@@ -494,82 +647,108 @@ final class Model: ObservableObject {
     }
 
     // Music runs on a background queue so animations never stutter.
-    func readMusic() {
-        if busy { return }
+    private func scheduleYouTubeRefresh(after delay: TimeInterval) {
+        youtubeRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.readMusic(confirmingPosition: true) }
+        youtubeRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func readMusic(confirmingPosition: Bool = false) {
+        if busy || settingUp { return }
+        youtubeRefresh?.cancel()
+        youtubeRefresh = nil
         busy = true
         let generation = seekGeneration
+        let webApp = youtubeApp
+        let preferred = defaultPlayer
+        let current = MusicPlayer(rawValue: activeApp)
+        let previousKey = lyricsKey
+        let checkingJump = confirmingPosition && (youtubeSeek != nil || youtubeSeekWork != nil)
         queue.async { [weak self] in
             guard let self = self else { return }
-            let t = self.fetchTrack()
+            // Fast confirmation polls only need the player that received the click.
+            // Regular polls continue to evaluate the default player first.
+            let t = self.fetchTrack(webApp: webApp, preferred: preferred, current: current,
+                                    previousKey: previousKey, checkingJump: checkingJump)
+            let holding = t?.app == MusicPlayer.youtube.rawValue && self.youtube.holding
             DispatchQueue.main.async {
                 self.busy = false
-                if generation == self.seekGeneration { self.apply(t) }
-                else { self.readMusic() }
+                guard generation == self.seekGeneration, preferred == self.defaultPlayer,
+                      webApp?.processIdentifier == self.youtubeApp?.processIdentifier else {
+                    self.readMusic()
+                    return
+                }
+                var track = t
+                if holding { self.youtubeSeek?.sawBuffering = true }
+                if let request = self.youtubeSeek {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let expired = (self.pendingPosition?.age(at: now) ?? 0) >= YouTubeSeek.loadLimit
+                    let response = request.response(to: t, holding: holding, now: now)
+                    switch response {
+                    case .waiting where expired, .tryTimeline where expired, .retryTimeline where expired, .correct where expired:
+                        self.youtubeLog.notice("Seek: ended loading")
+                    case .waiting:
+                        self.scheduleYouTubeRefresh(after: request.nextPoll(at: now))
+                        return
+                    case .tryTimeline:
+                        self.startYouTubeSeek(request.target, useTimeline: true)
+                        return
+                    case .retryTimeline:
+                        self.youtubeLog.notice("Seek: retrying unchanged timeline")
+                        self.startYouTubeSeek(request.target, useTimeline: true, retry: true)
+                        return
+                    case .correct(let adjustment):
+                        self.youtubeLog.notice("Seek: correcting \(adjustment > request.adjustment ? "early" : "late", privacy: .public)")
+                        self.startYouTubeSeek(request.target, useTimeline: true, correction: adjustment)
+                        return
+                    case .confirmed:
+                        self.youtubeLog.notice("Seek: confirmed")
+                        self.confirmedYouTubeSeek &+= 1
+                        if request.corrected {
+                            self.youtubeCalibration = .init(key: request.key, at: request.target,
+                                                           correction: request.adjustment)
+                        }
+                        if let t { self.youtubeAnchor = .init(request: request, sample: t) }
+                    case .moved:
+                        self.youtubeLog.notice("Seek: followed player")
+                        self.youtubeCalibration = nil
+                        self.confirmedYouTubeSeek &+= 1
+                    case .failed:
+                        self.youtubeCalibration = nil
+                        self.youtubeLog.notice("Seek: unchanged")
+                    case .cancelled: break
+                    }
+                    self.endYouTubeSeek()
+                }
+                if let t, let anchored = self.youtubeAnchor?.position(for: t, at: t.sampledAt) {
+                    track?.pos = anchored
+                } else { self.youtubeAnchor = nil }
+                if !holding || self.lyricsKey != track?.key { self.apply(track) }
+                if let skip = self.youtubeSkip,
+                   t?.key != skip.from || ProcessInfo.processInfo.systemUptime >= skip.until {
+                    self.youtubeSkip = nil
+                }
+                if t?.app == MusicPlayer.youtube.rawValue { self.youtubeReconnectUntil = 0 }
+                if holding || self.youtubeSkip != nil { self.scheduleYouTubeRefresh(after: 0.14) }
+                else if !self.youtubeNeedsAccess && ProcessInfo.processInfo.systemUptime < self.youtubeReconnectUntil {
+                    self.scheduleYouTubeRefresh(after: 0.25)
+                }
             }
         }
     }
 
-    private func fetchTrack() -> Track? {
-        let apps = [("Spotify", "com.spotify.client"), ("Music", "com.apple.Music")]
-        var candidates: [(track: Track, artworkURL: String)] = []
-        for (name, bid) in apps where !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
-            let script: String
-            if name == "Spotify" {
-                script = """
-                tell application "Spotify"
-                set t to current track
-                set d to (ASCII character 31)
-                set albumName to ""
-                try
-                    set albumName to album of t as text
-                end try
-                set trackIdentifier to ""
-                try
-                    set trackIdentifier to id of t as text
-                end try
-                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t / 1000) as integer) & d & (artwork url of t) & d & trackIdentifier & d & albumName
-                end tell
-                """
-            } else {
-                script = """
-                tell application "Music"
-                set t to current track
-                set d to (ASCII character 31)
-                set albumName to ""
-                try
-                    set albumName to album of t as text
-                end try
-                set trackIdentifier to ""
-                try
-                    set trackIdentifier to persistent ID of t as text
-                end try
-                return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t) as integer) & d & "" & d & trackIdentifier & d & albumName
-                end tell
-                """
-            }
-            var err: NSDictionary?
-            guard let out = NSAppleScript(source: script)?.executeAndReturnError(&err).stringValue else { continue }
-            let p = out.components(separatedBy: "\u{1F}")
-            guard p.count >= 5 else { continue }
-            var t = Track(app: name, title: p[0], artist: p[1], playing: p[2] == "playing",
-                          pos: (Double(p[3]) ?? 0) / 100, dur: Double(p[4]) ?? 0, key: "\(name)|\(p[0])|\(p[1])")
-            if p.count > 6 { t.resumeID = p[6] }
-            if p.count > 7 { t.album = p[7] }
-            t.key += "|\(t.album)|\(Int(t.dur))"
-            candidates.append((t, p.count > 5 ? p[5] : ""))
+    private func fetchTrack(webApp: NSRunningApplication?, preferred: MusicPlayer,
+                            current: MusicPlayer?, previousKey: String,
+                            checkingJump: Bool) -> Track? {
+        if checkingJump, current == .youtube, let web = youtube.track(in: webApp) {
+            if web.key == previousKey { return web }
         }
-        // Live playback wins. Prefer the default when both apps are paused.
-        guard let selected = candidates.first(where: { $0.track.playing && $0.track.key == lastKey })
-                ?? candidates.first(where: { $0.track.playing })
-                ?? candidates.first(where: { $0.track.app == MusicPlayer.preferred.rawValue })
-                ?? candidates.first(where: { $0.track.key == lastKey })
-                ?? candidates.first else {
-            lastKey = ""
-            return nil
-        }
-        var t = selected.track
-        if t.key != lastKey {
-            lastKey = t.key
+        guard var t = Track.select(preferred: preferred, current: current, read: { player in
+            if player == .youtube { return self.youtube.track(in: webApp) }
+            return self.nativeTrack(player)
+        }) else { return nil }
+        if t.key != previousKey {
             if t.app == "Music" {
                 let script = """
                 with timeout of 2 seconds
@@ -590,15 +769,76 @@ final class Model: ObservableObject {
                 }
             }
             t.artFetched = true
-            t.art = t.app == "Spotify" ? urlArt(selected.artworkURL) : musicArt()
+            switch MusicPlayer(rawValue: t.app) {
+            case .spotify: break
+            case .music: t.art = musicArt()
+            case .youtube: t.art = webApp?.icon
+            case nil: break
+            }
             if let art = t.art { t.palette = .sample(art) }
         }
         return t
     }
 
-    private func urlArt(_ s: String) -> NSImage? {
-        guard let u = URL(string: s), let data = try? Data(contentsOf: u) else { return nil }
-        return NSImage(data: data)
+    private func nativeTrack(_ player: MusicPlayer) -> Track? {
+        let name = player.rawValue
+        guard let process = NSRunningApplication.runningApplications(withBundleIdentifier: player.bundleID)
+            .first(where: { !$0.isTerminated }) else { return nil }
+        if UserDefaults.standard.string(forKey: "completedInstallGuide") != nil {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let cached = automationChecks[player], cached.pid == process.processIdentifier, cached.until > now {
+                guard cached.allowed else { return nil }
+            } else {
+                let allowed = MusicAuthorization.check(player, prompt: false) == .granted
+                automationChecks[player] = (process.processIdentifier, now + (allowed ? 30 : 2), allowed)
+                guard allowed else { return nil }
+            }
+        }
+        let script: String
+        if name == "Spotify" {
+            script = """
+            tell application "Spotify"
+            set t to current track
+            set d to (ASCII character 31)
+            set albumName to ""
+            try
+                set albumName to album of t as text
+            end try
+            set trackIdentifier to ""
+            try
+                set trackIdentifier to id of t as text
+            end try
+            return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t / 1000) as integer) & d & (artwork url of t) & d & trackIdentifier & d & albumName
+            end tell
+            """
+        } else {
+            script = """
+            tell application "Music"
+            set t to current track
+            set d to (ASCII character 31)
+            set albumName to ""
+            try
+                set albumName to album of t as text
+            end try
+            set trackIdentifier to ""
+            try
+                set trackIdentifier to persistent ID of t as text
+            end try
+            return (name of t) & d & (artist of t) & d & (player state as string) & d & ((player position * 100) as integer) & d & ((duration of t) as integer) & d & "" & d & trackIdentifier & d & albumName
+            end tell
+            """
+        }
+        var err: NSDictionary?
+        guard let out = NSAppleScript(source: "with timeout of 1 second\n\(script)\nend timeout")?.executeAndReturnError(&err).stringValue else { return nil }
+        let p = out.components(separatedBy: "\u{1F}")
+        guard p.count >= 5 else { return nil }
+        var t = Track(app: name, title: p[0], artist: p[1], playing: p[2] == "playing",
+                      pos: (Double(p[3]) ?? 0) / 100, dur: Double(p[4]) ?? 0, key: "\(name)|\(p[0])|\(p[1])")
+        if p.count > 6 { t.resumeID = p[6] }
+        if p.count > 7 { t.album = p[7] }
+        t.key += "|\(t.album)|\(Int(t.dur))"
+        if p.count > 5 { t.artworkURL = p[5] }
+        return t
     }
 
     private func musicArt() -> NSImage? {
@@ -611,10 +851,17 @@ final class Model: ObservableObject {
 
     #if ISLAND_CHECKS
     init(forLyricsCheck: Void) {}
+    init(coverLoader: @escaping (YouTubeCover) async throws -> NSImage) { loadCover = coverLoader }
     func applyForLyricsCheck(_ track: Track?) { apply(track) }
     #endif
 
     private func apply(_ t: Track?) {
+        if t?.app != MusicPlayer.youtube.rawValue { resetYouTubeCover() }
+        if t?.key != lyricsKey {
+            if pendingPosition != nil { endYouTubeSeek() }
+            spotifyCoverTask?.cancel()
+            spotifyCoverTask = nil
+        }
         guard let t = t else {
             clock.stop()
             title = ""; artist = ""; playing = false; pos = 0; dur = 0; art = nil; activeApp = ""
@@ -628,7 +875,9 @@ final class Model: ObservableObject {
         pos = t.pos; dur = t.dur; activeApp = t.app
         posStamp = t.sampledAt
         clock.sync(remaining: dur - pos, at: posStamp, playing: playing, force: t.key != lyricsKey)
-        if t.key != lyricsKey {
+        let newTrack = t.key != lyricsKey
+        if newTrack {
+            youtubeCalibration = nil
             lyricsKey = t.key
             lyricsTask?.cancel()
             let timed = t.musicLyrics.isEmpty ? [] : Model.parseLRC(t.musicLyrics, duration: t.dur)
@@ -642,9 +891,90 @@ final class Model: ObservableObject {
                 fetchLyrics(title: t.title, artist: t.artist, album: t.album, dur: t.dur, key: t.key)
             }
         }
-        if t.artFetched {
+        if t.app == MusicPlayer.youtube.rawValue {
+            updateYouTubeCover(t, newTrack: newTrack)
+        } else if t.artFetched {
             art = t.art
             palette = t.palette
+            if t.app == MusicPlayer.spotify.rawValue { loadSpotifyCover(t.artworkURL, key: t.key) }
+        }
+    }
+
+    // Artwork must never block a transport command or a change of source.
+    private func loadSpotifyCover(_ address: String, key: String) {
+        guard let url = URL(string: address), url.scheme == "https" else { return }
+        spotifyCoverTask = Task { @MainActor [weak self] in
+            let request = URLRequest(url: url, timeoutInterval: 8)
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  !Task.isCancelled, let self, self.lyricsKey == key,
+                  let image = NSImage(data: data) else { return }
+            self.art = image
+            self.palette = .sample(image)
+        }
+    }
+
+    private func resetYouTubeCover() {
+        coverTask?.cancel()
+        coverTask = nil
+        coverTimeout?.cancel()
+        coverTimeout = nil
+        coverSource = nil
+        coverRetry = nil
+    }
+
+    private func updateYouTubeCover(_ track: Track, newTrack: Bool) {
+        guard let source = track.youtubeCover else {
+            if newTrack {
+                resetYouTubeCover()
+                art = track.art ?? youtubeApp?.icon
+                palette = art.map(AlbumPalette.sample) ?? .graphite
+                youtubeLog.notice("Artwork: no album or video link")
+            }
+            return
+        }
+        if source == coverSource {
+            guard let retry = coverRetry, ProcessInfo.processInfo.systemUptime >= retry else { return }
+        }
+        let replacingCover = coverSource != nil
+        resetYouTubeCover()
+        coverSource = source
+        if let cached = YouTubeCoverLoader.shared.cached(source) {
+            art = cached
+            palette = .sample(cached)
+            return
+        }
+        // Use the app icon only on first load. Keep the thumbnail in place
+        // across skips so the existing cover transition can crossfade once.
+        let fallback = track.art ?? youtubeApp?.icon
+        if art == nil || !replacingCover {
+            art = fallback
+            palette = fallback.map(AlbumPalette.sample) ?? .graphite
+        } else {
+            // Don't leave the old song's art on screen through a network stall.
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.coverSource == source else { return }
+                self.art = fallback
+                self.palette = fallback.map(AlbumPalette.sample) ?? .graphite
+            }
+            coverTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: timeout)
+        }
+        coverTask = Task { @MainActor [weak self, loadCover] in
+            let loaded = try? await loadCover(source)
+            guard !Task.isCancelled, let self, self.coverSource == source,
+                  self.activeApp == MusicPlayer.youtube.rawValue else { return }
+            self.coverTask = nil
+            self.coverTimeout?.cancel()
+            self.coverTimeout = nil
+            self.art = loaded ?? fallback
+            self.palette = self.art.map(AlbumPalette.sample) ?? .graphite
+            if loaded != nil {
+                self.youtubeLog.notice("Artwork: loaded")
+            } else {
+                self.coverRetry = ProcessInfo.processInfo.systemUptime + 30
+                self.youtubeLog.notice("Artwork: unavailable")
+            }
         }
     }
 
@@ -900,11 +1230,23 @@ final class Model: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        guard dur > 0, !activeApp.isEmpty else { return }
+        guard seconds.isFinite, dur > 0, !activeApp.isEmpty else { return }
         let target = max(0, min(seconds, dur))
         let app = activeApp
         take = nil
+        // Repeated taps on the same line shouldn't restart the timeout or
+        // keep moving playback back while the web player is catching up.
+        if app == MusicPlayer.youtube.rawValue, let pending = pendingPosition,
+           pending.key == lyricsKey, pending.target == target,
+           pending.age(at: ProcessInfo.processInfo.systemUptime) < YouTubeSeek.loadLimit { return }
         seekGeneration += 1
+        if app == MusicPlayer.youtube.rawValue {
+            youtubeSkip = nil
+            youtubeAnchor = nil
+            pendingPosition = .init(key: lyricsKey, target: target, startedAt: ProcessInfo.processInfo.systemUptime)
+            startYouTubeSeek(target, useTimeline: false)
+            return
+        }
         pos = target
         posStamp = Date()
         clock.sync(remaining: dur - target, at: posStamp, playing: playing, force: true)
@@ -940,8 +1282,28 @@ final class Model: ObservableObject {
     private func resumeDefault() {
         guard !startingPlayer else { return }
         let player = defaultPlayer
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: player.bundleID) else {
+        guard let url = player.applicationURL else {
             NSSound.beep()
+            return
+        }
+        if player == .youtube {
+            if let app = YouTubeMusicApp.running {
+                youtubeApp = app
+                sendYouTubeCommand("play")
+                return
+            }
+            startingPlayer = true
+            NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] app, error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.startingPlayer = false
+                    self.refreshMusicAppState()
+                    guard error == nil, app != nil else { return }
+                    // Let the web app restore its own player. Never queue a
+                    // delayed Play that could fire after a user pauses it.
+                    if !self.youtubeNeedsAccess { self.sendYouTubeCommand("play") }
+                }
+            }
             return
         }
         startingPlayer = true
@@ -969,7 +1331,105 @@ final class Model: ObservableObject {
         }
     }
 
+    private func endYouTubeSeek() {
+        youtubeSeekWork?.cancel()
+        youtubeSeekWork = nil
+        youtubeSeek = nil
+        if pendingPosition != nil { pendingPosition = nil }
+    }
+
+    private func startYouTubeSeek(_ seconds: Double, useTimeline: Bool, correction: Double? = nil,
+                                  retry: Bool = false, waitingForBar: Bool = false) {
+        // Drop superseded clicks still queued behind a slow player read.
+        youtubeSeekWork?.cancel()
+        youtubeSeekWork = nil
+        youtubeSeek = nil
+        guard let pending = pendingPosition, pending.key == lyricsKey,
+              pending.age(at: ProcessInfo.processInfo.systemUptime) < YouTubeSeek.loadLimit,
+              AXIsProcessTrusted() else {
+            endYouTubeSeek()
+            return
+        }
+        let app = youtubeApp
+        let key = lyricsKey
+        let lineEnd = lyrics.firstIndex(where: { $0.time == seconds }).map { index in
+            index + 1 < lyrics.count ? lyrics[index + 1].time : dur
+        }
+        let estimate = correction ?? youtubeCalibration?.adjustment(for: seconds, key: key) ?? 0
+        let adjustment = seconds + estimate < dur && seconds + estimate > 0 ? estimate : 0
+        let ticket = seekGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let delivery = self.youtube.seek(to: seconds + adjustment, key: key, in: app,
+                                             useTimeline: useTimeline || adjustment != 0,
+                                             alternate: retry || correction != nil)
+            DispatchQueue.main.async {
+                guard ticket == self.seekGeneration, key == self.lyricsKey,
+                      self.pendingPosition?.startedAt == pending.startedAt,
+                      app?.processIdentifier == self.youtubeApp?.processIdentifier else { return }
+                self.youtubeSeekWork = nil
+                switch delivery {
+                case .timeline, .slider:
+                    self.youtubeLog.notice("Seek: \(delivery.status, privacy: .public)")
+                    self.youtubeSeek = YouTubeSeek(key: key, target: seconds, delivery: delivery,
+                                                  sentAt: ProcessInfo.processInfo.systemUptime,
+                                                  adjustment: adjustment, corrected: correction != nil,
+                                                  lineEnd: lineEnd, retried: retry)
+                case .loading where correction == nil:
+                    // A web app can briefly lose the entire toolbar. Every attempt
+                    // revalidates the player, song, window and hit before clicking.
+                    self.startYouTubeSeek(seconds, useTimeline: true, retry: true, waitingForBar: true)
+                    return
+                case .blocked, .noTimeline, .noBounds, .loading:
+                    if correction != nil {
+                        self.youtubeCalibration = nil
+                        self.youtubeLog.notice("Seek: kept first jump")
+                        self.confirmedYouTubeSeek &+= 1
+                    } else if !retry {
+                        self.youtubeLog.notice("Seek: rechecking timeline")
+                        self.startYouTubeSeek(seconds, useTimeline: true, retry: true)
+                        return
+                    } else { self.youtubeLog.notice("Seek: \(delivery.status, privacy: .public)") }
+                    self.endYouTubeSeek()
+                default:
+                    self.youtubeLog.notice("Seek: \(delivery.status, privacy: .public)")
+                    self.endYouTubeSeek()
+                }
+                self.scheduleYouTubeRefresh(after: 0.025)
+            }
+        }
+        youtubeSeekWork = work
+        if retry { queue.asyncAfter(deadline: .now() + (waitingForBar ? 0.25 : 0.095), execute: work) }
+        else { queue.async(execute: work) }
+    }
+
+    private func sendYouTubeCommand(_ command: String) {
+        let app = youtubeApp
+        let from = lyricsKey
+        seekGeneration += 1
+        endYouTubeSeek()
+        guard AXIsProcessTrusted() else {
+            DispatchQueue.main.async { YouTubeMusicApp.requestAccess() }
+            return
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let sent = self.youtube.send(command, in: app)
+            DispatchQueue.main.async {
+                guard app?.processIdentifier == self.youtubeApp?.processIdentifier else { return }
+                if sent, command == "next track" || command == "previous track" {
+                    self.youtubeSkip = (from, ProcessInfo.processInfo.systemUptime + 3.5)
+                }
+                self.scheduleYouTubeRefresh(after: 0.08)
+            }
+        }
+    }
+
     func control(_ cmd: String) {
+        if activeApp == MusicPlayer.youtube.rawValue, musicAppOpen {
+            sendYouTubeCommand(cmd)
+            return
+        }
         if cmd == "playpause" {
             guard !startingPlayer else { return }
             if activeApp.isEmpty || !musicAppOpen || (!playing && pos == 0 && activeApp == defaultPlayer.rawValue) {
@@ -977,7 +1437,7 @@ final class Model: ObservableObject {
                 return
             }
         }
-        guard !activeApp.isEmpty else { return }
+        guard !activeApp.isEmpty, activeApp != MusicPlayer.youtube.rawValue else { return }
         let app = activeApp
         queue.async {
             var err: NSDictionary?
@@ -1025,7 +1485,7 @@ struct SeekBar: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
-                                paused: !model.playing && model.scrubProgress == nil)) { timeline in
+                                paused: !model.playing && model.scrubProgress == nil && model.pendingPosition == nil)) { timeline in
             GeometryReader { geo in
                 let actual = model.dur > 0 ? model.livePos(at: timeline.date) / model.dur : 0
                 let fraction = CGFloat(max(0, min(1, model.scrubProgress ?? actual)))
@@ -1042,6 +1502,22 @@ struct SeekBar: View {
                         .fill(LinearGradient(colors: [accent, .white], startPoint: .leading, endPoint: .trailing))
                         .frame(width: geo.size.width * fraction, height: height)
                         .shadow(color: accent.opacity(0.26), radius: 2)
+                    // A delayed, noninteractive ring marks the requested time.
+                    // Keep the real playhead and the current lyrics in sync.
+                    if let pending = model.pendingPosition, model.scrubProgress == nil, model.dur > 0 {
+                        let age = pending.age(at: ProcessInfo.processInfo.systemUptime)
+                        let x = geo.size.width * CGFloat(pending.target / model.dur)
+                        let diameter = knob + 3
+                        Circle()
+                            .trim(from: 0, to: reduceMotion ? 1 : 0.72)
+                            .stroke(.white.opacity(0.83), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                            .frame(width: diameter, height: diameter)
+                            .rotationEffect(.degrees(reduceMotion ? 0 : age * 315))
+                            .offset(x: max(0, min(geo.size.width - diameter, x - diameter / 2)))
+                            .opacity(min(1, max(0, (age - 0.32) / 0.12)))
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                     Circle()
                         .fill(LinearGradient(colors: [.white, .white, accent], startPoint: .top, endPoint: .bottom))
                         .frame(width: knob, height: knob)
@@ -1275,6 +1751,10 @@ private struct LyricScroller: View {
         .onChange(of: active) { _, index in
             if full, let take = m.take, take.index != index { m.cancelTaps() }
         }
+        .onChange(of: m.confirmedYouTubeSeek) { _, _ in
+            active = m.lineIndex(at: .now)
+            mode = .following
+        }
         .onChange(of: m.take?.index) { _, index in
             if full && index != nil { mode = .following }
         }
@@ -1292,7 +1772,7 @@ private struct LyricScroller: View {
         let unsung = contrast == .increased ? 0.63 : full ? 0.56 : 0.46
         return Button {
             m.seek(to: lyric.time)
-            mode = .following
+            if m.activeApp != MusicPlayer.youtube.rawValue { mode = .following }
         } label: {
             Group {
                 if let take = m.take, take.index == i {
@@ -1607,65 +2087,6 @@ final class IslandSoundPanel: ObservableObject {
     }
 }
 
-// The system's selected Bluetooth audio output is a reliable, public indication
-// of a connected headset. IOPS may expose a matching accessory battery, but
-// many Bluetooth devices (including some AirPods) do not publish one there.
-final class HeadphoneMonitor: ObservableObject {
-    @Published private(set) var name: String?
-    @Published private(set) var battery: Int?
-    private var timer: Timer?
-
-    init() {
-        refresh()
-        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in self?.refresh() }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-    }
-
-    private func refresh() {
-        var device = AudioDeviceID(kAudioObjectUnknown)
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-                                                  mScope: kAudioObjectPropertyScopeGlobal,
-                                                  mElement: kAudioObjectPropertyElementMain)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
-              device != kAudioObjectUnknown else { name = nil; battery = nil; return }
-
-        address.mSelector = kAudioDevicePropertyTransportType
-        var transport: UInt32 = 0
-        size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport) == noErr,
-              transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else {
-            name = nil; battery = nil; return
-        }
-        address.mSelector = kAudioObjectPropertyName
-        var outputName: Unmanaged<CFString>?
-        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &outputName) == noErr,
-              let outputName = outputName else {
-            name = nil; battery = nil; return
-        }
-        let selected = outputName.takeRetainedValue() as String
-        name = selected
-        battery = matchingBattery(for: selected)
-    }
-
-    private func matchingBattery(for name: String) -> Int? {
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
-        for source in sources {
-            guard let properties = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
-                  let sourceName = properties[kIOPSNameKey] as? String,
-                  sourceName.caseInsensitiveCompare(name) == .orderedSame,
-                  let current = properties[kIOPSCurrentCapacityKey] as? Int,
-                  let maximum = properties[kIOPSMaxCapacityKey] as? Int,
-                  maximum > 0, current >= 0, current <= maximum else { continue }
-            return Int((Double(current) / Double(maximum) * 100).rounded())
-        }
-        return nil
-    }
-}
-
 final class IslandShelfPanel: ObservableObject {
     @Published var hoverOpen = false
     @Published var iconHovered = false
@@ -1786,10 +2207,16 @@ struct BeatLevels {
     // supplying audio buffers. Each 10 ms window multiplies impact by 0.94.
     static let release = 0.94
 
-    // Soften strong kicks more than quiet ones without delaying the animation.
+    // Leave room between faint taps and accents while keeping the glass subtle.
     var forGlass: Self {
-        Self(impact: impact * (0.56 - 0.14 * impact),
+        Self(impact: impact * (0.31 + 0.17 * impact),
              glow: glow * 0.60, detail: detail * 0.56)
+    }
+
+    // Keep accents softer across an entire display than inside the notch.
+    var forFullScreen: Self {
+        let glass = forGlass
+        return Self(impact: glass.impact * 0.61, glow: glass.glow * 0.72, detail: glass.detail * 0.65)
     }
 
     func fading(after seconds: TimeInterval) -> Self {
@@ -1814,6 +2241,8 @@ struct BeatDetector {
     private var frames = 0
     private var baseline = 0.0
     private var recentPeak = 0.0
+    private var accentPeak = 0.0
+    private var attackFloor = 0.0
     private var sinceBeat = 20
     private var pending = 0
     private var levels = BeatLevels()
@@ -1870,22 +2299,30 @@ struct BeatDetector {
         detailPower = 0
         power = 0
 
-        // Compare each attack with its local bass level. The falling peak
-        // keeps individual cycles of a held low note from retriggering.
+        // A fast floor follows the gaps between hits. A much slower peak
+        // remembers the loud accents for the next several beats.
         sinceBeat += 1
-        let hit = sinceBeat >= 16 && energy > max(0.0009, baseline * 1.18)
-            && energy > recentPeak * 1.07 && energy > volume * 0.16
-        if hit { sinceBeat = 0 }
-        levels.impact *= BeatLevels.release
-        // Follow the first 50 ms of a kick to its peak. Its first buffer
-        // can contain only a small fraction of its eventual energy.
-        if sinceBeat < 5 && energy > baseline {
-            let strength = (energy - baseline) / max(0.0028, baseline * 0.85)
-            levels.impact = max(levels.impact, min(1, sqrt(strength)))
+        accentPeak *= 0.996
+        let hit = sinceBeat >= 13 && energy > max(0.0009, baseline * 1.19)
+            && energy > recentPeak * 1.08 && energy > volume * 0.16
+        if hit {
+            sinceBeat = 0
+            attackFloor = baseline
         }
-        recentPeak = max(energy, recentPeak * 0.965)
-        baseline += (energy - baseline) * 0.035
-        let target = volume / (volume + 0.025)
+        levels.impact *= BeatLevels.release
+        // Measure the first 50 ms against the level just before the attack.
+        // The fixed knee keeps a lone quiet note from normalizing to a full
+        // pulse. The rolling reference adapts to the mix without hard clipping.
+        if sinceBeat < 5 {
+            let attack = max(0, energy - attackFloor)
+            accentPeak = max(accentPeak, attack)
+            let reference = 0.065 + 0.94 * accentPeak + 0.26 * attackFloor
+            let strength = pow(min(1, attack / reference), 0.70)
+            levels.impact = max(levels.impact, strength)
+        }
+        recentPeak = max(energy, recentPeak * 0.90)
+        baseline += (energy - baseline) * (energy > baseline ? 0.08 : 0.16)
+        let target = volume / (volume + 0.055)
         levels.glow += (target - levels.glow) * (target > levels.glow ? 0.16 : 0.035)
         let detail = min(1, 3.2 * brightness / max(0.016, volume))
         levels.detail += (detail - levels.detail) * (detail > levels.detail ? 0.35 : 0.11)
@@ -1893,46 +2330,189 @@ struct BeatDetector {
     }
 }
 
-// A private, unmuted process tap is active only while the music glass is visible.
-private final class BeatMeter: ObservableObject {
-    // TimelineView samples once per frame, even if two audio updates arrived.
-    private var latest = BeatLevels()
-    private var sampledAt = Date.distantPast
-    func levels(at date: Date) -> BeatLevels {
-        latest.fading(after: date.timeIntervalSince(sampledAt))
-    }
-    private var tap = AudioObjectID(kAudioObjectUnknown)
-    private var device = AudioObjectID(kAudioObjectUnknown)
-    private var ioProc: AudioDeviceIOProcID?
-    private var generation = 0
-    private var currentBundle = ""
-    private let queue = DispatchQueue(label: "notchisland.beat-audio", qos: .userInteractive)
+// Web apps can render sound in a separate WebKit GPU process. A tap on
+// com.apple.WebKit.GPU would include unrelated apps, so select only matching
+// Core Audio process objects and never subscribe to that shared bundle.
+struct BeatRoute: Equatable {
+    let player: MusicPlayer
+    let bundle: String
+    let owner: pid_t
+    let objects: [AudioObjectID]
 
-    func configure(enabled: Bool, bundleID: String) {
-        guard enabled, !bundleID.isEmpty else { stop(); return }
-        guard currentBundle != bundleID else { return }
-        stop()
-        currentBundle = bundleID
-        if #available(macOS 14.2, *) { start(bundleID: bundleID) }
+    struct Process {
+        let object: AudioObjectID
+        let pid: pid_t
+        let bundle: String
+        let label: String
     }
 
-    @available(macOS 14.2, *)
-    private func start(bundleID: String) {
-        var process = AudioObjectID(kAudioObjectUnknown)
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
-            var pid = app.processIdentifier
-            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            var size = UInt32(MemoryLayout<AudioObjectID>.size)
-            _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &process)
+    static func webObjects(owner: pid_t, bundle: String, name: String, unique: Bool,
+                           processes: [Process]) -> [AudioObjectID] {
+        guard owner > 0, bundle.hasPrefix("com.apple.Safari.WebApp.") else { return [] }
+        let host = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = processes.filter { process in
+            guard process.object != kAudioObjectUnknown, process.pid > 0 else { return false }
+            if process.pid == owner { return true }
+            if process.bundle == bundle { return true }
+            guard unique, !host.isEmpty, process.bundle == "com.apple.WebKit.GPU" else { return false }
+            return process.label == host + " Graphics and Media"
+                || process.label == host + " Graphics & Media"
         }
+        return Array(Set(selected.map(\.object))).sorted()
+    }
+
+    static func resolve(_ player: MusicPlayer) -> Self? {
+        let app: NSRunningApplication?
+        if player == .youtube { app = YouTubeMusicApp.running }
+        else { app = NSRunningApplication.runningApplications(withBundleIdentifier: player.bundleID).first }
+        guard let app, !app.isTerminated, let bundle = app.bundleIdentifier else { return nil }
+        var pid = app.processIdentifier
         var processes: [AudioObjectID] = []
-        if process != kAudioObjectUnknown { processes = [process] }
-        if #unavailable(macOS 26.0) { guard !processes.isEmpty else { return } }
-        let description = CATapDescription(stereoMixdownOfProcesses: processes)
-        if #available(macOS 26.0, *) { description.bundleIDs = [bundleID] }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        if player == .youtube {
+            let name = app.localizedName ?? ""
+            let unique = !NSWorkspace.shared.runningApplications.contains {
+                !$0.isTerminated && $0.processIdentifier != pid && $0.localizedName == name
+            }
+            var list = address(kAudioHardwarePropertyProcessObjectList)
+            var size: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(system, &list, 0, nil, &size) == noErr,
+                  size > 0, size % 4 == 0 else { return nil }
+            var ids = [AudioObjectID](repeating: 0, count: Int(size) / 4)
+            guard AudioObjectGetPropertyData(system, &list, 0, nil, &size, &ids) == noErr else { return nil }
+            let candidates = ids.prefix(Int(size) / 4).compactMap { id -> Process? in
+                var key = address(kAudioProcessPropertyPID)
+                var count = UInt32(MemoryLayout<pid_t>.size)
+                var processPID: pid_t = 0
+                guard AudioObjectGetPropertyData(id, &key, 0, nil, &count, &processPID) == noErr,
+                      processPID > 0 else { return nil }
+                if processPID == pid { return Process(object: id, pid: pid, bundle: bundle, label: "") }
+                key = address(kAudioProcessPropertyBundleID)
+                var value: Unmanaged<CFString>?
+                count = UInt32(MemoryLayout.size(ofValue: value))
+                guard AudioObjectGetPropertyData(id, &key, 0, nil, &count, &value) == noErr,
+                      let value else { return nil }
+                let identifier = value.takeRetainedValue() as String
+                guard identifier == bundle || identifier == "com.apple.WebKit.GPU",
+                      let service = NSRunningApplication(processIdentifier: processPID),
+                      service.bundleIdentifier == identifier, !service.isTerminated else { return nil }
+                return Process(object: id, pid: processPID, bundle: identifier, label: service.localizedName ?? "")
+            }
+            processes = webObjects(owner: pid, bundle: bundle, name: name, unique: unique, processes: candidates)
+            guard !processes.isEmpty else { return nil }
+        } else {
+            var process = AudioObjectID(kAudioObjectUnknown)
+            var key = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+            var size = UInt32(MemoryLayout<AudioObjectID>.size)
+            if AudioObjectGetPropertyData(system, &key, UInt32(MemoryLayout<pid_t>.size),
+                                          &pid, &size, &process) == noErr, process != kAudioObjectUnknown {
+                processes = [process]
+            }
+            if #unavailable(macOS 26.0) { guard !processes.isEmpty else { return nil } }
+        }
+        return Self(player: player, bundle: bundle, owner: pid, objects: processes)
+    }
+
+    // Check output activity before creating a tap. During setup several players
+    // can be running but only one may be producing music.
+    var hasOutput: Bool {
+        objects.contains { object in
+            var key = Self.address(kAudioProcessPropertyIsRunningOutput)
+            var active: UInt32 = 0
+            var size = UInt32(MemoryLayout.size(ofValue: active))
+            return AudioObjectGetPropertyData(object, &key, 0, nil, &size, &active) == noErr && active != 0
+        }
+    }
+
+    private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    func tapDescription() -> CATapDescription {
+        let description = CATapDescription(stereoMixdownOfProcesses: objects)
+        if #available(macOS 26.0, *) {
+            if player == .youtube { description.isProcessRestoreEnabled = false }
+            else { description.bundleIDs = [bundle] }
+        }
         description.uuid = UUID()
         description.isPrivate = true
         description.muteBehavior = .unmuted
+        return description
+    }
+}
+
+// The main thread only samples the latest levels and requests route changes.
+// Core Audio allocation and teardown can stall for multiple animation frames.
+final class BeatMeter {
+    private let engine = BeatEngine()
+    private var player: MusicPlayer?
+    private var generation = 0
+    private var latest = BeatLevels()
+    private var sampledAt = Date.distantPast
+    func levels(at date: Date) -> BeatLevels { latest.fading(after: date.timeIntervalSince(sampledAt)) }
+
+    func configure(_ next: MusicPlayer?) {
+        guard player != next else { return }
+        player = next
+        generation &+= 1
+        let token = generation
+        latest = BeatLevels()
+        engine.select(next) { [weak self] levels in
+            guard let self, self.generation == token else { return }
+            self.latest = levels
+            self.sampledAt = Date()
+        }
+    }
+    deinit { engine.select(nil, deliver: nil) }
+}
+
+private final class BeatEngine {
+    private let control = DispatchQueue(label: "notchisland.beat-setup", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "notchisland.beat-audio", qos: .userInteractive)
+    private var timer: DispatchSourceTimer?
+    private var route: BeatRoute?
+    private var tap = AudioObjectID(kAudioObjectUnknown)
+    private var device = AudioObjectID(kAudioObjectUnknown)
+    private var ioProc: AudioDeviceIOProcID?
+    private let log = Logger(subsystem: "com.local.notchisland", category: "Beat")
+    private var attempts = 0
+
+    func select(_ player: MusicPlayer?, deliver: ((BeatLevels) -> Void)?) {
+        control.async { [self] in
+            timer?.cancel()
+            timer = nil
+            stop()
+            route = nil
+            attempts = 0
+            guard let player, let deliver else { return }
+            refresh(player, deliver: deliver)
+            let poll = DispatchSource.makeTimerSource(queue: control)
+            poll.schedule(deadline: .now() + 0.8, repeating: 2.0, leeway: .milliseconds(200))
+            poll.setEventHandler { [weak self] in self?.refresh(player, deliver: deliver) }
+            timer = poll
+            poll.resume()
+        }
+    }
+
+    private func refresh(_ player: MusicPlayer, deliver: @escaping (BeatLevels) -> Void) {
+        let next = BeatRoute.resolve(player)
+        if next != route {
+            stop()
+            attempts = 0
+            route = next
+        }
+        guard let next, ioProc == nil, attempts < 3 else { return }
+        attempts += 1
+        start(next, deliver: deliver)
+        if ioProc == nil { log.notice("Audio tap unavailable") }
+        else if player == .youtube { log.notice("Web audio tap ready") }
+        else { log.notice("Audio tap ready") }
+    }
+
+    private func start(_ route: BeatRoute, deliver: @escaping (BeatLevels) -> Void) {
+        let description = route.tapDescription()
+
         guard AudioHardwareCreateProcessTap(description, &tap) == noErr else { stop(); return }
         var format = AudioStreamBasicDescription()
         var address = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -1948,22 +2528,26 @@ private final class BeatMeter: ObservableObject {
             kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]]
         ]
         guard AudioHardwareCreateAggregateDevice(config as CFDictionary, &device) == noErr else { stop(); return }
-        let token = generation
         let rate = format.mSampleRate
         var detector = BeatDetector()
-        guard AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, queue, { [weak self] _, input, _, _, _ in
+        var reportedSignal = false
+        let isWebPlayer = route.player == .youtube
+        let log = self.log
+        guard AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, queue, { _, input, _, _, _ in
             guard let value = detector.consume(input, rate: rate) else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.generation == token else { return }
-                self.latest = value
-                self.sampledAt = Date()
+            let started = !reportedSignal && value.glow > 0.002
+            if started { reportedSignal = true }
+            DispatchQueue.main.async {
+                if started {
+                    if isWebPlayer { log.notice("Web audio levels active") }
+                    else { log.notice("Audio levels active") }
+                }
+                deliver(value)
             }
         }) == noErr, let proc = ioProc, AudioDeviceStart(device, proc) == noErr else { stop(); return }
     }
 
-    func stop() {
-        generation += 1
-        currentBundle = ""
+    private func stop() {
         if device != kAudioObjectUnknown, let proc = ioProc {
             AudioDeviceStop(device, proc)
             AudioDeviceDestroyIOProcID(device, proc)
@@ -1975,9 +2559,7 @@ private final class BeatMeter: ObservableObject {
         }
         device = AudioObjectID(kAudioObjectUnknown)
         tap = AudioObjectID(kAudioObjectUnknown)
-        latest = BeatLevels()
     }
-    deinit { stop() }
 }
 
 
@@ -1986,21 +2568,18 @@ private struct BeatAlbumGlass: View {
     let shape: UnevenRoundedRectangle
     let showWave: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @StateObject private var meter = BeatMeter()
-    private var enabled: Bool { m.playing && m.musicAppOpen && m.page == .home && !reduceMotion }
-    private var bundle: String { MusicPlayer(rawValue: m.activeApp)?.bundleID ?? "" }
+    private var enabled: Bool { m.playing && m.showsNowPlaying && m.page == .home && !reduceMotion }
     var body: some View {
         let frameRate = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30.0 : 60.0
         TimelineView(.animation(minimumInterval: 1.0 / frameRate, paused: !enabled)) { tl in
-            AlbumGlass(shape: shape, palette: m.musicAppOpen ? m.palette : .graphite,
+            AlbumGlass(shape: shape, palette: m.showsNowPlaying ? m.palette : .graphite,
                        showWave: showWave && !reduceMotion,
                        motionTime: enabled ? m.livePos(at: tl.date) : 0,
-                       levels: enabled ? meter.levels(at: tl.date).forGlass : BeatLevels())
+                       levels: enabled ? m.beatMeter.levels(at: tl.date).forGlass : BeatLevels())
         }
-        .onAppear { meter.configure(enabled: enabled, bundleID: bundle) }
-        .onChange(of: enabled) { meter.configure(enabled: enabled, bundleID: bundle) }
-        .onChange(of: bundle) { meter.configure(enabled: enabled, bundleID: bundle) }
-        .onDisappear { meter.stop() }
+        // A palette change belongs to a new cover. Home navigation inherits
+        // the outer shell's timing, including when a track is still playing.
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.48), value: m.palette)
     }
 }
 
@@ -2009,13 +2588,14 @@ private struct AudioRibbon: View {
     let palette: AlbumPalette
     let levels: BeatLevels
     let time: Double
+    var amplitudeScale: CGFloat = 1
 
     var body: some View {
         Canvas { context, size in
             let impact = levels.impact
             let energy = levels.glow
             let detail = levels.detail
-            let amplitude = 4 * energy + 12 * impact
+            let amplitude = (4 * energy + 12 * impact) * amplitudeScale
             let phase = time * 2.65 + 0.38 * impact
             let center = size.height / 2
             let left = CGPoint(x: 0, y: center)
@@ -2124,7 +2704,7 @@ private struct AlbumGlass: View {
                     .padding(.horizontal, 56)
                     .frame(height: 64)
                     .opacity(contrast == .increased ? 0.08 : 0.19)
-                    .transition(.opacity)
+                    .transition(.opacity.animation(.easeOut(duration: 0.15)))
             }
             shape.fill(LinearGradient(colors: [
                 .black.opacity(0.61), .black.opacity(0.31), .black.opacity(0.20),
@@ -2138,8 +2718,6 @@ private struct AlbumGlass: View {
                 .clipped()
         }
         .environment(\.colorScheme, .dark)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.58), value: palette)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showWave)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -2196,10 +2774,34 @@ private struct CoverButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
+// The shell and its contents share one animation. A replacement face is
+// invisible until the shell is near its destination, even on a slow frame.
+struct IslandFaceReveal: AnimatableModifier {
+    var progress: Double
+    var threshold = 0.87
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+    var visibility: Double {
+        let t = min(1, max(0, (progress - threshold) / (1 - threshold)))
+        return t * t * (3 - 2 * t)
+    }
+    func body(content: Content) -> some View {
+        let amount = visibility
+        content
+            .opacity(amount)
+            .offset(y: -3 * (1 - amount))
+            .allowsHitTesting(amount >= 0.88)
+            .accessibilityHidden(amount < 0.88)
+    }
+}
+
 struct IslandView: View {
     @ObservedObject var m: Model
     @ObservedObject var study: IslandStudy
     @ObservedObject var activities: IslandActivities
+    let companions: CompanionCenter
     var g: Geo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var ns
@@ -2209,45 +2811,94 @@ struct IslandView: View {
     let camera: IslandCamera
     @StateObject private var headphones = HeadphoneMonitor()
 
-    @StateObject private var weather = IslandWeather()
+    @ObservedObject var weather: IslandWeather
     @StateObject private var files = IslandFiles()
     @StateObject private var chat = IslandChat()
+    @LyricState private var faceChange: UUID?
 
     private var shelfVisible: Bool { shelf.isVisible(in: m) && study.page == nil && m.page == .home }
     private var showWave: Bool {
-        m.page == .home && m.musicAppOpen && m.hasTrack && m.playing
+        m.page == .home && m.showsNowPlaying && m.hasTrack && m.playing
             && !shelfVisible && !timer.hovered && !timer.pinned
             && !sound.hovered && !sound.pinned
     }
-    private var wide: Bool { m.page != .home || m.musicAppOpen || study.page != nil }
+    private var wide: Bool { m.page != .home || m.showsNowPlaying || study.page != nil }
     private var activity: IslandActivity? {
-        guard m.page == .home, study.page == nil, preview == nil, !m.receivingFiles,
+        guard m.page == .home, study.page == nil, study.preview == nil, !m.receivingFiles,
               !shelfVisible, m.expanded || !m.hidesIndicators else { return nil }
         return activities.current
     }
     private var activityLayout: ActivityLayout? { activity.map { ActivityLayout($0, in: g) } }
-    private var expandedWidth: CGFloat { wide ? g.ow : g.idleWidth }
+    private var expandedWidth: CGFloat {
+        if let page = study.page, m.page == .home { return g.bookSize(page).width }
+        return wide ? g.ow : g.idleWidth
+    }
+    private var inlineHeight: CGFloat {
+        guard let answer = inlineAnswer else { return 0 }
+        return wide ? answer.playerHeight : answer.compactHeight
+    }
     private var expandedHeight: CGFloat {
         if m.page == .weather { return g.notchH + weather.contentHeight }
-        if m.page == .chat || m.page == .camera { return g.pageHeight }
+        if m.page == .chat || m.page == .camera || m.page == .clipboard { return g.pageHeight }
+        if let page = study.page { return g.bookSize(page).height }
         return (wide ? g.oh : g.idleHeight) + (shelfVisible ? g.shelfHeight : 0)
             + (activity == nil ? 0 : g.activityStrip)
+            + inlineHeight
     }
 
     private let openSpring = Animation.spring(response: 0.34, dampingFraction: 0.89)
     private let closeSpring = Animation.spring(response: 0.31, dampingFraction: 0.93)
+    private var faceTransition: AnyTransition {
+        guard !reduceMotion, faceChange == nil else { return .identity }
+        return .asymmetric(
+            insertion: .modifier(active: IslandFaceReveal(progress: 0), identity: IslandFaceReveal(progress: 1)),
+            removal: .modifier(active: IslandFaceReveal(progress: 0, threshold: 0.55),
+                               identity: IslandFaceReveal(progress: 1, threshold: 0.55)))
+    }
+    private var resizeAnimation: Animation? {
+        guard !reduceMotion, !m.receivingFiles else { return nil }
+        if m.expanded && m.page == .home && study.page == nil {
+            return .timingCurve(0.30, 0.72, 0.28, 1, duration: 0.205)
+        }
+        return openSpring
+    }
+
+    // Fade out the old controls, move the shell, then reveal the new ones.
+    // SwiftUI's completion belongs to the actual resize. It stays in step
+    // with missed frames and doesn't depend on the audio or lyric clocks.
+    private func switchFace(toPlayer: Bool) {
+        guard faceChange == nil, toPlayer != m.showsNowPlaying else { return }
+        let select = { if toPlayer { m.openNowPlaying() } else { m.showNormalNotch() } }
+        guard !reduceMotion, m.expanded, !m.receivingFiles else { select(); return }
+        let token = UUID()
+        withAnimation(.easeOut(duration: 0.05), completionCriteria: .logicallyComplete) {
+            faceChange = token
+        } completion: {
+            guard faceChange == token else { return }
+            withAnimation(resizeAnimation, completionCriteria: .logicallyComplete) {
+                select()
+            } completion: {
+                guard faceChange == token else { return }
+                withAnimation(.easeOut(duration: 0.11)) { faceChange = nil }
+            }
+        }
+    }
 
     private var preview: StudyPreview? {
-        m.expanded || m.receivingFiles || m.hidesIndicators ? nil : study.preview
+        m.expanded || m.receivingFiles || m.fullScreen ? nil : study.preview
+    }
+    private var inlineAnswer: StudyPreview? {
+        guard m.expanded, m.page == .home, !shelfVisible, !m.fullScreen else { return nil }
+        return study.preview
     }
     private var islandWidth: CGFloat {
         if m.expanded { return expandedWidth }
-        return activityLayout?.width ?? (preview != nil ? g.previewWidth : g.cw)
+        return activityLayout?.width ?? preview.map { g.studySize($0).width } ?? g.cw
     }
     private var islandHeight: CGFloat {
         if m.expanded { return expandedHeight }
         if let activityLayout { return activityLayout.height }
-        return preview.map { g.previewHeight + $0.extraHeight } ?? g.notchH
+        return preview.map { g.studySize($0).height } ?? g.notchH
     }
     private var cornerRadius: CGFloat {
         if m.expanded { return wide ? 27 : 22 }
@@ -2295,11 +2946,11 @@ struct IslandView: View {
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
             } else if let activity {
                 activityView(activity, expanded: false)
-            } else if !m.hidesIndicators {
-                collapsedBody.transition(.opacity)
+            } else if !m.hidesIndicators || preview != nil {
+                if !m.hidesIndicators && preview == nil { collapsedBody.transition(.opacity) }
                 if let preview {
                     StudyPreviewRow(preview: preview, open: study.openPreview, dismiss: study.close)
-                        .frame(width: g.previewWidth, height: g.previewHeight + preview.extraHeight - g.notchH)
+                        .frame(width: g.studySize(preview).width, height: preview.bodySize.height)
                         .padding(.top, g.notchH)
                         .id(preview.id)
                         .transition(previewTransition)
@@ -2327,9 +2978,10 @@ struct IslandView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? nil : m.expanded ? openSpring : closeSpring, value: m.expanded)
         .animation(reduceMotion || m.receivingFiles ? nil : .easeOut(duration: 0.20), value: m.page)
-        .animation(reduceMotion || m.receivingFiles ? nil : openSpring, value: wide)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.17), value: study.page != nil)
+        .animation(resizeAnimation, value: wide)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.21), value: study.page?.bodySize)
         .animation(previewAnimation, value: preview?.id)
+        .animation(previewAnimation, value: inlineAnswer?.id)
         .animation(reduceMotion || m.receivingFiles ? nil : activity == nil ? ActivityMotion.close : ActivityMotion.open,
                    value: activity?.id)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.30), value: m.title)
@@ -2343,12 +2995,26 @@ struct IslandView: View {
             }
         }
         .onChange(of: m.receivingFiles) { _, dropping in
-            if dropping { study.close(); m.page = .home }
+            if dropping {
+                if study.page != nil { study.close() }
+                m.page = .home
+            }
+            study.refreshPresentation()
         }
-        .onChange(of: expandedHeight, initial: true) { _, height in m.visiblePageHeight = height }
+        .onChange(of: CGSize(width: expandedWidth, height: expandedHeight), initial: true) { _, size in
+            m.visiblePageWidth = size.width
+            m.visiblePageHeight = size.height
+        }
+        .onChange(of: preview.map { g.studySize($0) } ?? .zero, initial: true) { _, size in
+            m.visiblePreviewSize = size
+        }
+        .onChange(of: m.expanded && m.page == .home && study.page == nil && !m.receivingFiles) { _, active in
+            if !active { faceChange = nil }
+        }
         .onChange(of: m.page) { _, page in
             if page == .camera && m.expanded { camera.open() }
             else { camera.stop() }
+            study.refreshPresentation()
             if page != .home {
                 timer.hovered = false
                 sound.hovered = false
@@ -2356,25 +3022,44 @@ struct IslandView: View {
             }
             m.onPageChange?(page)
         }
-        .onAppear { weather.start() }
+        .onAppear {
+            weather.start()
+            headphones.start { [weak board = activities] device, announce in
+                board?.headphonesChanged(device, announce: announce)
+            }
+        }
         .onChange(of: m.power) { _, power in activities.tick(power: power, now: Date()) }
-        .onChange(of: m.now, initial: true) { _, date in activities.tick(power: m.power, now: date) }
+        .onChange(of: m.now, initial: true) { _, date in
+            activities.tick(power: m.power, now: date)
+            headphones.tick(date)
+            study.refreshPresentation()
+        }
         .onChange(of: timer.timers) { _, timers in activities.timersChanged(timers) }
-        .onDisappear { camera.stop() }
+        .onChange(of: m.beatSource(studyOpen: study.page != nil, reduceMotion: reduceMotion),
+                  initial: true) { _, source in m.beatMeter.configure(source) }
+        .onDisappear {
+            m.beatMeter.configure(nil)
+            camera.stop()
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
+            headphones.sleep()
             weather.prepareForSleep()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification)) { _ in
+            headphones.wake()
             weather.resume()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            headphones.wake()
             weather.resume()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidBecomeActiveNotification)) { _ in
+            headphones.wake()
             weather.resume()
         }
         .onChange(of: m.expanded) { _, expanded in
             if !expanded {
+                study.hoverPreview(false)
                 camera.stop()
                 timer.hovered = false
                 timer.pinned = false
@@ -2388,11 +3073,26 @@ struct IslandView: View {
             }
         }
         .contextMenu {
-            if m.page == .home { Button("Quit NotchIsland") { NSApp.terminate(nil) } }
+            if m.page == .home {
+                Button("Settings…", systemImage: "gearshape") { m.onShowSettings?() }
+                Button("NotchIsland Menu…", systemImage: "menubar.rectangle") { m.onShowMenu?() }
+                Divider()
+                Button("Quit NotchIsland") { NSApp.terminate(nil) }
+            }
         }
     }
 
-    private func activityView(_ item: IslandActivity, expanded: Bool) -> some View {
+    @ViewBuilder private func activityView(_ item: IslandActivity, expanded: Bool) -> some View {
+        if let device = item.headphones {
+            AirPodsAlert(device: device, geometry: g, expanded: expanded)
+                .id(item.presentationID)
+                .transition(reduceMotion ? .opacity : ActivityMotion.content)
+        } else {
+            standardActivity(item, expanded: expanded)
+        }
+    }
+
+    private func standardActivity(_ item: IslandActivity, expanded: Bool) -> some View {
         LiveActivityView(card: item, geometry: g, expanded: expanded) {
             guard activities.current?.id == item.id else { return }
             activities.acknowledge(item)
@@ -2444,14 +3144,6 @@ struct IslandView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(timer.completed ? .orange : .white)
                     .frame(width: g.side, height: g.notchH)
-            } else if preview != nil && m.power != nil {
-                HStack(spacing: 3) {
-                    if m.charging { Image(systemName: "bolt.fill") }
-                    Text("\(m.battery)%")
-                }
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundColor(m.charging ? .green : .white.opacity(0.68))
-                .frame(width: g.side, height: g.notchH)
             } else {
                 Color.clear.frame(width: g.side, height: g.notchH)
             }
@@ -2491,12 +3183,6 @@ struct IslandView: View {
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundColor(timer.completed ? .orange : .white)
                     .frame(width: g.side, height: g.notchH)
-            } else if preview != nil {
-                Text(m.now, style: .time)
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.68))
-                    .lineLimit(1).minimumScaleFactor(0.75)
-                    .frame(width: g.side, height: g.notchH)
             } else {
                 Color.clear.frame(width: g.side, height: g.notchH)
             }
@@ -2510,48 +3196,43 @@ struct IslandView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: m.playing)
     }
 
-    @ViewBuilder private var headphoneStatus: some View {
-        if let name = headphones.name {
-            HStack(spacing: 3) {
-                Image(systemName: "headphones")
-                if let level = headphones.battery { Text("\(level)%") }
+    @ViewBuilder private var studyButton: some View {
+        if study.available {
+            Button(action: study.openLatest) {
+                Image(systemName: study.working ? "ellipsis.circle" : (study.latest == nil ? "book" : "book.fill"))
+                    .font(.system(size: wide ? 14 : 16, weight: .medium))
+                    .foregroundStyle(study.latest == nil && !study.working ? Color.white.opacity(0.87) : .mint)
+                    .frame(minWidth: wide ? 22 : 32, minHeight: wide ? 28 : 32)
+                    .contentShape(Rectangle())
             }
-            .help(name)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Bluetooth audio output: \(name)" + (headphones.battery.map { ", battery \($0) percent" } ?? ""))
+            .buttonStyle(PressStyle()).help("Margin Study · Latest answer")
+            .accessibilityLabel("Open latest Margin Study answer")
         }
     }
 
-    private var batteryStatus: some View {
-        // Keep the charge inside the battery to leave the camera cutout clear.
-        HStack(spacing: 1.5) {
-            Text("\(m.battery)")
-                .font(.system(size: 9, weight: .heavy, design: .rounded).monospacedDigit())
-                .foregroundStyle(.white)
-                .frame(width: 23, height: 13)
-                .background {
-                    let color: Color = m.charging ? .green : m.battery <= 20 ? .red : .white
-                    ZStack(alignment: .leading) {
-                        Color.black.opacity(0.23)
-                        color.opacity(m.charging || m.battery <= 20 ? 0.62 : 0.33)
-                            .frame(width: 23 * min(1, max(0, CGFloat(m.battery) / 100)))
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 3.8))
-                    .overlay(RoundedRectangle(cornerRadius: 3.8).strokeBorder(.white.opacity(0.57), lineWidth: 0.8))
-                }
-            Capsule().fill(.white.opacity(0.55)).frame(width: 1.5, height: 5)
+    private var idleClock: some View {
+        let showTime = inlineAnswer == nil
+        let dateLabel = m.now.formatted(date: .complete, time: showTime ? .shortened : .omitted)
+        return VStack(spacing: 1) {
+            ViewThatFits(in: .horizontal) {
+                Text(m.now, format: .dateTime.weekday(.wide).month(.abbreviated).day())
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                    .minimumScaleFactor(0.8)
+            }
+            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+            .foregroundStyle(.white.opacity(0.73))
+            if showTime {
+                Text(m.now, style: .time)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.92))
+                    .minimumScaleFactor(0.8)
+            }
         }
+        .lineLimit(1)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Battery \(m.battery) percent" + (m.charging ? ", charging" : ""))
-        .help("\(m.battery)% battery" + (m.charging ? " · Charging" : ""))
-    }
-
-    private var clockLabel: some View {
-        Text(m.now, style: .time)
-            .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.87))
-            .lineLimit(1).minimumScaleFactor(0.8)
-            .help(m.now.formatted(date: .complete, time: .shortened))
+        .accessibilityLabel(dateLabel)
+        .help(dateLabel)
     }
 
     private var cameraButton: some View {
@@ -2566,21 +3247,51 @@ struct IslandView: View {
         .accessibilityLabel("Open camera")
     }
 
+    private var homeButton: some View {
+        Button {
+            // Uncover the central Play button without stopping any timers.
+            timer.pinned = false
+            timer.hovered = false
+            sound.pinned = false
+            sound.hovered = false
+            switchFace(toPlayer: false)
+        } label: {
+            Image(systemName: "house.fill")
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 24, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .help("Back to the normal notch")
+        .accessibilityLabel("Back to the normal notch")
+    }
+
     private var statusStrip: some View {
-        let inset: CGFloat = wide ? 22 : 10
+        let inset: CGFloat = wide ? 22 : 6
         let wing = (expandedWidth - g.notchW) / 2 - inset
         return HStack(spacing: 0) {
-            HStack(spacing: 9) {
-                if m.page == .home && study.page == nil { chatButton }
-                if m.power != nil { batteryStatus }
-                if wide { headphoneStatus }
+            HStack(spacing: wide ? 5 : 3) {
+                if m.page == .home && study.page == nil {
+                    chatButton
+                    Button { m.page = .clipboard } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 14, weight: .medium))
+                            .frame(width: wide ? 23 : 20, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressStyle())
+                    .help("Clipboard History").accessibilityLabel("Clipboard History")
+                    if m.showsNowPlaying { studyButton }
+                }
             }
-            .padding(.leading, wide ? 0 : 5)
+            .padding(.leading, wide ? 0 : 3)
             .frame(width: wing, alignment: .leading)
             Color.clear.frame(width: g.notchW)
             Group {
                 if m.page == .home && study.page == nil {
                     HStack(spacing: wide ? 5 : 2) {
+                        // The innermost right-hand button stays inside the compact hit area.
+                        if m.showsNowPlaying { homeButton }
                         cameraButton.fixedSize()
                         WeatherBadge(weather: weather, compact: !wide) { m.page = .weather }
                     }
@@ -2599,24 +3310,49 @@ struct IslandView: View {
 
     var expandedBody: some View {
         VStack(spacing: 0) {
-            statusStrip
+            if m.page == .home && study.page == nil {
+                // Lay out each set of controls at its final size. The shell
+                // provides the clip, so buttons never travel across the camera.
+                VStack(spacing: 0) {
+                    statusStrip
+                    if m.showsNowPlaying { musicBody } else { idleBody }
+                }
+                .frame(width: expandedWidth)
+                .fixedSize(horizontal: false, vertical: true)
+                .id(m.showsNowPlaying)
+                .transition(faceTransition)
+                .opacity(faceChange == nil ? 1 : 0)
+                .offset(y: faceChange == nil ? 0 : -3)
+                .allowsHitTesting(faceChange == nil)
+                .accessibilityHidden(faceChange != nil)
+            } else if study.page != nil && m.page == .home {
+                Color.clear.frame(height: g.notchH)
+            } else {
+                statusStrip
+            }
             if m.page == .chat {
                 ChatPage(chat: chat) { m.page = .home }
+            } else if m.page == .clipboard {
+                ClipboardPage(center: companions, pinned: $m.clipboardPinned, back: { m.page = .home }, capture: { m.onScreenshot?() }, copied: {
+                    if m.page == .clipboard { m.onClipboardCopy?() }
+                })
             } else if m.page == .weather {
                 WeatherPage(weather: weather) { m.page = .home }
             } else if let page = study.page {
                 IslandStudyView(page: page, open: study.openApplication, close: study.close)
                     .transition(.opacity)
-            } else if m.musicAppOpen {
-                musicBody
-            } else {
-                idleBody
             }
             if shelfVisible {
                 shelfRow.padding(.horizontal, 22).padding(.top, 6)
                     .onHover { shelf.rowHovered = $0; updateShelfHover($0) }
             }
             Spacer(minLength: 0)
+            if let answer = inlineAnswer {
+                InlineStudyAnswer(preview: answer, open: study.openPreview, dismiss: study.close)
+                    .frame(height: inlineHeight)
+                    .onHover { study.hoverPreview($0) }
+                    .id(answer.id).transition(previewTransition)
+            }
             if let activity { activityView(activity, expanded: true) }
         }
         .foregroundColor(.white)
@@ -2674,14 +3410,14 @@ struct IslandView: View {
     private var chatButton: some View {
         Button { m.page = .chat } label: {
             ChatMark().frame(width: 20, height: 20)
-                .frame(width: 25, height: 28)
+                .frame(width: wide ? 25 : 22, height: 28)
                 .contentShape(Circle())
         }
         .buttonStyle(PressStyle())
         .help("Ask ChatGPT").accessibilityLabel("Ask ChatGPT")
     }
 
-    @ViewBuilder private var trailingShortcut: some View {
+    @ViewBuilder private var shelfButton: some View {
         if !m.shelf.isEmpty {
             Button { shelf.pinned.toggle() } label: {
                 Image(systemName: "tray.full")
@@ -2690,37 +3426,41 @@ struct IslandView: View {
             }
             .help("Show saved files").accessibilityLabel("Show saved files")
             .onHover { shelf.iconHovered = $0; updateShelfHover($0) }
-        } else if headphones.name != nil && !m.musicAppOpen {
-            headphoneStatus
-        } else {
-            Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
-                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white.opacity(0.85))
-                .lineLimit(1).minimumScaleFactor(0.78)
-                .help(m.now.formatted(date: .complete, time: .omitted))
         }
     }
 
-    private var shortcutRow: some View {
-        // Variable-width labels and the file shelf must not move idle Play.
-        ZStack {
+    @ViewBuilder private var shortcutRow: some View {
+        if m.showsNowPlaying {
             HStack(spacing: 0) {
-                if !m.musicAppOpen {
-                    VStack(spacing: 0) {
-                        if !m.shelf.isEmpty || headphones.name != nil {
-                            Text(m.now, format: .dateTime.weekday(.wide))
-                                .font(.system(size: 10, weight: .medium, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.7))
-                                .lineLimit(1).minimumScaleFactor(0.75)
-                        }
-                        clockLabel
+                Spacer(minLength: 0)
+                if m.youtubeNeedsAccess {
+                    Button(action: YouTubeMusicApp.requestAccess) {
+                        Label("Connect YouTube Music", systemImage: "play.rectangle.fill")
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(.white.opacity(0.07), in: Capsule())
+                            .contentShape(Capsule())
                     }
+                    .help("Allow NotchIsland to control the YouTube Music web app in Privacy & Security.")
+
                 }
                 Spacer(minLength: 0)
-                if !m.musicAppOpen || !m.shelf.isEmpty { trailingShortcut }
+                shelfButton
             }
-            .padding(.horizontal, m.musicAppOpen ? 13 : 7)
-            if !m.musicAppOpen { playButton }
+            .padding(.horizontal, 13)
+        } else {
+            // Equal sides keep Play centered as the date, book and shelf change.
+            HStack(spacing: 4) {
+                idleClock.frame(minWidth: 0, maxWidth: .infinity)
+                playButton(inPlayer: false)
+                HStack(spacing: 8) {
+                    studyButton
+                    shelfButton
+                }
+                .frame(minWidth: 0, maxWidth: .infinity)
+            }
         }
     }
 
@@ -3002,18 +3742,23 @@ struct IslandView: View {
         .foregroundColor(.white.opacity(0.78))
     }
 
-    private var playButton: some View {
-        let label = m.playing ? "Pause" : m.hasTrack ? "Play" : "Resume in " + m.defaultPlayer.label
-        return Button { m.control("playpause") } label: {
-            Image(systemName: m.startingPlayer ? "ellipsis" : m.playing ? "pause.fill" : "play.fill")
-                .font(.system(size: m.musicAppOpen ? 18.5 : 17, weight: .medium))
+    private func playButton(inPlayer: Bool) -> some View {
+        let pause = inPlayer && m.playing
+        let busy = inPlayer && m.startingPlayer
+        let label = !inPlayer ? "Show Now Playing" : pause ? "Pause" :
+            m.hasTrack ? "Play" : "Resume in " + m.defaultPlayer.label
+        return Button {
+            if inPlayer { m.control("playpause") } else { switchFace(toPlayer: true) }
+        } label: {
+            Image(systemName: busy ? "ellipsis" : pause ? "pause.fill" : "play.fill")
+                .font(.system(size: inPlayer ? 18.5 : 17, weight: .medium))
                 .foregroundStyle(.white)
-                .offset(x: m.playing || m.startingPlayer ? 0 : 0.8)
+                .offset(x: pause || busy ? 0 : 0.8)
                 .frame(width: 34, height: 34)
                 .contentShape(Rectangle())
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
         }
-        .disabled(m.startingPlayer)
+        .disabled(busy)
         .help(label)
         .accessibilityLabel(label)
     }
@@ -3027,7 +3772,7 @@ struct IslandView: View {
             }
             .accessibilityLabel("Previous track")
             .disabled(!m.hasTrack)
-            playButton
+            playButton(inPlayer: true)
             Button { m.control("next track") } label: {
                 Image(systemName: "forward.fill").frame(width: 28, height: 32).contentShape(Rectangle())
                     .offset(x: !reduceMotion && activities.swipeFeedback == .next ? 3 : 0)
@@ -3154,13 +3899,12 @@ struct FullLyricsView: View {
                 }
 
                 Button(action: onClose) {
-                    HStack(spacing: 7) {
-                        Image(systemName: "xmark").font(.system(size: 12, weight: .bold))
-                        Text("Close").font(.system(size: 14, weight: .semibold))
-                    }
-                    .padding(.horizontal, 16).frame(height: 36)
-                    .modifier(LyricGlass(palette: m.palette))
-                    .contentShape(Capsule())
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(PressStyle())
                 .keyboardShortcut(.escape, modifiers: [])
@@ -3170,12 +3914,69 @@ struct FullLyricsView: View {
             }
             .frame(width: size.width, height: size.height)
             .modifier(FullScreenGlassGroup())
-            .background(AlbumBackdrop(art: m.art, palette: m.palette))
+            .background {
+                AlbumBackdrop(art: m.art, palette: m.palette)
+                FullScreenLighting(m: m)
+            }
             .clipped()
         }
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
         .ignoresSafeArea()
+    }
+}
+
+// Keep the expensive artwork blur outside the animation loop. Only two
+// edge lights and the same center ribbon as Now Playing change each frame.
+private struct FullScreenLighting: View {
+    @ObservedObject var m: Model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        if m.fullScreen, m.hasTrack, m.playing, !reduceMotion {
+            let fps = ProcessInfo.processInfo.isLowPowerModeEnabled ? 20.0 : 30.0
+            TimelineView(.animation(minimumInterval: 1.0 / fps)) { tick in
+                FullScreenGlow(palette: m.palette, levels: m.beatMeter.levels(at: tick.date).forFullScreen,
+                               time: m.livePos(at: tick.date))
+            }
+            .opacity(contrast == .increased ? 0.38 : 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .transition(.opacity.animation(.easeOut(duration: 0.22)))
+        }
+    }
+}
+
+struct FullScreenGlow: View {
+    let palette: AlbumPalette
+    let levels: BeatLevels
+    let time: Double
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let height = geo.size.height
+            let span = min(width, height * 1.65)
+            let pulse = levels.impact
+            let energy = levels.glow
+            let drift = sin(time * .pi / 7)
+            let sway = sin(time * .pi / 11)
+            ZStack {
+                RadialGradient(colors: [palette.accent.opacity(0.10 * energy + 0.25 * pulse),
+                                        palette.wash.opacity(0.14 * energy + 0.15 * pulse), .clear],
+                               center: UnitPoint(x: 0.11 + drift * 0.035, y: 0.32 + sway * 0.08),
+                               startRadius: 0, endRadius: span * (0.43 + 0.12 * pulse))
+                RadialGradient(colors: [palette.edge.opacity(0.15 * energy + 0.22 * pulse), .clear],
+                               center: UnitPoint(x: 1.01 - sway * 0.04, y: 0.91 - drift * 0.07 - 0.08 * pulse),
+                               startRadius: 0, endRadius: span * (0.46 + 0.15 * pulse))
+                AudioRibbon(palette: palette, levels: levels, time: time,
+                            amplitudeScale: min(5.4, max(1.8, height / 160)))
+                    .frame(width: width * 0.92, height: min(168, height * 0.28))
+                    .opacity(min(0.15, 0.33 * energy + 0.16 * pulse))
+            }
+            .frame(width: width, height: height)
+        }
     }
 }
 
@@ -3324,8 +4125,7 @@ private struct FullPlayer: View {
             Image(systemName: symbol)
                 .font(.system(size: (command == "playpause" ? 31 : 23) * scale, weight: .semibold))
                 .frame(width: (command == "playpause" ? 64 : 48) * scale, height: (command == "playpause" ? 64 : 48) * scale)
-                .background(Circle().fill(Color.white.opacity(command == "playpause" ? 0.18 : 0)))
-                .overlay(Circle().strokeBorder(Color.white.opacity(command == "playpause" ? 0.24 : 0), lineWidth: 1))
+                .offset(x: symbol == "play.fill" ? 1.5 * scale : 0)
                 .contentShape(Rectangle())
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
         }
@@ -3336,6 +4136,99 @@ private struct FullPlayer: View {
 }
 
 // MARK: - Panel + App
+// The capsule is optional. Keep the same menu and all its live state available
+// from the open island even when the status item has been removed.
+@MainActor
+final class IslandMenuBar: NSObject {
+    let item: NSStatusItem
+    let menu = NSMenu(title: "NotchIsland")
+    private var settingsWindow: NSPanel?
+    var onSetup: (() -> Void)?
+
+    override init() {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        super.init()
+        item.behavior = [.removalAllowed]
+        // AppKit saves visibility and position together, including manual removal.
+        item.autosaveName = "NotchIsland"
+        item.button?.image = NSImage(systemSymbolName: "capsule.fill", accessibilityDescription: "NotchIsland")
+        item.button?.toolTip = "NotchIsland"
+        item.menu = menu
+        menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        menu.addItem(withTitle: "Set Up Features…", action: #selector(showGuide), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+    }
+
+    @objc func showGuide() {
+        settingsWindow?.close()
+        onSetup?()
+    }
+
+    @objc func showSettings() {
+        if settingsWindow == nil {
+            let panel = NSPanel(contentRect: .zero, styleMask: [.titled, .closable],
+                                backing: .buffered, defer: false)
+            panel.title = "NotchIsland Settings"
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            let view = NSHostingView(rootView: MenuBarSettings(item: item, setup: { [weak self] in
+                self?.showGuide()
+            }) { [weak panel] in panel?.close() })
+            panel.contentView = view
+            panel.setContentSize(view.fittingSize)
+            panel.center()
+            settingsWindow = panel
+        }
+        NSApp.activate()
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func showMenu() {
+        // Let the SwiftUI context menu finish dismissing before starting tracking.
+        DispatchQueue.main.async { [weak self] in
+            self?.menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
+    }
+}
+
+struct MenuBarSettings: View {
+    let item: NSStatusItem
+    var setup: (() -> Void)? = nil
+    let close: () -> Void
+    @LyricState private var visible = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "capsule.fill")
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                Toggle("Show NotchIsland in the menu bar", isOn: Binding(
+                    get: { visible }, set: { item.isVisible = $0 }
+                ))
+                .toggleStyle(.switch)
+                .accessibilityIdentifier("notchisland.menuBar")
+            }
+            .padding(14)
+            .background(.background, in: RoundedRectangle(cornerRadius: 12))
+            Text("Right-click the open island to get back to Settings or use the full menu.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
+            HStack {
+                if let setup { Button("Set Up Features…", action: setup) }
+                Spacer()
+                Button("Done", action: close).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+        .onReceive(item.publisher(for: \.isVisible, options: [.initial, .new])) { visible = $0 }
+    }
+}
+
 final class NotchPanel: NSPanel {
     var keepLyricsKey = false
     override var canBecomeKey: Bool { !keepLyricsKey }
@@ -3463,10 +4356,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var expandedSwipeArea = NSRect.zero
     private var activityButtonArea: (IslandActivity) -> NSRect = { _ in .zero }
     let study = IslandStudy()
+    let companions = CompanionCenter()
     let shelf = IslandShelfPanel()
     let camera = IslandCamera()
     var panel: NotchPanel!
-    var statusItem: NSStatusItem!
+    private lazy var menuBar = IslandMenuBar()
+    let weather = IslandWeather()
+    private lazy var guide = InstallGuide(model: model, companions: companions, activities: activities,
+                                          weather: weather) { [weak self] page in
+        self?.setOpen(true)
+        self?.model.page = page
+    }
     var fullWindow: FullWindow?
     private var closingLyrics = false
     private var presentationObservation: NSKeyValueObservation?
@@ -3476,30 +4376,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var collapsedRect = NSRect.zero
     private var coverPath = Path()
     var dragRect = NSRect.zero
-    var previewRect = NSRect.zero
     var idleHoverRect = NSRect.zero
-    var openRect = NSRect.zero
-    var idleOpenRect = NSRect.zero
     var pageRect = NSRect.zero
-    var shelfHeight: CGFloat = 0
-    private var stripHeight: CGFloat = 0
 
     private var islandScreen: NSScreen? {
         NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? panel?.screen ?? NSScreen.main
     }
 
     private func layout(on s: NSScreen) -> (Geo, NSRect) {
-        let notchH = max(s.safeAreaInsets.top, 32)
-        var notchW: CGFloat = 190
-        if let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea {
-            notchW = s.frame.width - l.width - r.width
-        }
-        let g = Geo(notchH: notchH, notchW: notchW)
+        let g = Geo.measured(frame: s.frame, top: s.safeAreaInsets.top, left: s.auxiliaryTopLeftArea,
+                             right: s.auxiliaryTopRightArea, scale: s.backingScaleFactor)
         coverPath = g.collapsedCover(on: s.frame)
-        shelfHeight = g.shelfHeight
-        stripHeight = g.activityStrip
 
-        let top = s.frame.maxY, mid = s.frame.midX
+        let top = s.frame.maxY, mid = g.center(on: s.frame)
         // Only the topmost screen point triggers hover. Include maxY itself.
         collapsedRect = NSRect(x: mid - g.cw / 2, y: top - 1, width: g.cw, height: 2)
         dragRect = NSRect(x: mid - g.cw / 2, y: top - g.notchH - 4, width: g.cw, height: g.notchH + 6)
@@ -3511,22 +4400,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let idleWidth = min(g.notchW, 100)
         idleHoverRect = NSRect(x: mid - idleWidth / 2, y: collapsedRect.minY,
                                width: idleWidth, height: collapsedRect.height)
-        openRect = NSRect(x: mid - g.ow / 2 - 8, y: top - g.oh - 8, width: g.ow + 16, height: g.oh + 10)
-        idleOpenRect = NSRect(x: mid - g.idleWidth / 2 - 8, y: top - g.idleHeight - 8,
-                              width: g.idleWidth + 16, height: g.idleHeight + 10)
-
-        previewRect = NSRect(x: mid - g.previewWidth / 2, y: top - g.previewHeight,
-                             width: g.previewWidth, height: g.previewHeight)
-        pageRect = NSRect(x: openRect.minX, y: top - g.pageHeight - 8, width: openRect.width, height: g.pageHeight + 10)
+        pageRect = NSRect(x: mid - g.ow / 2 - 8, y: top - g.pageHeight - 8,
+                          width: g.ow + 16, height: g.pageHeight + 10)
         let pw = g.ow + 60, ph = g.pageHeight + 24
         return (g, NSRect(x: mid - pw / 2, y: top - ph, width: pw, height: ph))
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
+        fitIslandToScreen()
+        displayChanged()
+    }
+
+    @objc private func fitIslandToScreen() {
         guard let panel, let s = islandScreen else { return }
         let (g, frame) = layout(on: s)
-        if let host = panel.contentView as? NSHostingView<IslandView>,
-           host.rootView.g.notchH != g.notchH || host.rootView.g.notchW != g.notchW {
+        if let host = panel.contentView as? NSHostingView<IslandView>, host.rootView.g != g {
             host.rootView.g = g
         }
         panel.setFrame(frame, display: true)
@@ -3534,7 +4422,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             host.rootView.topInset = s.safeAreaInsets.top
             w.setFrame(s.frame, display: true)
         }
-        displayChanged()
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -3548,17 +4435,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.hidesOnDeactivate = false     // A pinned clipboard stays visible in the destination app.
         panel.ignoresMouseEvents = true      // click-through while collapsed
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         model.otherAppFullScreen = FullScreenDisplay.isActive(on: s)
         configureStudy()
-        panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, activities: activities,
-                                                              g: g, shelf: shelf, camera: camera))
+        panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, activities: activities, companions: companions,
+                                                              g: g, shelf: shelf, camera: camera, weather: weather))
         panel.orderFrontRegardless()
         observeFullScreen()
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(closeCamera),
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(closePrivatePage),
                                                              name: name, object: nil)
         }
 
@@ -3598,6 +4486,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         model.onFullscreen = { [weak self] in self?.toggleFull() }
         model.onShowTimer = { [weak self] in self?.setOpen(true) }
+        model.onClipboardCopy = { [weak self] in
+            guard let self else { return }
+            if self.model.clipboardPinned {
+                self.panel.makeFirstResponder(nil)
+                self.panel.resignKey()
+            } else { self.setOpen(false) }
+        }
+        model.onScreenshot = { [weak self] in
+            self?.setOpen(false)
+            SnapPasteTool.screenshot()
+        }
         NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self, event.window === self.panel else { return event }
             return self.handleSwipe(event) ? nil : event
@@ -3619,9 +4518,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         RunLoop.main.add(pointerTimer, forMode: .common)
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "capsule.fill", accessibilityDescription: "NotchIsland")
-        let menu = NSMenu()
+        let menu = menuBar.menu
+        menuBar.onSetup = { [weak self] in self?.guide.open() }
+        model.onShowSettings = { [weak self] in self?.menuBar.showSettings() }
+        model.onShowMenu = { [weak self] in self?.menuBar.showMenu() }
         let fi = NSMenuItem(title: "Full-screen Lyrics", action: #selector(toggleFull), keyEquivalent: "l")
         fi.target = self
         menu.addItem(fi)
@@ -3636,14 +4536,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: players.title, action: nil, keyEquivalent: "").submenu = players
         let load = menu.addItem(withTitle: "Load LRC for Current Song…", action: #selector(loadLyrics), keyEquivalent: "")
         load.target = self
+        companions.start(menu: menu, firstInstall: model.settingUp)
         let previews = NSMenuItem(title: "Show Answer Previews", action: #selector(togglePreviews(_:)), keyEquivalent: "")
         previews.target = self
         previews.state = study.previewsEnabled ? .on : .off
         menu.addItem(previews)
         let timing = NSMenu(title: "Preview duration")
         for option in StudyPreviewTiming.allCases {
-            let item = timing.addItem(withTitle: option.rawValue, action: #selector(setPreviewTiming(_:)), keyEquivalent: "")
+            let item = timing.addItem(withTitle: option.menuTitle, action: #selector(setPreviewTiming(_:)), keyEquivalent: "")
             item.target = self
+            item.representedObject = option.rawValue
             item.state = study.timing == option ? .on : .off
         }
         menu.addItem(withTitle: "Preview duration", action: nil, keyEquivalent: "").submenu = timing
@@ -3651,8 +4553,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activities.addMenu(to: menu)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit NotchIsland", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        statusItem.menu = menu
         activities.start()
+        if model.settingUp {
+            DispatchQueue.main.async { [weak self] in self?.guide.open() }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if model.settingUp { guide.open() }
+        else { menuBar.showSettings() }
+        return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        for tool in [IslandTool.clipboard, .study, .snapPaste] { tool.stopEmbedded() }
     }
 
     private func handleSwipe(_ event: NSEvent) -> Bool {
@@ -3661,7 +4575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let overPlayer = area.contains(point) && model.musicAppOpen && model.hasTrack
             && model.page == .home && study.page == nil && study.preview == nil
             && !model.receivingFiles && model.scrubProgress == nil
-            && (model.expanded || (!model.hidesIndicators && activities.current == nil))
+            && (model.expanded ? model.showsNowPlaying : !model.hidesIndicators && activities.current == nil)
             && NSEvent.pressedMouseButtons == 0 && event.modifierFlags.isDisjoint(with: [.control, .option, .command, .shift])
             && activities.swipesEnabled
         let wasCaptured = swipe.capturesScroll
@@ -3676,11 +4590,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return swipe.capturesScroll || (overPlayer && wasCaptured && !event.phase.contains(.began))
     }
 
-    @objc private func closeCamera() {
-        if model.page == .camera { setOpen(false) }
+    @objc private func closePrivatePage() {
+        if model.page == .camera || model.page == .clipboard { setOpen(false) }
     }
 
     private func observeFullScreen() {
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(fitIslandToScreen),
+                                                          name: NSWorkspace.screensDidWakeNotification, object: nil)
         presentationObservation = NSApp.observe(\.currentSystemPresentationOptions) { [weak self] _, _ in
             DispatchQueue.main.async { self?.displayChanged() }
         }
@@ -3711,18 +4627,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let active = FullScreenDisplay.isActive(on: screen)
         guard model.otherAppFullScreen != active else { return }
         model.otherAppFullScreen = active
-        if active && study.preview != nil {
-            study.close()
-            panel.ignoresMouseEvents = true
-        }
+        study.refreshPresentation()
     }
 
     func configureStudy() {
-        study.canPreview = { [weak model] in
-            guard let model else { return false }
-            return !model.expanded && !model.receivingFiles && !model.hidesIndicators
+        companions.onStudyConnection = { [weak study] live in study?.connectionChanged(live) }
+        study.showControls = { [weak companions] in companions?.showStudy() }
+        study.guidance = { [weak companions] in companions?.studyGuidance ?? "Open the controls to check your shortcuts." }
+        study.canPreview = { [weak model, weak shelf] in
+            guard let model, let shelf else { return false }
+            return model.page == .home && !model.receivingFiles && !shelf.isVisible(in: model) && !model.fullScreen
         }
-        study.expandIsland = { [weak self] in self?.setOpen(true) }
+        study.expandIsland = { [weak self] in
+            guard let self else { return }
+            self.setOpen(true)
+            // A click on the inline row can land below the shorter book.
+            self.returnUntil = ProcessInfo.processInfo.systemUptime + 1.2
+        }
         study.start()
     }
 
@@ -3732,22 +4653,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func setPreviewTiming(_ item: NSMenuItem) {
-        guard let choice = StudyPreviewTiming(rawValue: item.title) else { return }
+        guard let name = item.representedObject as? String, let choice = StudyPreviewTiming(rawValue: name) else { return }
         study.timing = choice
         item.menu?.items.forEach { $0.state = $0 === item ? .on : .off }
     }
 
     @objc func choosePlayer(_ item: NSMenuItem) {
         guard let name = item.representedObject as? String, let player = MusicPlayer(rawValue: name) else { return }
-        guard NSWorkspace.shared.urlForApplication(withBundleIdentifier: player.bundleID) != nil else {
+        guard player.applicationURL != nil else {
             let alert = NSAlert()
             alert.messageText = "Install " + player.label + " first"
-            alert.informativeText = "Your default music app is still " + model.defaultPlayer.label + "."
+            alert.informativeText = player == .youtube
+                ? "Open music.youtube.com in Safari, choose File → Add to Dock, then select YouTube Music again."
+                : "Your default music app is still " + model.defaultPlayer.label + "."
             alert.runModal()
             return
         }
         model.defaultPlayer = player
         item.menu?.items.forEach { $0.state = $0 === item ? .on : .off }
+        model.refreshMusicAppState()
+        model.readMusic()
+        if player == .youtube && model.youtubeNeedsAccess { YouTubeMusicApp.requestAccess() }
     }
 
     @objc func loadLyrics() {
@@ -3820,23 +4746,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && board.changeCount != lastDragChange && board.types?.contains(.fileURL) == true
         if model.fileDrag != dragging { model.fileDrag = dragging }
 
-        if !model.expanded, !model.hidesIndicators, let preview = study.preview, !model.receivingFiles {
-            hover = .idle
-            let rect = previewRect.union(previewRect.offsetBy(dx: 0, dy: -preview.extraHeight))
-            let inside = rect.contains(p)
-            if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
-            study.hoverPreview(inside)
-            return
-        }
         let musicAppOpen = model.musicAppOpen
         if !model.expanded {
-            // Only the artwork or an activity action accepts clicks. Hovering
-            // still requires the top edge, and a file drag has its own target.
-            let card = model.hidesIndicators || model.receivingFiles ? nil : activities.current
+            // Keep the top edge and drag target active while showing a study answer.
+            var overPreview = false
+            if !model.fullScreen, study.preview != nil, !model.receivingFiles {
+                let size = model.visiblePreviewSize
+                let rect = NSRect(x: collapsedRect.midX - size.width / 2, y: collapsedRect.midY - size.height,
+                                  width: size.width, height: size.height)
+                overPreview = rect.contains(p)
+                study.hoverPreview(overPreview)
+            }
+            let card = model.hidesIndicators || model.receivingFiles || study.preview != nil ? nil : activities.current
             let overAction = card.map { $0.action != nil && activityButtonArea($0).contains(p) } ?? false
-            let overCover = card == nil && musicAppOpen && model.hasTrack && !model.hidesIndicators
+            let overCover = card == nil && study.preview == nil && musicAppOpen && model.hasTrack && !model.hidesIndicators
                 && !dragging && coverPath.contains(p)
-            let interactive = overCover || overAction
+            let interactive = overCover || overAction || overPreview
             if panel.ignoresMouseEvents == interactive { panel.ignoresMouseEvents = !interactive }
             let target = musicAppOpen ? collapsedRect : idleHoverRect
             let now = ProcessInfo.processInfo.systemUptime
@@ -3859,16 +4784,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // and Back return to normal hover behavior.
                 let inside = pageRect.contains(p) && p.y >= pageRect.maxY - model.visiblePageHeight - 10
                 if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
+                // Leave the destination application in charge of typing and pasting.
+                if model.page == .clipboard && model.clipboardPinned {
+                    if !inside && (event == .leftMouseDown || event == .rightMouseDown) {
+                        panel.makeFirstResponder(nil)
+                        panel.resignKey()
+                    }
+                    return
+                }
                 // The system permission dialog receives its own outside click.
                 if !inside && (event == .leftMouseDown || event == .rightMouseDown)
                     && !(model.page == .camera && camera.phase == .requesting) { setOpen(false) }
                 return
             }
-            var activeRect = musicAppOpen || study.page != nil ? openRect : idleOpenRect
-            if study.page == nil {
-                let extra = shelf.isVisible(in: model) ? shelfHeight : (activities.current == nil ? 0 : stripHeight)
-                activeRect = activeRect.union(activeRect.offsetBy(dx: 0, dy: -extra))
-            }
+            // Use the same measured size as the SwiftUI panel. This includes
+            // multiline answers, activity rows and the file shelf.
+            let w = model.visiblePageWidth, h = model.visiblePageHeight
+            let activeRect = NSRect(x: collapsedRect.midX - w / 2 - 8,
+                                    y: collapsedRect.midY - h - 8, width: w + 16, height: h + 10)
             if activeRect.contains(p) {
                 returnUntil = 0
             } else if !pageRect.contains(p) || ProcessInfo.processInfo.systemUptime >= returnUntil ||
@@ -3881,10 +4814,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func setOpen(_ open: Bool) {
         hover = .idle
         returnUntil = 0
-        if !open { camera.stop(); study.close(); model.page = .home; model.fileDrag = false }
+        if !open {
+            camera.stop()
+            if study.page != nil { study.close() } else { study.hoverPreview(false) }
+            model.page = .home
+            model.fileDrag = false
+        }
         model.expanded = open
         panel.ignoresMouseEvents = !open
         if open {
+            study.hoverPreview(false)
             panel.orderFrontRegardless()
             model.readMusic()
         }
@@ -3898,6 +4837,27 @@ MainActor.assumeIsolated { runIslandChecks() }
 if CommandLine.arguments.contains("--check-preferences") {
     print(MusicPlayer.preferred.rawValue)
     exit(0)
+}
+
+// Only the LaunchAgent owns the two Mach services. A Finder launch must
+// start that job instead of creating a competing panel and XPC listener.
+if Bundle.main.bundleIdentifier == "com.local.notchisland",
+   ProcessInfo.processInfo.environment["NOTCHISLAND_AGENT"] != "1",
+   Bundle.main.bundleURL.standardizedFileURL.path == FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Applications/NotchIsland.app").standardizedFileURL.path {
+    let start = Process()
+    start.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    start.arguments = ["kickstart", "gui/\(getuid())/com.local.notchisland"]
+    do {
+        try start.run()
+        start.waitUntilExit()
+        if start.terminationStatus == 0 { exit(0) }
+    } catch {}
+    let alert = NSAlert()
+    alert.messageText = "NotchIsland couldn’t start"
+    alert.informativeText = "Check Login Items in System Settings or run NotchIsland Setup again."
+    alert.runModal()
+    exit(1)
 }
 
 let app = NSApplication.shared

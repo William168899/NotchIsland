@@ -7,6 +7,8 @@ extension Geo {
 // Both the SwiftUI content and the panel's click-through region use these bounds.
 // A single row clears the camera on either side. Long names get a line below it.
 struct ActivityLayout {
+    static let airPodsBody: CGFloat = 78
+    static func airPodsWidth(in g: Geo) -> CGFloat { ceil(g.notchW / 2) * 2 + 236 }
     static let inset: CGFloat = 16
     static let actionSize = CGSize(width: 76, height: 22)
     let width: CGFloat
@@ -14,6 +16,12 @@ struct ActivityLayout {
     let twoRows: Bool
 
     init(_ card: IslandActivity, in g: Geo) {
+        if card.channel == .airPods {
+            width = Self.airPodsWidth(in: g)
+            height = g.notchH + Self.airPodsBody
+            twoRows = true
+            return
+        }
         let wing: CGFloat
         switch card.channel {
         case .power: wing = 112
@@ -101,6 +109,7 @@ private extension IslandActivity {
         case .download, .downloaded: return "Download"
         case .calendar: return "Up Next"
         case .update: return "Update"
+        case .airPods: return "Connected"
         }
     }
 
@@ -113,6 +122,7 @@ private extension IslandActivity {
         case .download: return "arrow.down"
         case .calendar: return "calendar"
         case .update: return "arrow.down.app.fill"
+        case .airPods: return "airpods"
         }
     }
 
@@ -125,6 +135,7 @@ private extension IslandActivity {
         case .download: return Color(red: 0.27, green: 0.72, blue: 1)
         case .calendar: return Color(red: 1, green: 0.39, blue: 0.37)
         case .update: return Color(red: 0.71, green: 0.64, blue: 1)
+        case .airPods: return .mint
         }
     }
 

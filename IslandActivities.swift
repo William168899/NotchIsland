@@ -132,7 +132,8 @@ struct TrackSwipe {
         }
         guard axis == .horizontal, abs(dx) >= 48, abs(dx) > dy * 1.65 else { return nil }
         fired = true
-        return dx < 0 ? .next : .previous
+        // Match the physical swipe to the transport buttons on either side.
+        return dx > 0 ? .next : .previous
     }
 }
 
@@ -140,12 +141,12 @@ struct TrackSwipe {
 // A later tick never extends a card's lifetime just because its digits changed.
 struct IslandActivity: Identifiable, Equatable {
     enum Kind: Equatable {
-        case power(PowerAlerts.Event), timer, timerDone, download, downloaded, calendar, update
+        case power(PowerAlerts.Event), timer, timerDone, download, downloaded, calendar, update, airPods
     }
     enum Action: Equatable {
         case reveal(URL), release, calendar, timer(UUID)
     }
-    enum Channel: Hashable { case power, timer, download, calendar, update }
+    enum Channel: Hashable { case power, timer, download, calendar, update, airPods }
 
     let kind: Kind
     let id: String
@@ -156,10 +157,12 @@ struct IslandActivity: Identifiable, Equatable {
     var action: Action? = nil
     // A charge target can be complete while the battery itself is only 80% full.
     var battery: IslandPower? = nil
+    var headphones: HeadphoneSnapshot? = nil
 
     var channel: Channel {
         switch kind {
         case .power: return .power
+        case .airPods: return .airPods
         case .timer, .timerDone: return .timer
         case .download, .downloaded: return .download
         case .calendar: return .calendar
@@ -173,6 +176,7 @@ struct IslandActivity: Identifiable, Equatable {
         case .power(.low): return 95
         case .timerDone: return 90
         case .power: return 85
+        case .airPods: return 80
         case .calendar: return 75
         case .downloaded: return 70
         case .timer: return 65
@@ -187,6 +191,7 @@ struct IslandActivity: Identifiable, Equatable {
         case .power(.low), .timerDone, .calendar, .downloaded: return 6
         case .update: return 9
         case .power: return 3.6
+        case .airPods: return 6.5
         case .download: return 7
         case .timer: return 3
         }
@@ -316,8 +321,16 @@ final class IslandActivities: NSObject, ObservableObject {
     private weak var folderItem: NSMenuItem?
     private var observesCalendar = false
 
+    var calendarEnabled: Bool { enabled(.calendar) && IslandCalendar.allowed }
+    var requestingCalendar: Bool { calendarPending }
+    var watchingDownloads: Bool { downloads != nil }
+    func setUpDownloads() { chooseFolder() }
+    func setUpCalendar() {
+        if !calendarEnabled { toggleCalendar() }
+    }
+
     private enum Option: String {
-        case power, timers, swipes, updates, calendar, folder, chargeTarget, lastCheck, availableTag
+        case power, timers, swipes, updates, calendar, folder, chargeTarget, lastCheck, availableTag, airPods
         var key: String { "activities." + rawValue }
     }
 
@@ -395,6 +408,23 @@ final class IslandActivities: NSObject, ObservableObject {
             agenda.update(appointments, at: now, board: &board)
         }
         if now >= nextCheck && enabled(.updates) { checkRelease(manual: false) }
+        publish(now)
+    }
+
+    func headphonesChanged(_ device: HeadphoneSnapshot?, announce: Bool, manual: Bool = false,
+                           now: Date = Date()) {
+        guard !inactive else { return }
+        if let device, device.family != nil {
+            let card = IslandActivity(kind: .airPods, id: "headset-" + device.route.uid,
+                                      title: device.route.name, reading: device.levels.summary, headphones: device)
+            if announce && (manual || enabled(.airPods)) {
+                board.put(card, now: now)
+            } else {
+                board.refresh(card)
+            }
+        } else {
+            board.clear(.airPods)
+        }
         publish(now)
     }
 
@@ -619,6 +649,7 @@ final class IslandActivities: NSObject, ObservableObject {
         let threshold = live.addItem(withTitle: limits.title, action: nil, keyEquivalent: "")
         threshold.submenu = limits
         threshold.toolTip = "Sets the alert only. Your Mac still manages charging."
+        toggle(.airPods, title: "AirPods Connections", in: live)
         toggle(.timers, title: "Timer Highlights", in: live)
         live.addItem(.separator())
         downloadsItem = add("Downloads…", live, #selector(toggleDownloads))
@@ -667,6 +698,8 @@ final class IslandActivities: NSObject, ObservableObject {
         case .timers:
             highlights = CountdownHighlights()
             board.clear(.timer)
+        case .airPods:
+            board.clear(.airPods)
         case .updates:
             if on {
                 checkRelease(manual: false)

@@ -20,8 +20,9 @@ final class Setup: NSObject, NSApplicationDelegate {
         let updating = installed
         let prompt = NSAlert()
         prompt.messageText = updating ? "Update NotchIsland?" : "Install NotchIsland?"
-        prompt.informativeText = "NotchIsland starts now and at login for your account. It lives in your Applications folder and adds a capsule to the menu bar."
-            + (updating ? "\n\nRestarting clears timers, temporary shelf entries and the current island chat." : "")
+        prompt.informativeText = "NotchIsland starts at login and includes Clipboard History, Margin Study and SnapPaste."
+            + (updating ? "" : "\n\nAfter installation, choose the features you want. The app will explain each permission. You can finish later.")
+            + (updating ? "\n\nRestarting clears timers, shelf entries, chat and any built-in clipboard history. Separate apps stay untouched." : "")
         prompt.addButton(withTitle: updating ? "Update and Restart" : "Install")
         prompt.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         if updating { prompt.addButton(withTitle: "Uninstall…") }
@@ -30,7 +31,7 @@ final class Setup: NSObject, NSApplicationDelegate {
         if removing {
             let confirm = NSAlert()
             confirm.messageText = "Remove NotchIsland?"
-            confirm.informativeText = "This stops the app, clears timers and the shelf, and removes its login item. Your original files, preferences and any saved ChatGPT sign-in stay on this Mac. To revoke access first, cancel and sign out from the island."
+            confirm.informativeText = "This removes NotchIsland, its built-in tools and its login item. Temporary history, timers and the shelf will clear. Original files, preferences and standalone apps stay on this Mac. To sign out first, cancel and use the island."
             confirm.addButton(withTitle: "Cancel")
             confirm.addButton(withTitle: "Uninstall").hasDestructiveAction = true
             guard confirm.runModal() == .alertSecondButtonReturn else { return NSApp.terminate(nil) }
@@ -40,9 +41,12 @@ final class Setup: NSObject, NSApplicationDelegate {
         let result = NSAlert()
         do {
             try runSetup(removing: removing)
-            result.messageText = removing ? "NotchIsland removed" : "NotchIsland is installed"
-            result.informativeText = removing ? "It will no longer start at login." :
-                "Move your pointer to the very top center of the screen and pause briefly. Click the capsule in the menu bar to choose a music app.\n\nOpen this setup app again to restart or uninstall NotchIsland."
+            // A fresh install opens the guide in the actual login app. Do not
+            // put a second modal alert in front of its permission requests.
+            if !removing && !updating { return NSApp.terminate(nil) }
+            result.messageText = removing ? "NotchIsland removed" : "NotchIsland is updated"
+            result.informativeText = removing ? "NotchIsland and its built-in tools have been removed. Your original files and preferences are unchanged." :
+                "Choose Set Up Features from the menu bar capsule to check access after this update. If you hid the capsule, right-click the open island and choose Settings."
         } catch {
             result.alertStyle = .warning
             result.messageText = "Setup couldn’t finish"

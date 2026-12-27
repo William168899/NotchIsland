@@ -2,10 +2,10 @@
 # Build locally by default. Only --notarize may use a Developer ID or submit to Apple.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-1.2.1}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 1.2.1" >&2; exit 1; }
-if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize ]]; then
-    echo "Usage: bash packaging/build.sh [version] [--notarize]" >&2
+VERSION="${1:-2.0.0}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.0.0" >&2; exit 1; }
+if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize && "${2:-}" != --personal ]]; then
+    echo "Usage: bash packaging/build.sh [version] [--personal | --notarize]" >&2
     exit 2
 fi
 mode="${2:-local}"
@@ -29,6 +29,14 @@ if [[ "$mode" == --notarize ]]; then
     command -v syspolicy_check >/dev/null
     signing=(--options runtime --timestamp --sign "$identity")
 fi
+host_signing=("${signing[@]}")
+if [[ "$mode" == --personal ]]; then
+    identity=$(bash packaging/local-signing.sh --identity)
+    [[ -n "$identity" ]] || { echo "Run bash packaging/local-signing.sh --create first." >&2; exit 1; }
+    host_signing=(--options runtime --sign "$identity" --keychain "$HOME/Library/Keychains/login.keychain-db" --timestamp=none)
+    destination=Release/personal
+    mkdir -p "$destination"
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchIsland.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 app="$work/NotchIsland Setup.app"
@@ -45,7 +53,7 @@ for key in CFBundleVersion CFBundleShortVersionString; do
 done
 cp install.sh "$contents/Resources/"
 for arch in arm64 x86_64; do
-    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift \
+    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift FeatureSetup.swift \
         -o "$work/NotchIsland-$arch"
     swiftc -O -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"
 done
@@ -53,8 +61,12 @@ swift packaging/Icon.swift "$contents/Resources/NotchIsland.icns"
 cp "$contents/Resources/NotchIsland.icns" "$player/Contents/Resources/"
 lipo -create "$work"/NotchIsland-* -output "$binary"
 lipo -create "$work"/Setup-* -output "$contents/MacOS/Setup"
+(
+    if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app ]]; then export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer; fi
+    source packaging/companions.sh
+)
 # Sign inside out. Only the player needs access to hardware and Apple events.
-codesign --force "${signing[@]}" --entitlements packaging/Player.entitlements "$player"
+codesign --force "${host_signing[@]}" --entitlements packaging/Player.entitlements "$player"
 codesign --force "${signing[@]}" "$app"
 codesign --verify --deep --strict "$app"
 for binary in "$binary" "$contents/MacOS/Setup"; do
@@ -75,6 +87,7 @@ if [[ "$mode" == --notarize ]]; then
         exit 1
     fi
     # Setup copies the player out of its bundle. Both must work offline.
+    for helper in "$player/Contents/Helpers/"*.app; do xcrun stapler staple "$helper"; done
     xcrun stapler staple "$player"
     xcrun stapler staple "$app"
 fi

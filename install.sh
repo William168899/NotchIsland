@@ -41,10 +41,40 @@ elif exists "$OLD" || exists "$APP"; then
     conflict
 fi
 
+# Stop embedded processes before their bundle moves. Only match the exact
+# nested executable in this user's installation. Leave standalone apps alone.
+stop_helpers() {
+    local root="$APP/Contents/Helpers" pid exe i
+    [[ -d "$root" && ! -L "$root" ]] || return 0
+    while read -r pid exe; do
+        case "$exe" in
+            "$root/Clipboard History.app/Contents/MacOS/ClipboardHistory" | \
+            "$root/Margin Study.app/Contents/MacOS/MarginStudy" | \
+            "$root/SnapPaste.app/Contents/MacOS/SnapPaste") ;;
+            *) continue ;;
+        esac
+        [[ "$pid" =~ ^[0-9]+$ && "$(ps -ww -p "$pid" -o comm= 2>/dev/null)" == "$exe" ]] || continue
+        kill -TERM "$pid" 2>/dev/null || true
+        for ((i=0; i<30; ++i)); do
+            [[ "$(ps -ww -p "$pid" -o comm= 2>/dev/null)" == "$exe" ]] || break
+            sleep 0.1
+        done
+        if (( i == 30 )); then return 1; fi
+    done < <(ps -xww -o pid=,comm=)
+    return 0
+}
+stop_installed() {
+    launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
+    if ! stop_helpers; then
+        launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || true
+        fail "A built-in tool is still active. Quit it and run Setup again."
+    fi
+}
+
 case "$mode" in
     remove)
         if exists "$PLIST"; then
-            launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
+            stop_installed
             rm -f "$PLIST" "$OLD"
             if [[ "$previous" == "$BIN" ]] && is_player "$APP"; then rm -rf -- "$APP"; fi
         fi
@@ -68,9 +98,24 @@ else
     mkdir -p "$bundle/Contents"/{MacOS,Resources}
     cp "$DIR/packaging/Player.plist" "$bundle/Contents/Info.plist"
     swiftc -O "$DIR/main.swift" "$DIR/StudyReader.swift" "$DIR/IslandTools.swift" "$DIR/IslandCamera.swift" \
-        "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" "$DIR/IslandActivities.swift" "$DIR/ActivitySources.swift" "$DIR/LiveActivityView.swift" -o "$bundle/Contents/MacOS/NotchIsland"
+        "$DIR/IslandChat.swift" "$DIR/ChatLogin.swift" "$DIR/IslandActivities.swift" "$DIR/ActivitySources.swift" "$DIR/LiveActivityView.swift" "$DIR/Companions.swift" "$DIR/IslandClipboard.swift" "$DIR/AirPods.swift" "$DIR/YouTubeMusic.swift" "$DIR/FeatureSetup.swift" -o "$bundle/Contents/MacOS/NotchIsland"
     swift "$DIR/packaging/Icon.swift" "$bundle/Contents/Resources/NotchIsland.icns"
-    codesign --force --sign - "$bundle"
+    # Reuse the opted-in personal identity for all permission owners. This
+    # branch runs only for a local source build, never for a downloaded ZIP.
+    local_id=$(bash "$DIR/packaging/local-signing.sh" --identity)
+    host_signing=(--options runtime --sign -)
+    if [[ -n "$local_id" ]]; then
+        host_signing=(--options runtime --sign "$local_id" --keychain "$HOME/Library/Keychains/login.keychain-db" --timestamp=none)
+    fi
+    (
+        cd "$DIR"
+        work="$STAGING/build"
+        mkdir -p "$work"
+        player="$bundle"
+        if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app ]]; then export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer; fi
+        source packaging/companions.sh
+    )
+    codesign --force "${host_signing[@]}" --entitlements "$DIR/packaging/Player.entitlements" "$bundle"
 fi
 codesign --verify --deep --strict "$bundle"
 ln -s "$LINK_TARGET" "$STAGING/NotchIsland"
@@ -84,13 +129,35 @@ cat > "$STAGING/job.plist" <<'PLIST'
 <dict>
   <key>Label</key><string>com.local.notchisland</string>
   <key>ProgramArguments</key><array/>
-  <key>MachServices</key><dict><key>com.local.notchisland.study</key><true/></dict>
+  <key>EnvironmentVariables</key><dict><key>NOTCHISLAND_AGENT</key><string>1</string></dict>
+  <key>MachServices</key><dict><key>com.local.notchisland.study</key><true/><key>com.local.notchisland.companions</key><true/></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><false/>
 </dict>
 </plist>
 PLIST
 plutil -insert ProgramArguments.0 -string "$BIN" "$STAGING/job.plist"
+
+# The three tools move and roll back atomically with the player. Never
+# install a second copy into Applications or replace a standalone tool.
+helpers="$bundle/Contents/Helpers"
+[[ -d "$helpers" && ! -L "$helpers" ]] || fail "The built-in tools are missing. Download a fresh copy."
+check_tool() {
+    local app="$1" id="$2" exe="$3"
+    local plist="$app/Contents/Info.plist"
+    [[ -d "$app" && ! -L "$app" && ! -L "$app/Contents" &&
+       ! -L "$plist" && ! -L "$app/Contents/MacOS" && ! -L "$app/Contents/MacOS/$exe" &&
+       -x "$app/Contents/MacOS/$exe" &&
+       "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" == "$id" &&
+       "$(plutil -extract CFBundleExecutable raw -o - "$plist")" == "$exe" ]] ||
+        fail "A built-in tool is missing or invalid. Download a fresh copy of NotchIsland Setup."
+    codesign --verify --strict --deep "$app" || fail "Could not verify $app."
+}
+check_tool "$helpers/Clipboard History.app" com.local.clipboardhistory ClipboardHistory
+check_tool "$helpers/Margin Study.app" com.local.marginstudy MarginStudy
+check_tool "$helpers/SnapPaste.app" local.snappaste SnapPaste
+plutil -insert EnvironmentVariables.NOTCHISLAND_SUITE -string 1 "$STAGING/job.plist"
+
 
 # Stage the replacement before stopping the old app. If startup fails,
 # put its exact binary (or bundle), compatibility link and login item back.
@@ -101,6 +168,7 @@ rollback() {
         if [[ -f "$STAGING/old.plist" || "$fresh" == yes ]]; then
             if [[ -f "$PLIST" ]]; then
                 launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
+                stop_helpers || true
                 mv "$PLIST" "$STAGING/failed.plist"
             fi
             if exists "$OLD"; then mv "$OLD" "$STAGING/failed-link"; fi
@@ -118,7 +186,11 @@ rollback() {
 fresh=yes
 if [[ -f "$PLIST" ]]; then
     fresh=no
-    launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
+    stop_installed
+else
+    # Only a new installation presents the guide. The installed app remembers
+    # completion for this installation across logins, even after a reinstall.
+    plutil -insert EnvironmentVariables.NOTCHISLAND_SETUP_ID -string "$(/usr/bin/uuidgen)" "$STAGING/job.plist"
 fi
 trap rollback EXIT
 if [[ "$fresh" == no ]]; then

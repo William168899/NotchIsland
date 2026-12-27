@@ -4,7 +4,7 @@ import CoreLocation
 import Network
 import UniformTypeIdentifiers
 
-enum IslandPage { case home, chat, weather, camera }
+enum IslandPage { case home, chat, weather, camera, clipboard }
 
 // Keep the cadence independent of SwiftUI updates and AppleScript sampling jitter.
 final class PlaybackClock: ObservableObject {
@@ -186,6 +186,7 @@ final class IslandWeather: ObservableObject {
     private struct Matches: Decodable { let results: [City]? }
     private let prefs: UserDefaults
     private let location: WeatherLocationSource
+    var locationAccess: CLAuthorizationStatus { location.authorization }
     private let session: URLSession
     private let locationTimeout: Duration
     private let promptTimeout: Duration

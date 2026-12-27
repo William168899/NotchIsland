@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Margin Study · Selection check</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #13161c;
+         color: #f4f6fc; font: 17px/1.55 system-ui, sans-serif }
+  main { width: min(34rem, 90vw); padding: 2rem 0; text-align: center }
+  h1 { font-size: 1.75rem; line-height: 1.2; letter-spacing: -.03em }
+  p { color: #c5cddd; margin: 1rem auto; max-width: 28rem }
+  kbd { font: inherit; font-weight: 600; color: white; white-space: nowrap }
+  .sample { margin: 2.25rem auto; display: grid; place-items: center; width: min(24rem, 86vw);
+            height: 10rem; background: white; color: #10131b; font: 500 42px system-ui, sans-serif;
+            border-radius: 18px; outline: 2px dashed #85c8fd; outline-offset: 7px }
+  details { color: #c5cddd }
+  summary { color: #99d0ff; cursor: pointer }
+</style>
+<main>
+  <h1>Try Margin Study in Chrome</h1>
+  <p>Press <kbd>Control + Option + R</kbd> and drag a box around the equation inside the white card.</p>
+  <div class="sample">18 + 6 =</div>
+  <details>
+    <summary>Check the result</summary>
+    <p>The notch should show <strong>24</strong>. Click the book in the notch to read the explanation again.</p>
+  </details>
+</main>
+</html>

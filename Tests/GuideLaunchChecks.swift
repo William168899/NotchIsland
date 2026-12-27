@@ -1,0 +1,127 @@
+import AppKit
+import CoreLocation
+
+// This executable links the actual guide to inert stand-ins for the app and
+// permission owners. Any action that could open another app fails the test.
+enum IslandPage { case chat, clipboard }
+enum MusicPlayer: CaseIterable {
+    case music, spotify, youtube
+    var label: String { String(describing: self) }
+    var bundleID: String { "test.notchisland.no-player." + label }
+    var applicationURL: URL? { nil }
+}
+final class Model {
+    var settingUp = InstallGuide.pending()
+    var defaultPlayer = MusicPlayer.music
+    var resumed = 0
+    func readMusic() { resumed += 1 }
+}
+enum Companion: CaseIterable {
+    case study, clipboard, snapPaste
+    var name: String { String(describing: self) }
+}
+enum CompanionWire { static let ok = Data([1]) }
+enum StudyReadiness { case ready, screenPermission }
+final class CompanionCenter {
+    var online: Set<Companion> = [.study]
+    var studyReadiness = StudyReadiness.screenPermission
+    var studyGuidance = "Sample"
+    var paste = "ready|permission"
+    var requests = [String]()
+    func enableForSetup(_ app: Companion) { online.insert(app) }
+    func requestStudyPermission() { studyReadiness = .ready }
+    func send(_ helper: Companion, _ command: String, done: (Data?) -> Void = { _ in }) {
+        if command == "setupStatus" {
+            done(Data((helper == .snapPaste ? paste : "running").utf8))
+        } else {
+            requests.append(command)
+            done(CompanionWire.ok)
+        }
+    }
+}
+enum IslandTool { case snapPaste
+    var installed: URL? { nil }
+}
+enum SnapPasteTool { static func open(background: Bool) { fatalError() } }
+enum YouTubeMusicApp {
+    static var installed: URL? { nil }
+    static let privacyPane = ""
+    static func requestAccess() { fatalError() }
+}
+struct BeatRoute {
+    let player: MusicPlayer
+    let hasOutput = false
+    static func resolve(_ player: MusicPlayer) -> BeatRoute? { nil }
+}
+final class BeatMeter {
+    func configure(_ player: MusicPlayer?) { fatalError() }
+    struct Levels { let glow = 0.0 }
+    func levels(at: Date) -> Levels { fatalError() }
+}
+final class IslandWeather {
+    let locationAccess = CLAuthorizationStatus.notDetermined
+    let automatic = false, apple = false
+    enum Phase { case asking, idle }
+    let phase = Phase.idle
+    func select(_ city: String?) { fatalError() }
+}
+final class IslandActivities {
+    let calendarEnabled = false, requestingCalendar = false, watchingDownloads = false
+    func setUpCalendar() { fatalError() }
+    func setUpDownloads() { fatalError() }
+}
+
+@main struct GuideLaunchChecks {
+    @MainActor static func main() {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        precondition(Bundle.main.bundleIdentifier != "com.local.notchisland")
+        let key = "completedInstallGuide"
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        let model = Model()
+        precondition(model.settingUp)
+        let helpers = CompanionCenter()
+        var opened = [IslandPage]()
+        let guide = InstallGuide(model: model, companions: helpers, activities: IslandActivities(),
+                                 weather: IslandWeather()) { opened.append($0) }
+        func windows() -> [NSWindow] { NSApp.windows.filter { $0.title == "Set Up NotchIsland" && $0.contentView != nil } }
+        func row(_ id: GuideRow.Feature) -> GuideRow { guide.rows.first { $0.id == id }! }
+        func open() {
+            guide.open()
+            precondition(windows().count == 1)
+            windows().first!.setFrameOrigin(NSPoint(x: -6000, y: -6000))
+            guide.open()
+            precondition(windows().count == 1)
+            precondition(guide.page == .tools && guide.rows.count == 5)
+        }
+        open()
+        precondition(helpers.requests.isEmpty && model.resumed == 0 && opened.isEmpty)
+        precondition(row(.clipboard).action == .start(.clipboard) && row(.screenshots).action == .start(.snapPaste))
+        guide.perform(row(.clipboard).action)
+        guide.perform(row(.screenshots).action)
+        precondition(row(.clipboard).ready && row(.screenshots).ready && row(.paste).action == .paste)
+        guide.perform(row(.paste).action)
+        precondition(guide.noticeAction == .revealSnap)
+        helpers.paste = "ready|allowed"
+        guide.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+        precondition(row(.paste).ready && guide.message == nil)
+        guide.perform(row(.study).action)
+        precondition(row(.study).ready)
+        guide.perform(row(.answers).action)
+        precondition(helpers.requests == ["allowPaste", "answers"])
+        guide.select(.music)
+        precondition(guide.rows.count == 4)
+        guide.select(.extras)
+        precondition(guide.rows.count == 5)
+        guide.perform(row(.chat).action)
+        precondition(opened == [.chat])
+        guide.finish()
+        precondition(windows().isEmpty && !model.settingUp && model.resumed == 1 && !InstallGuide.pending())
+        open()
+        guide.finish()
+        precondition(windows().isEmpty && model.resumed == 1)
+        print("PASS single setup window, first launch, opt-in, permission refresh, completion and reopening")
+    }
+}

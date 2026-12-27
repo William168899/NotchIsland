@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
+import OSLog
 
-// Both standalone targets use this same versioned, read-only interface.
+// The island and its study helper share this versioned, read-only interface.
 @objc(NotchStudyDisplayV1) protocol NotchStudyDisplay: NSObjectProtocol {
     func accept(_ request: String, reply: @escaping (Bool) -> Void)
     func show(_ kind: String, title: String, detail: String)
@@ -32,9 +33,6 @@ enum StudyLink {
     }
 }
 
-private let studyApplication = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Applications/Margin Study.app")
-
 // The listener hands off the suspended connection once. Only the main queue
 // resumes, retains, or invalidates it after this transfer.
 private struct PendingStudyChannel: @unchecked Sendable {
@@ -62,17 +60,74 @@ private final class StudyInbox: NSObject, NotchStudyDisplay {
     }
 }
 
-// The reader is only entered from an answer. Keep its headline visible while
-// the explanation loads; all other messages return to the normal island.
+// The popup, the inline strip and the explanation have different amounts
+// of space around the text. Measure once per answer with the fonts they use.
+private enum StudyMeasure {
+    static func bounds(_ text: String, size: CGFloat, width: CGFloat = 1600,
+                       detail: Bool = false) -> CGSize {
+        let base = NSFont.systemFont(ofSize: size, weight: detail ? .regular : .semibold)
+        let font = detail ? base : (base.fontDescriptor.withDesign(.rounded).flatMap {
+            NSFont(descriptor: $0, size: size)
+        } ?? base)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = detail ? 3 : 0
+        let rect = (text as NSString).boundingRect(with: NSSize(width: width, height: 2000),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font, .paragraphStyle: paragraph])
+        return CGSize(width: ceil(rect.width), height: ceil(rect.height))
+    }
+
+    static func popup(title: String, font: CGFloat) -> CGSize {
+        // Leading padding, book, gap, close target and trailing padding.
+        let gutters: CGFloat = 21 + 39 + 13 + 8 + 30 + 16
+        let width = min(500, max(248, gutters + bounds(title, size: font).width + 8))
+        let text = bounds(title, size: font, width: width - gutters - 4)
+        return CGSize(width: width, height: min(264, max(60, text.height + 37)))
+    }
+
+    static func inline(_ text: String, width: CGFloat, limit: CGFloat) -> CGFloat {
+        min(limit, max(44, bounds(text, size: 14, width: width - 118).height + 20))
+    }
+
+    static func page(_ title: String, _ detail: String?, notice: Bool) -> CGSize {
+        let font: CGFloat = title.count > 55 ? 16 : 22
+        let titleWidth = bounds(title, size: font).width
+        let detailWidth = detail.map { bounds($0, size: 13, detail: true).width } ?? 0
+        let width = min(504, max(340, max(titleWidth, detailWidth) + 62))
+        var height: CGFloat = 26 + 10 + 1 + 10 + 18 + 6
+        height += bounds(title, size: font, width: width - 54).height
+        if let detail, !detail.isEmpty {
+            height += 7 + bounds(detail, size: 13, width: width - 54, detail: true).height
+        }
+        if notice { height += 28 }
+        return CGSize(width: width, height: min(312, max(104, height)))
+    }
+}
+
+
+// Informational pages use the same layout, without a copy-answer action.
 struct StudyPage: Equatable {
     let title: String
     let detail: String?
+    let bodySize: CGSize
     var waitingForBook: Bool { detail == nil }
+    private(set) var isAnswer = true
+
+    private init(notice title: String, detail: String) {
+        self.title = title
+        self.detail = detail
+        bodySize = StudyMeasure.page(title, detail, notice: true)
+        isAnswer = false
+    }
+
+    static func notice(_ title: String, _ detail: String) -> Self {
+        Self(notice: title, detail: detail)
+    }
 
     init?(kind: String, title: String, detail: String?) {
         guard kind == "answer", !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         self.title = title
         self.detail = detail
+        bodySize = StudyMeasure.page(title, detail, notice: false)
     }
 }
 
@@ -81,25 +136,33 @@ enum StudyPreviewTiming: String, CaseIterable {
     case automatic = "Automatic"
     case extended = "Extended"
 
-    func interval(for count: Int) -> TimeInterval {
-        let normal = min(8.0, 3.6 + Double(max(0, count - 15)) * 0.055)
+    var menuTitle: String {
         switch self {
-        case .quick: return 2.5
-        case .automatic: return normal
-        case .extended: return max(8.0, normal + 3)
+        case .quick: return "Quick · 10 seconds"
+        case .automatic: return "Automatic · 10–15 seconds"
+        case .extended: return "Extended · 15 seconds"
+        }
+    }
+
+    func interval(for count: Int) -> TimeInterval {
+        switch self {
+        case .quick: return 10
+        case .automatic: return 10 + min(5, max(0, Double(count) - 10) / 14)
+        case .extended: return 15
         }
     }
 }
 
-// Use the same monotonic clock for the progress indicator and the timeout.
+// Use a monotonic clock for dismissal, even when the wall clock changes.
 // Pausing never holds a task or relies on a periodic timer in the app delegate.
 struct StudyPreview: Identifiable, Equatable {
     let id = UUID()
     let title: String
     let duration: TimeInterval
     let textSize: CGFloat
-    let lineCount: Int
-    var extraHeight: CGFloat { CGFloat(max(0, lineCount - 2)) * 20 }
+    let bodySize: CGSize
+    let compactHeight: CGFloat
+    let playerHeight: CGFloat
     private var remaining: TimeInterval
     private var started: TimeInterval?
 
@@ -107,16 +170,10 @@ struct StudyPreview: Identifiable, Equatable {
         self.title = title
         duration = timing.interval(for: title.count)
         textSize = title.count > 22 ? 15 : title.count > 14 ? 19 : 23
-        // Measure once at the minimum available width. Keep the compact width
-        // fixed and add only the height needed for the next line or two.
-        let system = NSFont.systemFont(ofSize: textSize, weight: .semibold)
-        let font = system.fontDescriptor.withDesign(.rounded).flatMap {
-            NSFont(descriptor: $0, size: system.pointSize)
-        } ?? system
-        let rect = (title as NSString).boundingRect(with: NSSize(width: 218, height: 180),
-            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
-        let height = ceil(font.ascender - font.descender + font.leading)
-        lineCount = min(4, max(1, Int((rect.height / height).rounded())))
+        bodySize = StudyMeasure.popup(title: title, font: textSize)
+        // Home leaves more room below its controls than the music player.
+        compactHeight = StudyMeasure.inline(title, width: 350, limit: 246)
+        playerHeight = StudyMeasure.inline(title, width: 504, limit: 130)
         remaining = duration
         started = ProcessInfo.processInfo.systemUptime
     }
@@ -138,9 +195,14 @@ struct StudyPreview: Identifiable, Equatable {
 final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
     @Published private(set) var page: StudyPage?
     @Published private(set) var preview: StudyPreview?
+    @Published private(set) var latest: StudyPage?
+    @Published private(set) var lastNotice: StudyPage?
     @Published private(set) var available = true
+    @Published private(set) var working = false
     var canPreview: () -> Bool = { false }
     var expandIsland: () -> Void = {}
+    var showControls: () -> Void = {}
+    var guidance: () -> String = { "Open the controls to review a question." }
     var timing: StudyPreviewTiming {
         get { StudyPreviewTiming(rawValue: UserDefaults.standard.string(forKey: "studyPreviewTiming") ?? "") ?? .automatic }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "studyPreviewTiming") }
@@ -149,20 +211,25 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         get { UserDefaults.standard.object(forKey: "showStudyPreviews") as? Bool ?? true }
         set {
             UserDefaults.standard.set(newValue, forKey: "showStudyPreviews")
-            if !newValue && page == nil { close() }
+            reset()
+            if newValue { subscribe() }
         }
     }
-    private var acceptsPreview: Bool {
-        page == nil && available && previewsEnabled && canPreview()
-    }
+
     private var screensAwake = true
     private var sessionActive = true
+    private var connected = false
     private var listener: NSXPCListener?
     private var request: String?
     private var channel: NSXPCConnection?
     private var channelID: UUID?
     private var accepted = false
+    private var shortOnly = false
+    private var pending: StudyPreview?
     private var timeout: Task<Void, Never>?
+    private var retry: Task<Void, Never>?
+    private var attempts = 0
+    private var awaitingInitial = false
 
     func start() {
         guard listener == nil else { return }
@@ -182,6 +249,13 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         refreshAvailability()
     }
 
+    func connectionChanged(_ live: Bool) {
+        guard live != connected else { return }
+        connected = live
+        reset()
+        if live { subscribe() }
+    }
+
     @objc private func sessionChanged(_ event: Notification) {
         switch event.name {
         case NSWorkspace.screensDidSleepNotification: screensAwake = false
@@ -195,35 +269,49 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     @objc private func refreshAvailability() {
         let enabled = screensAwake && sessionActive && StudyLink.allowed
-        if available != enabled { available = enabled }
-        if !enabled { close() }
+        guard available != enabled else { return }
+        available = enabled
+        if enabled { subscribe() } else { reset() }
     }
 
-    private var running: Bool {
-        NSRunningApplication.runningApplications(withBundleIdentifier: "com.local.marginstudy").contains {
-            !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == studyApplication.standardizedFileURL.path
-        }
-    }
-
-    func openPreview() {
-        guard let preview, acceptsPreview, StudyLink.allowed,
-              let answer = StudyPage(kind: "answer", title: preview.title, detail: nil) else { return }
-        close()
-        refreshAvailability()
-        guard available, running else { return }
-        page = answer
-        expandIsland()
+    // One read-only session mirrors the current result, including requests made
+    // while another island page is in use. Never broadcast content or write it to disk.
+    private func subscribe() {
+        guard available, connected, StudyLink.allowed, previewsEnabled || page != nil,
+              channel == nil, request == nil, attempts < 3 else { return }
+        attempts += 1
         let token = "\(getpid())/\(UUID().uuidString)"
         request = token
-        timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, self.page?.waitingForBook == true else { return }
-            self.close()
+        retry?.cancel()
+        retry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, self.request == token else { return }
+            self.disconnect()
+            self.subscribe()
         }
-        // Only a one-use ID is distributed. No question, reply or screenshot is broadcast.
         DistributedNotificationCenter.default().postNotificationName(
             StudyLink.request, object: token, userInfo: nil, deliverImmediately: true
         )
+    }
+
+    func openPreview() {
+        guard available, StudyLink.allowed else { return }
+        if latest == nil && lastNotice == nil && preview != nil { close(); showControls(); return }
+        openLatest()
+    }
+
+    func openLatest() {
+        guard available, StudyLink.allowed else { return }
+        dismissPreview()
+        guard connected else { showControls(); return }
+        page = lastNotice ?? latest ?? .notice(working ? "Reading your question…" : "No answer yet",
+                                 guidance())
+        expandIsland()
+        if shortOnly { disconnect() }
+        if channel == nil {
+            attempts = 0
+            subscribe()
+        }
     }
 
     func hoverPreview(_ inside: Bool) {
@@ -235,46 +323,77 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     private func scheduleDismissal(for current: StudyPreview) {
         timeout?.cancel()
-        timeout = nil
         guard !current.paused else { return }
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(current.timeLeft)) } catch { return }
             guard let self, self.preview == current else { return }
-            self.close()
+            self.dismissPreview()
         }
     }
 
-    func close() {
+    private func dismissPreview() {
         timeout?.cancel()
         timeout = nil
+        pending = nil
+        if preview != nil { preview = nil }
+    }
+
+    // Pause the countdown while another page or a file drop covers the answer.
+    func refreshPresentation() {
+        guard pending != nil || preview != nil else { return }
+        guard available, previewsEnabled, page == nil, canPreview() else {
+            if var current = preview {
+                current.pause(true)
+                pending = current
+                timeout?.cancel()
+                preview = nil
+            }
+            return
+        }
+        guard var current = pending else { return }
+        pending = nil
+        current.pause(false)
+        preview = current
+        scheduleDismissal(for: current)
+    }
+
+    func close() {
+        dismissPreview()
+        if page != nil { page = nil }
+        if !previewsEnabled { reset() }
+    }
+
+    private func disconnect() {
+        retry?.cancel()
+        retry = nil
         request = nil
         accepted = false
+        shortOnly = false
         channelID = nil
         let old = channel
         channel = nil
-        if page != nil { page = nil }
-        if preview != nil { preview = nil }
         old?.invalidate()
+    }
+
+    private func reset() {
+        disconnect()
+        dismissPreview()
+        attempts = 0
+        working = false
+        page = nil
+        latest = nil
+        lastNotice = nil
     }
 
     func openApplication() {
         guard StudyLink.allowed else { close(); return }
-        guard Bundle(url: studyApplication)?.bundleIdentifier == "com.local.marginstudy" else {
-            close()
-            return
-        }
         close()
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.arguments = ["--show-study-window"]
-        NSWorkspace.shared.openApplication(at: studyApplication, configuration: configuration) { _, error in
-            if error != nil { DispatchQueue.main.async { NSSound.beep() } }
-        }
+        showControls()
     }
 
     nonisolated func listener(_ listener: NSXPCListener, shouldAcceptNewConnection incoming: NSXPCConnection) -> Bool {
-        let executable = studyApplication.appendingPathComponent("Contents/MacOS/MarginStudy")
         guard incoming.effectiveUserIdentifier == getuid(),
-              StudyLink.matches(incoming.processIdentifier, executable: executable) else { return false }
+              Companion.study.matches(incoming.processIdentifier) else { return false }
         let inbox = StudyInbox(self)
         let id = inbox.id
         incoming.exportedInterface = NSXPCInterface(with: NotchStudyDisplay.self)
@@ -282,7 +401,8 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         let finished: @Sendable () -> Void = { [weak self] in
             Task { @MainActor in
                 guard let self, self.channelID == id else { return }
-                self.close()
+                self.disconnect()
+                self.subscribe()
             }
         }
         incoming.interruptionHandler = finished
@@ -291,7 +411,7 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         DispatchQueue.main.async { [weak self] in
             let incoming = pending.connection
             guard let self, self.available, StudyLink.allowed,
-                  (self.page?.waitingForBook == true && self.request != nil) || self.acceptsPreview else {
+                  self.request != nil || self.previewsEnabled else {
                 incoming.invalidate()
                 return
             }
@@ -307,35 +427,119 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     fileprivate func accept(_ token: String, id: UUID) -> Bool {
         guard id == channelID, !accepted, available, StudyLink.allowed else { return false }
-        if page?.waitingForBook == true, request == token {
-            request = nil
+        if request == token {
+            shortOnly = false
         } else {
-            guard acceptsPreview, token.hasPrefix("preview/"),
+            guard previewsEnabled, token.hasPrefix("preview/"),
                   UUID(uuidString: String(token.dropFirst("preview/".count))) != nil else { return false }
+            shortOnly = true
         }
+        request = nil
+        retry?.cancel()
+        attempts = 0
         accepted = true
+        awaitingInitial = !shortOnly
+        if !shortOnly {
+            Logger(subsystem: "com.local.notchisland", category: "Companions")
+                .notice("Margin Study answer channel connected")
+        }
         return true
     }
 
     fileprivate func receive(_ kind: String, title: String, detail: String, id: UUID) {
         guard id == channelID, accepted else { return }
         guard available, StudyLink.allowed else { refreshAvailability(); return }
-        timeout?.cancel()
-        timeout = nil
-        guard let answer = StudyPage(kind: kind, title: title, detail: detail) else { close(); return }
-        if page == nil {
-            guard acceptsPreview, detail.isEmpty else { close(); return }
-            let current = StudyPreview(title: answer.title, timing: timing)
-            preview = current
-            scheduleDismissal(for: current)
-        } else {
-            page = answer
+        let announce = !awaitingInitial
+        awaitingInitial = false
+        updateResult(kind, title: title, detail: detail, announce: announce)
+    }
+
+    func updateResult(_ kind: String, title: String, detail: String, announce: Bool) {
+        guard available, StudyLink.allowed else { return }
+        working = kind == "working"
+        lastNotice = nil
+        if kind == "working" {
+            latest = nil
+            dismissPreview()
+            if page != nil { page = .notice("Reading your question…", title) }
+            return
         }
+        if let answer = StudyPage(kind: kind, title: title, detail: shortOnly ? nil : detail) {
+            latest = answer
+            if page != nil { page = answer; return }
+            guard announce, previewsEnabled else { return }
+            dismissPreview()
+            pending = StudyPreview(title: title, timing: timing)
+            pending?.pause(true)
+        } else {
+            latest = nil
+            dismissPreview()
+            let review = kind == "review"
+            if review, !title.isEmpty {
+                lastNotice = .notice(String(title.prefix(100)), String(detail.prefix(380)))
+            }
+            if page != nil {
+                page = lastNotice ?? (review ? .notice("Check Margin Study", "Open the controls for details or select a larger area.")
+                    : .notice("No answer yet", guidance()))
+            } else if review && announce && previewsEnabled {
+                pending = StudyPreview(title: lastNotice?.title ?? "Check Margin Study", timing: timing)
+                pending?.pause(true)
+            }
+        }
+        refreshPresentation()
     }
 }
 
+
 private let studyMint = Color(red: 0.58, green: 0.89, blue: 0.77)
 private typealias BookState<Value> = SwiftUI.State<Value>
+
+extension Geo {
+    func studySize(_ preview: StudyPreview) -> CGSize {
+        CGSize(width: min(ow, max(notchW + 50, preview.bodySize.width)),
+               height: notchH + preview.bodySize.height)
+    }
+
+    func bookSize(_ page: StudyPage) -> CGSize {
+        CGSize(width: min(ow, max(notchW + 80, page.bodySize.width)),
+               height: notchH + page.bodySize.height)
+    }
+}
+
+struct InlineStudyAnswer: View {
+    let preview: StudyPreview
+    let open: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: open) {
+                HStack(spacing: 10) {
+                    Image(systemName: "book.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(studyMint)
+                        .frame(width: 16)
+                    Text(formatted(preview.title, size: 14))
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .lineLimit(nil).multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(studyMint)
+                }
+                .frame(maxHeight: .infinity).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Open Margin Study explanation for \(preview.title)")
+            Button(action: dismiss) {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
+                    .frame(width: 27, height: 27).contentShape(Circle())
+            }
+            .foregroundStyle(.secondary).accessibilityLabel("Dismiss answer")
+        }
+        .buttonStyle(.plain).padding(.leading, 21).padding(.trailing, 14)
+        .padding(.bottom, 3)
+        .frame(maxHeight: .infinity)
+        .background(studyMint.opacity(preview.paused ? 0.18 : 0.09))
+    }
+}
 
 struct StudyPreviewRow: View {
     let preview: StudyPreview
@@ -394,15 +598,6 @@ struct StudyPreviewRow: View {
     private var emblem: some View {
         ZStack {
             Circle().fill(studyMint.opacity(0.10))
-            Circle().stroke(studyMint.opacity(0.17), lineWidth: 2)
-            if !reduceMotion {
-                TimelineView(.animation(minimumInterval: 1 / 30, paused: preview.paused)) { _ in
-                    Circle()
-                        .trim(from: 0, to: preview.timeLeft / preview.duration)
-                        .stroke(studyMint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                }
-            }
             Image(systemName: preview.paused && !overClose ? "book.fill" : "book.closed.fill")
                 .font(.system(size: 17, weight: .medium))
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
@@ -420,8 +615,8 @@ struct StudyPreviewRow: View {
         return Text(formatted(preview.title, size: size))
             .font(.system(size: size, weight: .semibold, design: .rounded))
             .foregroundStyle(.white)
-            .lineLimit(max(2, preview.lineCount))
-            .minimumScaleFactor(0.90)
+            .lineLimit(11)
+            .minimumScaleFactor(0.95)
             .multilineTextAlignment(.leading)
             .opacity(appeared ? 1 : 0)
             .offset(y: appeared || reduceMotion ? 0 : -3)
@@ -442,7 +637,7 @@ struct IslandStudyView: View {
                 Image(systemName: "book.fill").foregroundStyle(studyMint)
                 Text("Margin Study").font(.system(size: 13, weight: .semibold))
                 Spacer(minLength: 4)
-                if !page.waitingForBook {
+                if page.isAnswer && !page.waitingForBook {
                     Button {
                         guard StudyLink.allowed else { return }
                         let clipboard = NSPasteboard.general
@@ -464,7 +659,7 @@ struct IslandStudyView: View {
                 Button(action: open) {
                     Image(systemName: "arrow.up.forward.square").frame(width: 26, height: 26).contentShape(Rectangle())
                 }
-                .help("Open Margin Study").accessibilityLabel("Open Margin Study")
+                .help("Show Margin Study controls").accessibilityLabel("Show Margin Study controls")
                 Button(action: close) {
                     Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
                         .frame(width: 22, height: 22).background(.white.opacity(0.13), in: Circle())
@@ -495,12 +690,17 @@ struct IslandStudyView: View {
                         .foregroundStyle(.white.opacity(0.82)).lineSpacing(3)
                         .transition(.opacity)
                 }
+                if !page.isAnswer {
+                    Button("Show controls…", action: open)
+                        .buttonStyle(.plain).foregroundStyle(studyMint)
+                }
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, 6)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: page.waitingForBook)
         }
+        .scrollBounceBehavior(.basedOnSize)
         .id(page.title)
     }
 }

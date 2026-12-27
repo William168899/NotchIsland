@@ -19,7 +19,7 @@ export NOTARY_PROFILE='<Keychain profile name>'
 bash packaging/build.sh 1.1.11 --notarize
 ```
 
-The build signs the player first and Setup second with Hardened Runtime and secure timestamps. It waits for Apple to accept the submission, attaches the verification tickets to both apps, then creates a fresh ZIP. The tests check the signatures, tickets and macOS distribution policy on the extracted apps and the installed copy in a temporary home. If a check fails, the build stops before placing the ZIP in the notarized release folder.
+The build signs the nested helpers, then the player, then Setup with Hardened Runtime and secure timestamps. It waits for Apple to accept the submission, attaches the verification tickets to all signed bundles, then creates a fresh ZIP. The tests check the signatures, tickets and macOS distribution policy on the extracted apps and the installed copy in a temporary home. If a check fails, the build stops before placing the ZIP in the notarized release folder.
 
 For the example version, the finished files are in `Release/notarized/1.1.11/`. To repeat the checks without submitting again, run `bash packaging/test.sh Release/notarized/1.1.11 --notarized`.
 
