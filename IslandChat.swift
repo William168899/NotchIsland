@@ -35,7 +35,11 @@ enum ChatAPI {
         struct Catalog: Decodable { let models: [ChatModel] }
         let (data, response) = try await transport.data(for: request("/models", session))
         try ChatTransport.check(response)
-        let models = try JSONDecoder().decode(Catalog.self, from: data).models.filter { $0.visibility == "list" }
+        var seen = Set<String>()
+        let models = try JSONDecoder().decode(Catalog.self, from: data).models.filter {
+            $0.visibility == "list" && !$0.slug.isEmpty &&
+                $0.slug == $0.slug.trimmingCharacters(in: .whitespacesAndNewlines) && seen.insert($0.slug).inserted
+        }
         guard !models.isEmpty else { throw ChatIssue.noModels }
         return models
     }
@@ -143,7 +147,10 @@ final class IslandChat: ObservableObject {
         return history + [ChatExchange(id: replyID, question: question, answer: incoming)]
     }
     @Published var activity = Activity.idle
-    @Published var issue: ChatIssue?
+    @Published private(set) var issue: ChatIssue?
+    // A browser or network error can replace the message without replacing
+    // the rejected session. Keep the reconnect action available in that case.
+    @Published private(set) var needsSignIn = false
     @Published var welcome = false
     @Published var revokeFailed = false
     @Published private var session: ChatSession?
@@ -158,14 +165,14 @@ final class IslandChat: ObservableObject {
     var setupState: GuideRow.ChatState? {
         if activity == .authorizing || activity == .loading || activity == .signingOut { return .checking }
         if issue == .keychain { return .verify }
-        if issue == .expired || issue == .invalidLogin || issue == .noPlan || issue == .noModels { return .reconnect }
+        if needsSignIn || issue == .noModels { return .reconnect }
         guard loaded else { return nil }
         guard connected else { return .signedOut }
         if issue == .limit { return .limit }
         return ready ? .connected : .verify
     }
     var connected: Bool { session != nil }
-    var ready: Bool { connected && !models.isEmpty && issue != .expired && issue != .noPlan && issue != .invalidLogin }
+    var ready: Bool { connected && !models.isEmpty && !needsSignIn }
     var busy: Bool { activity != .idle }
     var canSend: Bool {
         ready && !busy && !selection.isEmpty && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -174,6 +181,7 @@ final class IslandChat: ObservableObject {
     private func run(_ state: Activity, work: @escaping () async throws -> Void) {
         guard !busy else { return }
         activity = state
+        let priorIssue = issue
         issue = nil
         operation = Task {
             defer {
@@ -181,9 +189,21 @@ final class IslandChat: ObservableObject {
                 operation = nil
                 activity = .idle
             }
-            do { try await work() }
-            catch {
-                if !Task.isCancelled { issue = error as? ChatIssue ?? .disconnected }
+            do {
+                try Task.checkCancellation()
+                try await work()
+            } catch {
+                if Task.isCancelled {
+                    // Canceling a reconnect does not make an expired session usable.
+                    if state == .authorizing { issue = priorIssue }
+                } else {
+                    let failure = error as? ChatIssue ?? .disconnected
+                    if failure == .expired || failure == .invalidLogin || failure == .noPlan {
+                        needsSignIn = true
+                        setModels([])
+                    }
+                    issue = failure
+                }
             }
         }
     }
@@ -216,6 +236,7 @@ final class IslandChat: ObservableObject {
     private func loadModels() async throws {
         let choices = try await ChatAPI.models(currentSession())
         try Task.checkCancellation()
+        needsSignIn = false
         setModels(choices)
         welcome = !preferences.bool(forKey: "chat.welcomed")
     }
@@ -239,14 +260,16 @@ final class IslandChat: ObservableObject {
 
     func reload() { run(.loading) { try await self.loadModels() } }
 
-    func connect(newAccount: Bool = false) {
+    func connect(newAccount: Bool = false,
+                 signIn: @escaping @MainActor (ChatSession?, Bool) async throws -> ChatSession = ChatLogin.connect) {
         run(.authorizing) {
-            let login = try await ChatLogin.connect(previous: self.session, newAccount: newAccount)
+            let login = try await signIn(self.session, newAccount)
             if self.session?.subject != login.subject {
                 self.clear()
                 self.preferences.removeObject(forKey: "chat.model")
             }
             self.session = login
+            self.needsSignIn = false
             self.loaded = true
             self.activity = .loading
             self.models = []
@@ -277,6 +300,7 @@ final class IslandChat: ObservableObject {
             self.selection = ""
             self.welcome = false
             self.session = nil
+            self.needsSignIn = false
         }
     }
 
@@ -598,7 +622,7 @@ struct ChatPage: View {
             Text("Ask from the island").font(.system(size: 20, weight: .semibold))
             Text(chat.issue?.message ?? "Use your ChatGPT plan. This chat stays separate\nfrom your ChatGPT history.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-            if chat.connected && chat.issue != .expired && chat.issue != .invalidLogin && chat.issue != .noPlan {
+            if chat.connected && !chat.needsSignIn {
                 Button("Reload Models") { chat.reload() }.bold()
             } else if chat.issue == .keychain {
                 Button("Try Again") { chat.retryKeychain() }.bold()

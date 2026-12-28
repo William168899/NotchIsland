@@ -2,9 +2,9 @@
 
 # Notcha
 
-## [Download Notcha for Mac ↓](https://github.com/William168899/NotchIsland/releases/latest/download/Notcha-Setup.zip)
+## [Download Notcha for Mac ↓](https://github.com/William168899/Notcha/releases/latest/download/Notcha-Setup.zip)
 
-**Version 2.0.3** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/NotchIsland/releases/tag/v2.0.3)
+**Version 2.0.3** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/Notcha/releases/tag/v2.0.3)
 
 Move your pointer to the top center of your screen and pause. Notcha opens a panel where you can change songs, start a timer, check the weather or grab something you copied. Drag a file to the panel to keep it handy or send it with AirDrop.
 
@@ -29,6 +29,10 @@ Move your pointer to the top center of your screen and pause. Notcha opens a pan
 Setup installs `~/Applications/Notcha.app` and starts it at login. When you update from `NotchIsland.app`, Setup moves your installation to the new name and keeps your menu bar preference. If startup fails, Setup restores the previous app, login item and compatibility link. Once the new app is running, Setup moves recognized, signed copies of the same or older version to the Trash in your personal Applications folder. If you open Setup from Downloads, it also checks Downloads, including the installer itself. You can restore items from the Trash. Setup skips newer versions, other running copies, shared applications and subfolders. Download Setup again to update or uninstall.
 
 </details>
+
+### Changes since the 2.0.3 download
+
+The [2.0.3 release](https://github.com/William168899/Notcha/releases/tag/v2.0.3) contains the original installer. The latest [source build](#build-from-source) still reports 2.0.3 and includes additional fixes for timers after sleep, playback when tracks share a title, clipboard errors and chat drafts after reconnecting.
 
 ## Choose your tools
 
@@ -180,7 +184,7 @@ Press **⌘V** where you want to paste the image. SnapPaste only needs access to
 
 ## Update notifications
 
-Once a day, Notcha checks the public [latest GitHub release](https://github.com/William168899/NotchIsland/releases/latest). A newer stable version gets a brief island notice and a persistent link in the Notcha menu. **Check for Updates…** checks immediately. Turn off **Automatically Check for Updates** to check only on demand. Downloading and installing remain manual.
+Once a day, Notcha checks the public [latest GitHub release](https://github.com/William168899/Notcha/releases/latest). A newer stable version gets a brief island notice and a persistent link in the Notcha menu. **Check for Updates…** checks immediately. Turn off **Automatically Check for Updates** to check only on demand. Downloading and installing remain manual.
 
 ## Local weather
 
@@ -275,8 +279,8 @@ Keep a display connected while updating. Setup checks the visible island and bot
 Developers can build the app and its three helpers with Xcode and the macOS 26 SDK or later. The helper sources are in [Suite](Suite). Both build paths sign the helpers inside `Notcha.app/Contents/Helpers` before signing the outer app.
 
 ```sh
-git clone https://github.com/William168899/NotchIsland.git
-cd NotchIsland
+git clone https://github.com/William168899/Notcha.git
+cd Notcha
 bash install.sh
 ```
 

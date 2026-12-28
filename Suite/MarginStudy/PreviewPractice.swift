@@ -46,7 +46,10 @@ final class PreviewPractice: ObservableObject {
     @Published private(set) var planIssue: ChatGPTError?
     @Published private(set) var permissionRequired = false
     @Published private(set) var hotkeyIssue: String?
-    @Published private(set) var showsPreview = false
+    @Published private var showingCaptureResult = false
+    // An in-progress drag temporarily owns the menu. Canceling it reveals
+    // whichever result was visible, including an answer from the editor.
+    var showsPreview: Bool { stage != nil || showingCaptureResult }
     @Published private(set) var canCaptureFromMenu = false
     @Published private(set) var hasPermission = CGPreflightScreenCaptureAccess()
     @Published var provider: PracticeProviderKind {
@@ -209,16 +212,20 @@ final class PreviewPractice: ObservableObject {
         start(in: source, pointer: pointer)
     }
 
-    private func start(in source: NSRunningApplication, pointer: CGPoint? = nil) {
+    func beginSelection() -> UUID {
         cancel()
         let id = UUID()
         requestID = id
-        showsPreview = true
         needsContext = nil
         issue = nil
         planIssue = nil
         permissionRequired = false
         stage = .locating
+        return id
+    }
+
+    private func start(in source: NSRunningApplication, pointer: CGPoint? = nil) {
+        let id = beginSelection()
         let configuration = self.configuration
 
         task = Task {
@@ -260,6 +267,7 @@ final class PreviewPractice: ObservableObject {
                 }
                 planIssue = error as? ChatGPTError
                 issue = error.localizedDescription
+                showingCaptureResult = true
                 revealResult = true
             }
         }
@@ -268,6 +276,7 @@ final class PreviewPractice: ObservableObject {
     // Keep a completed answer independent of the selection in progress. Never
     // keep the captured pixels after the provider finishes.
     func complete(_ answer: PracticeAnswer) {
+        showingCaptureResult = true
         if answer.status == .needsContext {
             needsContext = MenuAnswer(capture: answer).explanation
         } else {
@@ -294,7 +303,7 @@ final class PreviewPractice: ObservableObject {
 
     func showEditorAnswer() {
         cancel()
-        showsPreview = false
+        showingCaptureResult = false
     }
 
     func cancel() {

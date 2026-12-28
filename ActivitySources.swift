@@ -27,8 +27,8 @@ struct IslandRelease: Decodable {
     let tag_name: String
     let draft: Bool
     let prerelease: Bool
-    static let endpoint = URL(string: "https://api.github.com/repos/William168899/NotchIsland/releases/latest")!
-    static let page = URL(string: "https://github.com/William168899/NotchIsland/releases/latest")!
+    static let endpoint = URL(string: "https://api.github.com/repos/William168899/Notcha/releases/latest")!
+    static let page = URL(string: "https://github.com/William168899/Notcha/releases/latest")!
 
     static func newer(_ tag: String, than installed: String) -> Bool {
         guard let version = IslandVersion(tag), let local = IslandVersion(installed) else { return false }

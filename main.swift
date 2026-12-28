@@ -445,7 +445,8 @@ struct Track {
     @Published var playing = false
     @Published var pos: Double = 0
     @Published var dur: Double = 0
-    @Published var scrubProgress: Double?
+    @Published private var scrub: (owner: UUID, progress: Double)?
+    var scrubProgress: Double? { scrub?.progress }
     @Published var art: NSImage?
     @Published var palette = AlbumPalette.graphite
     @Published private(set) var power: IslandPower?
@@ -488,7 +489,7 @@ struct Track {
     @Published var lyrics: [LyricLine] = []
     @Published var plainLyrics = ""
     @Published var lyricsStatus = ""
-    private var lyricsKey = ""
+    private(set) var lyricsKey = ""
     private var timing: LyricTiming?
     struct Take {
         let index: Int
@@ -780,6 +781,7 @@ struct Track {
         if t?.key != lyricsKey {
             artworkRetries = ArtworkRetry()
             pausedLyricPosition = nil
+            if scrub != nil { scrub = nil }
             if pendingPosition != nil { endYouTubeSeek() }
             spotifyCoverTask?.cancel()
             spotifyCoverTask = nil
@@ -793,7 +795,9 @@ struct Track {
             return
         }
         if !startingPlayer { MusicPlayer(rawValue: t.app)?.remember(t) }
-        if t.playing || abs(t.pos - pos) > 1.25 { pausedLyricPosition = nil }
+        // Keep the display lead on pause, but follow even a short external
+        // seek as soon as the paused player reports a different position.
+        if t.playing || t.pos != pos { pausedLyricPosition = nil }
         if playing && !t.playing && t.key == lyricsKey && abs(t.pos - livePos(at: t.sampledAt)) <= 1.5 {
             pausedLyricPosition = min(t.dur, max(t.pos, lyricPosition(at: t.sampledAt)))
         }
@@ -809,13 +813,7 @@ struct Track {
         if newTrack {
             youtubeCalibration = nil
             lyricsKey = t.key
-            lyricsTask?.cancel()
-            let timed = t.musicLyrics.isEmpty ? [] : Model.parseLRC(t.musicLyrics, duration: t.dur)
-            if timed.contains(where: { !$0.text.isEmpty }) {
-                setLyrics(timed)
-                plainLyrics = ""
-                lyricsStatus = ""
-            } else {
+            if t.musicLyrics.isEmpty || !useLocalLyrics(t.musicLyrics) {
                 setLyrics([])
                 plainLyrics = t.musicLyrics
                 fetchLyrics(title: t.title, artist: t.artist, album: t.album, dur: t.dur, key: t.key)
@@ -1190,6 +1188,17 @@ struct Track {
         }
     }
 
+    func useLocalLyrics(_ source: String) -> Bool {
+        let lines = Self.parseLRC(source, duration: dur)
+        guard lines.contains(where: { !$0.text.isEmpty }) else { return false }
+        lyricsTask?.cancel()
+        lyricsTask = nil
+        plainLyrics = ""
+        lyricsStatus = ""
+        setLyrics(lines)
+        return true
+    }
+
     func importLyrics() {
         let key = lyricsKey
         let picker = NSOpenPanel()
@@ -1197,14 +1206,23 @@ struct Track {
         picker.begin { [weak self] result in
             guard let self, result == .OK, key == self.lyricsKey, let url = picker.url,
                   let source = try? String(contentsOf: url, encoding: .utf8) else { return }
-            let lines = Model.parseLRC(source, duration: self.dur)
-            guard !lines.isEmpty else { NSSound.beep(); return }
-            self.setLyrics(lines)
+            if !self.useLocalLyrics(source) { NSSound.beep() }
         }
     }
 
     func livePos(at date: Date) -> Double {
         playing ? min(dur, pos + date.timeIntervalSince(posStamp)) : pos
+    }
+
+    // The full player and island can both have a seek bar on screen.
+    // Canceling one gesture must not clear the other bar's preview.
+    func previewScrub(_ progress: Double?, owner: UUID, track: String) {
+        guard let progress else {
+            if scrub?.owner == owner { scrub = nil }
+            return
+        }
+        guard track == lyricsKey, dur > 0, progress.isFinite else { return }
+        scrub = (owner, max(0, min(1, progress)))
     }
 
     func seek(to seconds: Double) {
@@ -1463,8 +1481,11 @@ struct SeekBar: View {
     var height: CGFloat = 4
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @LyricState private var hovered = false
+    @LyricState private var owner = UUID()
+    @GestureState private var dragFraction: Double?
 
     var body: some View {
+        let track = model.lyricsKey
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
                                 paused: !model.playing && model.scrubProgress == nil && model.pendingPosition == nil)) { timeline in
             GeometryReader { geo in
@@ -1514,22 +1535,23 @@ struct SeekBar: View {
                 .onHover { hovered = $0 && model.dur > 0 }
                 .gesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged { value in
+                        .updating($dragFraction) { value, fraction, _ in
                             guard model.dur > 0, geo.size.width > 0 else { return }
-                            model.scrubProgress = Double(max(0, min(1, value.location.x / geo.size.width)))
+                            fraction = Double(value.location.x / geo.size.width)
                         }
                         .onEnded { value in
-                            guard model.dur > 0, geo.size.width > 0 else {
-                                model.scrubProgress = nil
-                                return
-                            }
+                            guard model.lyricsKey == track, model.dur > 0, geo.size.width > 0 else { return }
                             let fraction = Double(max(0, min(1, value.location.x / geo.size.width)))
                             model.seek(to: fraction * model.dur)
-                            model.scrubProgress = nil
                         }
                 )
+                .id(track)
             }
         }
+        .onChange(of: dragFraction) { _, value in
+            model.previewScrub(value, owner: owner, track: track)
+        }
+        .onDisappear { model.previewScrub(nil, owner: owner, track: track) }
         .frame(height: height + 8)
         .accessibilityLabel("Song position")
     }
@@ -1607,7 +1629,7 @@ struct LyricsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: full ? .leading : .center)
                 }
-                .id([m.title, m.artist])
+                .id(m.lyricsKey)
             } else if m.lyrics.isEmpty {
                 if full {
                     VStack(spacing: 16) {
@@ -1637,7 +1659,7 @@ struct LyricsView: View {
                 }
             } else {
                 LyricScroller(m: m, full: full)
-                    .id([m.title, m.artist])
+                    .id(m.lyricsKey)
             }
         }
         .frame(height: full ? nil : 42)
@@ -1659,11 +1681,12 @@ private struct LyricScroller: View {
         GeometryReader { bounds in
             let fontSize = full ? min(54, max(21, min(bounds.size.width / 15.8, bounds.size.height / 15))) : 17
             let padding = full ? bounds.size.height / 2 : 0
+            let lines = m.lyrics
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: 0) {
-                        ForEach(m.lyrics.indices, id: \.self) { i in
-                            line(i, size: fontSize).id(i)
+                        ForEach(lines.indices, id: \.self) { i in
+                            line(lines[i], index: i, size: fontSize).id(i)
                         }
                     }
                     .padding(.top, padding)
@@ -1746,8 +1769,7 @@ private struct LyricScroller: View {
         }
     }
 
-    private func line(_ i: Int, size: CGFloat) -> some View {
-        let lyric = m.lyrics[i]
+    private func line(_ lyric: LyricLine, index i: Int, size: CGFloat) -> some View {
         let text = lyric.text.isEmpty ? "♪" : lyric.text
         let dim = contrast == .increased ? 0.72 : full ? (abs(i - active) <= 1 ? 0.65 : 0.50) : 0.59
         let unsung = contrast == .increased ? 0.63 : full ? 0.56 : 0.46
@@ -4419,7 +4441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let weather = IslandWeather()
     private lazy var guide = InstallGuide(model: model, companions: companions, activities: activities,
                                           weather: weather) { [weak self] page in
-        guard let self, !self.model.overlayHidden else { return }
+        guard let self else { return }
         self.setOpen(true)
         self.model.page = page
     }

@@ -9,7 +9,150 @@ import IOKit.ps
     try checkDownloadEvents()
     try checkFolderRecovery()
     checkReleaseVersions()
+    checkActivityTransitions()
+    checkExternalReadings()
     checkActivityUI()
+    checkCalendarPermissions()
+}
+
+@MainActor private final class CalendarFixture: ActivityCalendar {
+    var allowed = true
+    var requests = [@MainActor @Sendable ([IslandAppointment]) -> Void]()
+    func request(_ completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        preconditionFailure("Checking for permission changes must never prompt")
+    }
+    func fetch(now: Date, completion: @escaping @MainActor @Sendable ([IslandAppointment]) -> Void) {
+        requests.append(completion)
+    }
+}
+
+@MainActor private func checkCalendarPermissions() {
+    let domain = "NotchIsland.Calendar." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: domain)!
+    defer { prefs.removePersistentDomain(forName: domain) }
+    prefs.set(false, forKey: "activities.updates")
+    prefs.set(true, forKey: "activities.calendar")
+    let calendar = CalendarFixture()
+    let activities = IslandActivities(prefs: prefs, calendarAllowed: { calendar.allowed }, makeCalendar: { calendar })
+    let menu = NSMenu()
+    activities.addMenu(to: menu)
+    let live = menu.item(withTitle: "Live Activities")!.submenu!
+    let item = live.item(withTitle: "Upcoming Events")!
+    let now = Date()
+    let appointment = IslandAppointment(id: "event", title: "Class", start: now.addingTimeInterval(300))
+    activities.tick(power: nil, now: now)
+    calendar.requests.removeFirst()([appointment])
+    precondition(activities.current?.title == "Class" && item.state == .on)
+    calendar.allowed = false
+    activities.tick(power: nil, now: now.addingTimeInterval(1))
+    precondition(activities.current == nil && item.state == .off && prefs.bool(forKey: "activities.calendar"))
+    calendar.allowed = true
+    activities.tick(power: nil, now: now.addingTimeInterval(2))
+    precondition(item.state == .on && calendar.requests.count == 1)
+    let stale = calendar.requests.removeFirst()
+    calendar.allowed = false
+    activities.tick(power: nil, now: now.addingTimeInterval(3))
+    calendar.allowed = true
+    activities.tick(power: nil, now: now.addingTimeInterval(4))
+    stale([appointment])
+    precondition(activities.current == nil)
+    calendar.requests.removeFirst()([appointment])
+    precondition(activities.current?.title == "Class")
+    activities.tick(power: nil, now: now.addingTimeInterval(65))
+    calendar.allowed = false
+    calendar.requests.removeFirst()([appointment])
+    precondition(activities.current == nil && item.state == .off)
+    print("PASS calendar revocation, automatic regrant, menu state and stale fetch rejection")
+}
+
+@MainActor private func checkActivityTransitions() {
+    let domain = "NotchIsland.Transitions." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: domain)!
+    defer { prefs.removePersistentDomain(forName: domain) }
+    prefs.set(false, forKey: "activities.updates")
+    let activities = IslandActivities(prefs: prefs)
+    let now = Date()
+    func power(_ connected: Bool, _ charging: Bool) {
+        activities.tick(power: .init(percent: 55, connected: connected, charging: charging), now: now)
+    }
+    power(false, false)
+    power(true, false)
+    power(true, true)
+    precondition(activities.current?.battery?.charging == true)
+    power(true, false)
+    precondition(activities.current?.battery?.charging == false && activities.current?.title == "Power connected")
+    power(false, false)
+
+    let first = HeadphoneSnapshot(route: .init(uid: "a", name: "AirPods A"))
+    let fallback = HeadphoneSnapshot(route: .init(uid: "b", name: "AirPods B"))
+    activities.headphonesChanged(first, announce: true, now: now)
+    precondition(activities.current?.headphones == first)
+    activities.headphonesChanged(fallback, announce: false, now: now)
+    precondition(activities.current == nil, "The previous output is no longer connected")
+
+    var timer = IslandCountdown(label: "Tea", remaining: 1, deadline: now.addingTimeInterval(1))
+    activities.timersChanged([timer], now: now)
+    func notify(_ name: Notification.Name) { activities.sessionChanged(Notification(name: name)) }
+    notify(NSWorkspace.sessionDidResignActiveNotification)
+    notify(NSWorkspace.screensDidSleepNotification)
+    notify(NSWorkspace.willSleepNotification)
+    timer.completed = true
+    timer.deadline = nil
+    timer.remaining = 0
+    activities.timersChanged([timer])
+    notify(.init("com.apple.screenIsLocked"))
+    notify(NSWorkspace.didWakeNotification)
+    notify(NSWorkspace.screensDidWakeNotification)
+    precondition(activities.inactive && activities.current == nil)
+    notify(NSWorkspace.sessionDidBecomeActiveNotification)
+    precondition(activities.inactive && activities.current == nil)
+    notify(.init("com.apple.screenIsUnlocked"))
+    precondition(!activities.inactive && activities.current?.kind == .timerDone)
+    activities.timersChanged([])
+    notify(NSWorkspace.screensDidSleepNotification)
+    activities.timersChanged([timer])
+    activities.timersChanged([])
+    notify(NSWorkspace.screensDidWakeNotification)
+    precondition(!activities.inactive && activities.current == nil)
+    print("PASS charging and output changes, overlapping sleep and session events, background timer completion")
+}
+
+private final class CitySearchFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        precondition(url.host == "geocoding-api.open-meteo.com")
+        let failure = url.query?.contains("name=retry") == true
+        let response = HTTPURLResponse(url: url, statusCode: failure ? 429 : 200,
+                                       httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data((failure ? #"{"error":true}"# : "{}").utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor private func checkExternalReadings() {
+    precondition(YouTubeSong(title: "Sample", artist: "Demo", playing: true,
+                             position: 1, duration: .greatestFiniteMagnitude) == nil)
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [CitySearchFixture.self]
+    let transport = URLSession(configuration: config)
+    let domain = "NotchIsland.Search." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: domain)!
+    defer {
+        prefs.removePersistentDomain(forName: domain)
+        transport.invalidateAndCancel()
+    }
+    let weather = IslandWeather(prefs: prefs, session: transport)
+    for (name, expected) in [("retry", "Search failed. Try again."), ("none", "No cities found.")] {
+        weather.find(name)
+        let deadline = Date().addingTimeInterval(3)
+        while weather.searching && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(!weather.searching && weather.searchError == expected)
+    }
+    print("PASS oversized player duration and failed versus empty weather searches")
 }
 
 private func checkPowerEvents() {
@@ -241,6 +384,8 @@ private final class ReleaseFixture: URLProtocol {
 }
 
 @MainActor private func checkReleaseVersions() {
+    precondition(IslandRelease.endpoint.absoluteString == "https://api.github.com/repos/William168899/Notcha/releases/latest")
+    precondition(IslandRelease.page.absoluteString == "https://github.com/William168899/Notcha/releases/latest")
     precondition(IslandRelease.newer("v1.10.0", than: "1.9.99"))
     precondition(!IslandRelease.newer("v1.1.10", than: "1.2.0"))
     precondition(!IslandRelease.newer("v1.2.0", than: "1.2.0"))

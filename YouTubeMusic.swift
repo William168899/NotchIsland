@@ -225,8 +225,10 @@ struct YouTubeSong: Equatable {
         let byline = artist.components(separatedBy: " • ").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let prefix = byline + " - "
         if !byline.isEmpty && name.lowercased().hasPrefix(prefix.lowercased()) { name.removeFirst(prefix.count) }
+        // WebKit can supply a raw accessibility maximum when the clock is
+        // missing. Bound it like the native players before converting to Int.
         guard !name.isEmpty, position.isFinite, duration.isFinite, position >= 0,
-              duration > 0, position <= duration else { return nil }
+              duration > 0, duration <= 86_400_000, position <= duration else { return nil }
         self.title = name
         self.artist = byline
         self.playing = playing

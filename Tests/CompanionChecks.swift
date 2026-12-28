@@ -135,10 +135,11 @@ func checkCompanions() throws {
     let item = ClipListing.Entry(id: UUID(), kind: "Text", title: "Sample", detail: "6 characters", preview: nil)
     let fixture = try! PropertyListEncoder().encode(ClipListing(paused: false, total: 1, newest: item.id, entries: [item]))
     var closed = false
+    var copyResult: Data? = CompanionWire.ok
     model.begin { action, argument, reply in
         if action == "list" { callbacks.append(reply) }
         if action == "close" { closed = true }
-        if action == "copy" { precondition(argument == item.id.uuidString); reply(CompanionWire.ok) }
+        if action == "copy" { precondition(argument == item.id.uuidString); reply(copyResult) }
     }
     func waitForRequests(_ count: Int) {
         let limit = Date().addingTimeInterval(2)
@@ -165,8 +166,32 @@ func checkCompanions() throws {
     print("Passed three consecutive copies without closing, losing search or resetting the filter.")
     model.reload()
     waitForRequests(3)
-    model.end()
+    copyResult = nil
+    model.perform("copy", id: item.id) { pasted += 1 }
     callbacks[2](fixture)
+    model.historyChanged()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    precondition(model.message != nil && !model.refreshing && pasted == 3 && callbacks.count == 3)
+    precondition(model.listing == nil && model.copied == nil && model.rows.isEmpty)
+    model.reload()
+    waitForRequests(4)
+    callbacks[3](fixture)
+    precondition(model.message == nil && model.rows.first?.id == item.id)
+    print("PASS failed clipboard copy stays visible across stale replies until explicit refresh")
+    model.clearing = item.id
+    model.reload()
+    waitForRequests(5)
+    callbacks[4](nil)
+    precondition(model.message != nil && model.clearing == nil && model.listing == nil)
+    model.reload()
+    waitForRequests(6)
+    callbacks[5](fixture)
+    precondition(model.message == nil && model.clearing == nil && model.rows.first?.id == item.id)
+    print("PASS failed history refresh drops stale controls and pending clear confirmation")
+    model.reload()
+    waitForRequests(7)
+    model.end()
+    callbacks[6](fixture)
     precondition(closed && model.listing == nil && model.rows.isEmpty && model.search.isEmpty && model.copied == nil)
     print("Passed clipboard filters, stale search rejection, restore acknowledgement and clearing previews on close.")
 }

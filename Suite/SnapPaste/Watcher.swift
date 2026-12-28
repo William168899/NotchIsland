@@ -25,7 +25,7 @@ final class ScreenshotWatcher: @unchecked Sendable {
     private var stopped = false
     private var known = Set<CaptureID>()
     private var pending: [CaptureID: Capture] = [:]
-    private var decoding = false
+    // Keep the newest ID as a watermark even after it leaves pending.
     private var latest: Capture?
     private var lastFailure: Int32?
     private var lastModification: timespec?
@@ -128,7 +128,7 @@ final class ScreenshotWatcher: @unchecked Sendable {
             if let previous = pending[shot.id], previous.url != shot.url {
                 // Follow an in-flight save by file identity, keeping its original clipboard checkpoint.
                 pending[shot.id] = shot
-                if decoding && latest?.id == shot.id {
+                if latest?.id == shot.id {
                     latest = shot
                     decode(shot)
                 } else { added.append(shot) }
@@ -167,33 +167,36 @@ final class ScreenshotWatcher: @unchecked Sendable {
             }
             return
         }
-        if let old = latest, decoding {
-            pending[old.id] = nil
+        if let old = latest, pending.removeValue(forKey: old.id) != nil {
             emit(.expired(old.id))
         }
         latest = shot
-        decoding = true
         emit(.began(shot))
         decode(shot)
     }
 
     private func decode(_ shot: Capture, attempt: Int = 0) {
-        guard !stopped, latest == shot else { return }
+        guard !stopped, latest == shot, pending[shot.id] == shot else { return }
         decoder.async { [weak self] in
             let payload = autoreleasepool { ImagePayload.read(shot) }
             guard let self else { return }
             self.work.async { [self] in
-                guard !self.stopped, self.latest == shot else { return }
+                guard !self.stopped, self.latest == shot, self.pending[shot.id] == shot else { return }
                 if Capture(url: shot.url) != shot {
+                    // A rename starts a new decode in scan(). A deleted or
+                    // replaced file must never publish the old decoder's result.
                     self.scan()
-                    guard self.latest == shot else { return }
+                    if self.pending[shot.id] == shot {
+                        self.pending[shot.id] = nil
+                        self.emit(.expired(shot.id))
+                    }
+                    return
                 }
-                if payload == nil, attempt < Self.delays.count, Capture(url: shot.url) == shot {
+                if payload == nil, attempt < Self.delays.count {
                     self.work.asyncAfter(deadline: .now() + Self.delays[attempt]) { [weak self] in
                         self?.decode(shot, attempt: attempt + 1)
                     }
                 } else {
-                    self.decoding = false
                     self.pending[shot.id] = nil
                     self.emit(.finished(shot, payload))
                 }

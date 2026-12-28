@@ -141,11 +141,20 @@ private final class ClipboardStore: ObservableObject {
             return
         }
         guard nextRead <= Date() else { return }
-        guard let boardItems = readItems(board), !boardItems.isEmpty else {
-            // A provider can finish publishing late. Stop retrying after a
-            // bounded grace period until access changes or a new copy arrives.
+        let snapshot = readItems(board)
+        guard let boardItems = snapshot, !boardItems.isEmpty else {
+            // A provider can finish publishing late. Once the grace period
+            // ends, acknowledge an empty board so a refreshed list can copy
+            // again. A nil read can indicate missing access and stays pending.
             readAttempts += 1
-            nextRead = allowRetry && readAttempts < 4 ? Date().addingTimeInterval(0.08 * Double(readAttempts)) : .distantFuture
+            if allowRetry && readAttempts < 4 {
+                nextRead = Date().addingTimeInterval(0.08 * Double(readAttempts))
+            } else if snapshot != nil, board.changeCount == change {
+                finishRead(change)
+                notice = nil
+            } else {
+                nextRead = .distantFuture
+            }
             return
         }
         guard board.changeCount == change else { return }
@@ -183,11 +192,11 @@ private final class ClipboardStore: ObservableObject {
             }
         }
         guard board.changeCount == change else { return }
-        if pieces.isEmpty, allTypes.contains(where: allowedTypes.contains) {
+        if pieces.isEmpty, allTypes.contains(where: allowedTypes.contains), allowRetry, failures < 3 {
             lastChange = previouslyRead
             waitingChange = change
             readAttempts = failures + 1
-            nextRead = allowRetry && failures < 3 ? Date().addingTimeInterval(0.12) : .distantFuture
+            nextRead = Date().addingTimeInterval(0.12)
             return
         }
         guard !pieces.isEmpty,
@@ -218,7 +227,7 @@ private final class ClipboardStore: ObservableObject {
             if let value = item.string(forType: .string), !value.isEmpty {
                 let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { continue }
-                let firstLine = clean.components(separatedBy: .newlines).first ?? clean
+                let firstLine = String(clean.prefix { !$0.isNewline })
                 let length = clean.count
                 return (firstLine, length > firstLine.count ? "\(length) characters · multiple lines" : "\(length) characters", clean, "text.alignleft", nil)
             }
@@ -518,8 +527,7 @@ private struct HistoryView: View {
     }
 
     private func restore(_ item: HistoryItem) {
-        store.copy(item)
-        store.copiedID = item.id
+        store.copiedID = store.copy(item) ? item.id : nil
     }
 
     private var header: some View {
@@ -733,6 +741,17 @@ private func runSelfTests() {
         precondition(state.attempts == 3 && delayed.lastChange == pending && delayed.notice == nil)
         print("PASS: denied and ask modes avoid extra reads, first available copy recovered after approval")
     }
+    do {
+        let publishing = ClipboardStore(board: board, startPolling: false)
+        board.clearContents()
+        publishing.checkClipboard()
+        precondition(publishing.lastChange != board.changeCount)
+        precondition(board.setString("published later", forType: .string))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+        publishing.checkClipboard()
+        precondition(publishing.items.first?.title == "published later")
+        print("PASS: an empty pasteboard can still receive data during the publication grace period")
+    }
     write([text("before launch")])
     let store = ClipboardStore(board: board, startPolling: false)
     store.checkClipboard()
@@ -805,6 +824,15 @@ private func runSelfTests() {
     write([text("two")])
     precondition(command("copy", oldID).isEmpty)
     precondition(board.string(forType: .string) == "two" && listing().total == 2)
+    board.clearContents()
+    precondition(command("copy", oldID).isEmpty, "Do not overwrite a copy that might still be publishing")
+    for delay in [0.10, 0.18, 0.26] {
+        RunLoop.main.run(until: Date().addingTimeInterval(delay))
+        store.checkClipboard()
+    }
+    precondition(listing().total == 2 && command("copy", oldID) == CompanionWire.ok)
+    precondition(board.string(forType: .string) == "one")
+    print("PASS: restore from history after a stable empty clipboard")
     write([text("three")])
     precondition(listing().entries.first?.title == "three")
     let html = NSPasteboardItem()

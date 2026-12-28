@@ -62,11 +62,9 @@ final class ClipboardBrowser: ObservableObject {
 
     func end() {
         active = false
-        refreshing = false
         copying = false
         session = UUID()
-        generation &+= 1
-        refresh?.cancel()
+        cancelRefresh()
         send?("close", "") { _ in }
         send = nil
         listing = nil
@@ -75,6 +73,29 @@ final class ClipboardBrowser: ObservableObject {
         message = nil
         search = ""
         loadedSearch = ""
+    }
+
+    private func cancelRefresh() {
+        generation &+= 1
+        refresh?.cancel()
+        refresh = nil
+        refreshing = false
+    }
+
+    private func showFailure(_ message: String) {
+        cancelRefresh()
+        // The header derives Pause and Clear from this snapshot. Drop it
+        // along with any pending confirmation or success indicator.
+        listing = nil
+        clearing = nil
+        copied = nil
+        self.message = message
+    }
+
+    func historyChanged() {
+        // A rejected copy can itself trigger a change notification. Leave
+        // its explanation visible until the user presses Refresh.
+        if message == nil { reload() }
     }
 
     func reload(debounce: Bool = false) {
@@ -93,7 +114,7 @@ final class ClipboardBrowser: ObservableObject {
                 guard let self, self.generation == ticket, self.active, self.search == query else { return }
                 self.refreshing = false
                 guard let data, let page = try? PropertyListDecoder().decode(ClipListing.self, from: data) else {
-                    self.message = "Couldn’t load history. Try again."
+                    self.showFailure("Couldn’t load history. Try again.")
                     return
                 }
                 self.message = nil
@@ -112,8 +133,8 @@ final class ClipboardBrowser: ObservableObject {
             guard let self, self.active, current == self.session else { return }
             if action == "copy" { self.copying = false }
             guard data == CompanionWire.ok else {
-                self.clearing = nil
-                self.message = "History changed. Refresh and try again."
+                self.showFailure(action == "copy" ? "Couldn’t copy this item. Refresh and try again."
+                                                  : "History changed. Refresh and try again.")
                 return
             }
             if action == "copy" {
@@ -429,7 +450,7 @@ struct ClipboardPage: View {
         .onChange(of: connected) { _, live in
             if live { begin() } else { browser.end(); waiting = false }
         }
-        .onChange(of: center.clipboardRevision) { _, _ in browser.reload() }
+        .onChange(of: center.clipboardRevision) { _, _ in browser.historyChanged() }
         .onChange(of: browser.search) { _, query in
             if query.count > 256 { browser.search = String(query.prefix(256)) }
             browser.reload(debounce: true)

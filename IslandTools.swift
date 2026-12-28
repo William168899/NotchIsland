@@ -581,19 +581,31 @@ final class IslandWeather: ObservableObject {
         return url.url!
     }
 
+    // Permission can change before the queued request starts or while the
+    // forecast is in flight, even before Core Location delivers its callback.
+    private func canUseForecast() -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard !automatic || location.authorization == .authorizedAlways else {
+            blocked()
+            return false
+        }
+        return true
+    }
+
     private func fetch(_ latitude: Double, _ longitude: Double) {
         phase = .updating
         lookup?.cancel()
         lookup = Task { [weak self, session] in
+            guard self?.canUseForecast() == true else { return }
             do {
                 let (data, response) = try await session.data(from: Self.forecastURL(latitude, longitude))
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 let result = try JSONDecoder().decode(Forecast.self, from: data)
                 guard (-200...200).contains(result.current.temperature_2m) else { throw URLError(.cannotParseResponse) }
-                guard !Task.isCancelled, let self else { return }
+                guard let self, self.canUseForecast() else { return }
                 self.remember(result.current)
             } catch {
-                guard !Task.isCancelled, let self else { return }
+                guard let self, self.canUseForecast() else { return }
                 self.retry(.networkFailed)
             }
         }
@@ -615,7 +627,8 @@ final class IslandWeather: ObservableObject {
         search = Task {
             defer { if !Task.isCancelled { searching = false } }
             do {
-                let (data, _) = try await session.data(from: url.url!)
+                let (data, response) = try await session.data(from: url.url!)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 let results = try JSONDecoder().decode(Matches.self, from: data)
                 guard !Task.isCancelled else { return }
                 matches = results.results ?? []

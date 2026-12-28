@@ -571,6 +571,14 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
+    private func showIslandPage(_ page: IslandPage) {
+        guard !model.overlayHidden else {
+            message = "The island is hidden in full screen. Exit full screen and click Open again."
+            return
+        }
+        openPage(page)
+    }
+
     func perform(_ action: GuideRow.Action) {
         message = nil
         switch action {
@@ -585,7 +593,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                 }
                 self.refresh()
             }
-        case .manageClipboard: openPage(.clipboard)
+        case .manageClipboard: showIslandPage(.clipboard)
         case .snap: askHelper(.snapPaste, "setup")
         case .capture:
             companions.requestStudyPermission()
@@ -616,7 +624,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                 explainPlayerAccess()
             }
         case .testAudio: tryLighting()
-        case .weatherPage: openPage(.weather)
+        case .weatherPage: showIslandPage(.weather)
         case .weather:
             if weather.automatic && !weather.apple { weather.refresh(force: true) }
             else { weather.select(nil) }
@@ -629,7 +637,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
             }
         case .calendar: activities.setUpCalendar()
         case .downloads: activities.setUpDownloads()
-        case .chat: openPage(.chat)
+        case .chat: showIslandPage(.chat)
         }
         refresh()
     }

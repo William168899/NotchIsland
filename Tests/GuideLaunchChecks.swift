@@ -14,6 +14,7 @@ enum MusicPlayer: CaseIterable {
 }
 final class Model {
     let chat = IslandChat()
+    var overlayHidden = false
     var lastAudioSignal = Date.distantPast
     var settingUp = InstallGuide.pending()
     var defaultPlayer = MusicPlayer.music
@@ -145,8 +146,15 @@ final class IslandActivities {
         model.chat.setupState = .signedOut
         guide.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
         precondition(!row(.chat).ready)
+        model.overlayHidden = true
+        for action in [GuideRow.Action.manageClipboard, .weatherPage, .chat] {
+            guide.perform(action)
+            precondition(opened.isEmpty && guide.message?.contains("full screen") == true)
+        }
+        model.overlayHidden = false
         guide.perform(row(.chat).action)
-        precondition(opened == [.chat])
+        precondition(opened == [.chat] && guide.message == nil)
+        print("PASS setup explains hidden pages in full screen and opens normally after exit")
         guide.finish()
         precondition(windows().isEmpty && !model.settingUp && model.resumed == 1 && !InstallGuide.pending())
         open()

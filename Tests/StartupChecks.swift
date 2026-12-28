@@ -125,6 +125,12 @@ private final class ProbeFixture: NSObject, NSXPCListenerDelegate, NotchCompanio
     invalid = fixture
     invalid["ProgramArguments"] = ["/somewhere/else"]
     precondition(!IslandStartup.validJob(invalid, home: home))
+    invalid = fixture
+    invalid["Program"] = "/somewhere/else"
+    try save(invalid)
+    precondition(!IslandStartup.startOwner(home: home, run: record))
+    invalid["Program"] = binary.path
+    precondition(IslandStartup.validJob(invalid, home: home))
     precondition(calls.isEmpty)
     try save(fixture)
     precondition(IslandStartup.startOwner(home: home, run: record))

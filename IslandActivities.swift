@@ -282,7 +282,14 @@ struct ActivityBoard {
 
     mutating func refreshPower(_ reading: IslandPower, limit: Int?) {
         guard case .power(let event) = entries.first(where: { $0.card.channel == .power })?.card.kind else { return }
-        refresh(.power(event, reading, limit: limit))
+        let state: PowerAlerts.Event = event == .charging && !reading.charging ? .pluggedIn : event
+        refresh(.power(state, reading, limit: limit))
+    }
+
+    mutating func refreshHeadphones(_ card: IslandActivity) {
+        // Disconnecting one pair can leave another connected without announcing a new connection.
+        entries.removeAll { $0.card.channel == .airPods && $0.card.id != card.id }
+        refresh(card)
     }
 
     func showingFinishedTimer(at now: Date) -> Bool {
@@ -337,6 +344,13 @@ struct CountdownHighlights {
     }
 }
 
+@MainActor protocol ActivityCalendar: AnyObject {
+    func request(_ completion: @escaping @MainActor @Sendable (Bool) -> Void)
+    func fetch(now: Date, completion: @escaping @MainActor @Sendable ([IslandAppointment]) -> Void)
+}
+
+extension IslandCalendar: ActivityCalendar {}
+
 @MainActor
 final class IslandActivities: NSObject, ObservableObject {
     @Published private(set) var current: IslandActivity?
@@ -348,7 +362,9 @@ final class IslandActivities: NSObject, ObservableObject {
     private var highlights = CountdownHighlights()
     private var agenda = AgendaHighlights()
     private var appointments = [IslandAppointment]()
-    private var calendar: IslandCalendar?
+    private let calendarAllowed: () -> Bool
+    private let makeCalendar: () -> ActivityCalendar
+    private var calendar: ActivityCalendar?
     private var calendarPending = false
     private var calendarGeneration = 0
     private var nextRefresh = Date.distantPast
@@ -356,6 +372,11 @@ final class IslandActivities: NSObject, ObservableObject {
     private var downloadGeneration = 0
     private var downloadUnavailable = false
     @Published private(set) var inactive = false
+    private var systemAsleep = false
+    private var screensAsleep = false
+    private var sessionInactive = false
+    private var locked = false
+    private var deferredTimers: [IslandCountdown]?
     private let headphones: HeadphoneMonitor
     private let prefs: UserDefaults
     private var updateTask: Task<Void, Never>?
@@ -369,7 +390,7 @@ final class IslandActivities: NSObject, ObservableObject {
     private weak var folderItem: NSMenuItem?
     private var observesCalendar = false
 
-    var calendarEnabled: Bool { enabled(.calendar) && IslandCalendar.allowed }
+    var calendarEnabled: Bool { enabled(.calendar) && calendarAllowed() }
     var requestingCalendar: Bool { calendarPending }
     var watchingDownloads: Bool { downloads != nil && !downloadUnavailable }
     func setUpDownloads() { chooseFolder() }
@@ -394,9 +415,13 @@ final class IslandActivities: NSObject, ObservableObject {
 
     init(prefs: UserDefaults = MusicPlayer.preferences,
          headphones: HeadphoneMonitor? = nil,
+         calendarAllowed: @escaping () -> Bool = { IslandCalendar.allowed },
+         makeCalendar: @escaping () -> ActivityCalendar = { IslandCalendar() },
          installed: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") {
         self.prefs = prefs
         self.headphones = headphones ?? HeadphoneMonitor()
+        self.calendarAllowed = calendarAllowed
+        self.makeCalendar = makeCalendar
         self.installed = installed
         let last = prefs.object(forKey: Option.lastCheck.key) as? Date ?? .distantPast
         nextCheck = last > Date() ? .distantPast : last.addingTimeInterval(24 * 60 * 60)
@@ -420,36 +445,53 @@ final class IslandActivities: NSObject, ObservableObject {
     func start() {
         refreshHeadphones()
         if let folder = prefs.url(forKey: Option.folder.key), folder.isFileURL { observe(folder: folder) }
-        if enabled(.calendar), IslandCalendar.allowed { enableCalendar() }
+        if calendarEnabled { enableCalendar() }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
-                     NSWorkspace.sessionDidResignActiveNotification] {
-            center.addObserver(self, selector: #selector(suspend), name: name, object: nil)
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(self, selector: #selector(sessionChanged(_:)), name: name, object: nil)
         }
-        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
-                     NSWorkspace.sessionDidBecomeActiveNotification] {
-            center.addObserver(self, selector: #selector(resume), name: name, object: nil)
+        for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(sessionChanged(_:)),
+                                                               name: .init(name), object: nil)
         }
         if enabled(.updates), Date() >= nextCheck { checkRelease(manual: false) }
         updateLabels()
     }
 
-    @objc private func suspend() {
-        inactive = true
-        headphones.sleep()
-        downloads?.setPaused(true)
-        current = nil
-        sweepStart = nil
-        board = ActivityBoard()
-        appointments = []
-        calendarGeneration += 1
-    }
-
-    @objc private func resume() {
-        inactive = false
-        headphones.wake()
-        downloads?.setPaused(false)
-        nextRefresh = .distantPast
+    // The display can wake before the active user returns or unlocks the Mac.
+    @objc func sessionChanged(_ event: Notification) {
+        switch event.name {
+        case NSWorkspace.willSleepNotification: systemAsleep = true
+        case NSWorkspace.didWakeNotification: systemAsleep = false
+        case NSWorkspace.screensDidSleepNotification: screensAsleep = true
+        case NSWorkspace.screensDidWakeNotification: screensAsleep = false
+        case NSWorkspace.sessionDidResignActiveNotification: sessionInactive = true
+        case NSWorkspace.sessionDidBecomeActiveNotification: sessionInactive = false
+        case .init("com.apple.screenIsLocked"): locked = true
+        case .init("com.apple.screenIsUnlocked"): locked = false
+        default: return
+        }
+        let shouldPause = systemAsleep || screensAsleep || sessionInactive || locked
+        guard shouldPause != inactive else { return }
+        inactive = shouldPause
+        downloads?.setPaused(shouldPause)
+        if shouldPause {
+            headphones.sleep()
+            current = nil
+            sweepStart = nil
+            board = ActivityBoard()
+            appointments = []
+            calendarGeneration += 1
+        } else {
+            headphones.wake()
+            nextRefresh = .distantPast
+            if let timers = deferredTimers {
+                deferredTimers = nil
+                timersChanged(timers)
+            }
+        }
     }
 
     func tick(power: IslandPower?, now: Date) {
@@ -461,16 +503,19 @@ final class IslandActivities: NSObject, ObservableObject {
             if let event = battery.observe(power, limit: chargeTarget, now: now) {
                 if event == .pluggedIn { sweepStart = now }
                 board.put(.power(event, power, limit: chargeTarget), now: now)
-            } else if previous?.percent != power.percent {
+            } else if previous != power {
                 board.refreshPower(power, limit: chargeTarget)
             }
             if !power.connected || (sweepStart.map { now.timeIntervalSince($0) > 2 } ?? false) {
                 if sweepStart != nil { sweepStart = nil }
             }
         }
-        if enabled(.calendar) {
-            if now >= nextRefresh { refreshCalendar(now) }
+        // Permission can change between the minute-spaced EventKit fetches.
+        if calendarEnabled && !calendarPending {
+            if calendar == nil || now >= nextRefresh { refreshCalendar(now) }
             agenda.update(appointments, at: now, board: &board)
+        } else if calendar != nil && !calendarPending {
+            clearCalendar()
         }
         if now >= nextCheck && enabled(.updates) { checkRelease(manual: false) }
         publish(now)
@@ -485,7 +530,7 @@ final class IslandActivities: NSObject, ObservableObject {
             if announce && (manual || enabled(.airPods)) {
                 board.put(card, now: now)
             } else {
-                board.refresh(card)
+                board.refreshHeadphones(card)
             }
         } else {
             board.clear(.airPods)
@@ -494,7 +539,10 @@ final class IslandActivities: NSObject, ObservableObject {
     }
 
     func timersChanged(_ timers: [IslandCountdown], now: Date = Date()) {
-        guard !inactive, enabled(.timers) else { return }
+        guard enabled(.timers) else { return }
+        // SwiftUI may deliver the final timer update while the screen is off.
+        // Once complete the timer no longer ticks, so reconcile on resume.
+        guard !inactive else { deferredTimers = timers; return }
         highlights.update(timers, now: now, board: &board)
         publish(now)
     }
@@ -520,24 +568,13 @@ final class IslandActivities: NSObject, ObservableObject {
 
     // MARK: Calendar and Downloads are enabled only from the user's menu.
 
-    private func refreshCalendar(_ now: Date) {
-        nextRefresh = now.addingTimeInterval(60)
-        guard IslandCalendar.allowed else {
-            appointments = []
-            board.clear(.calendar)
-            updateLabels()
-            return
-        }
-        if calendar == nil { enableCalendar(); return }
+    private func clearCalendar() {
         calendarGeneration += 1
-        let generation = calendarGeneration
-        calendar?.fetch(now: now) { [weak self] items in
-            guard let self, self.calendarGeneration == generation, self.enabled(.calendar), !self.inactive else { return }
-            self.appointments = items
-            let date = Date()
-            self.agenda.update(items, at: date, board: &self.board)
-            self.publish(date)
-        }
+        appointments = []
+        agenda = AgendaHighlights()
+        calendar = nil
+        board.clear(.calendar)
+        updateLabels()
     }
 
     @objc nonisolated private func calendarChanged() {
@@ -545,32 +582,50 @@ final class IslandActivities: NSObject, ObservableObject {
     }
 
     private func enableCalendar() {
-        if calendar == nil { calendar = IslandCalendar() }
+        prefs.set(true, forKey: Option.calendar.key)
+        if calendarEnabled && !inactive { refreshCalendar(Date()) }
+        updateLabels()
+    }
+
+    private func refreshCalendar(_ now: Date) {
+        if calendar == nil {
+            calendar = makeCalendar()
+            updateLabels()
+        }
         if !observesCalendar {
             observesCalendar = true
             NotificationCenter.default.addObserver(self, selector: #selector(calendarChanged),
                                                    name: .EKEventStoreChanged, object: nil)
         }
-        prefs.set(true, forKey: Option.calendar.key)
-        refreshCalendar(Date())
-        updateLabels()
+        nextRefresh = now.addingTimeInterval(60)
+        calendarGeneration += 1
+        let generation = calendarGeneration
+        calendar?.fetch(now: now) { [weak self] items in
+            guard let self, self.calendarGeneration == generation, !self.inactive else { return }
+            guard self.calendarEnabled else {
+                self.clearCalendar()
+                self.publish()
+                return
+            }
+            self.appointments = items
+            let date = Date()
+            self.agenda.update(items, at: date, board: &self.board)
+            self.publish(date)
+        }
     }
 
     @objc private func toggleCalendar() {
-        if enabled(.calendar) && IslandCalendar.allowed {
-            calendarGeneration += 1
+        guard !calendarPending else { return }
+        if calendarEnabled {
             prefs.set(false, forKey: Option.calendar.key)
-            appointments = []
-            agenda = AgendaHighlights()
-            calendar = nil
-            board.clear(.calendar)
+            clearCalendar()
             publish()
-            updateLabels()
             return
         }
-        guard !calendarPending else { return }
-        if IslandCalendar.allowed { enableCalendar(); return }
-        let store = IslandCalendar()
+        if calendarAllowed() { enableCalendar(); return }
+        clearCalendar()
+        publish()
+        let store = makeCalendar()
         calendar = store
         calendarPending = true
         updateLabels()
@@ -740,7 +795,7 @@ final class IslandActivities: NSObject, ObservableObject {
         downloadsItem?.state = downloads == nil ? .off : .on
         downloadsItem?.title = downloads == nil ? "Downloads…" : downloadUnavailable ? "Downloads · Retrying…" : "Downloads"
         folderItem?.isHidden = downloads == nil
-        let events = enabled(.calendar) && IslandCalendar.allowed
+        let events = calendarEnabled
         calendarItem?.state = events ? .on : .off
         calendarItem?.title = events ? "Upcoming Events" : "Upcoming Events…"
         calendarItem?.isEnabled = !calendarPending
@@ -768,6 +823,7 @@ final class IslandActivities: NSObject, ObservableObject {
             sweepStart = nil
             board.clear(.power)
         case .timers:
+            deferredTimers = nil
             highlights = CountdownHighlights()
             board.clear(.timer)
         case .airPods:

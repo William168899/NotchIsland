@@ -33,16 +33,17 @@ final class PlayerReader: @unchecked Sendable {
                         set t to current track
                         set wordsText to lyrics of t
                         if wordsText is missing value then return ""
-                        set d to ASCII character 31
-                        return (name of t) & d & (artist of t) & d & wordsText
+                        set trackIdentifier to ""
+                        try
+                            set trackIdentifier to persistent ID of t as text
+                        end try
+                        return {trackIdentifier, name of t, artist of t, wordsText}
                     end tell
                 end timeout
                 """
-                if let value = NSAppleScript(source: script)?.executeAndReturnError(nil).stringValue {
-                    let parts = value.components(separatedBy: "\u{1F}")
-                    if parts.count == 3, parts[0] == t.title, parts[1] == t.artist {
-                        t.musicLyrics = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
+                let result = NSAppleScript(source: script)?.executeAndReturnError(nil)
+                if let text = Self.musicPayload(result, for: t)?.stringValue {
+                    t.musicLyrics = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
         }
@@ -122,9 +123,17 @@ final class PlayerReader: @unchecked Sendable {
         return t
     }
 
+    // Metadata, embedded lyrics and artwork arrive in separate requests.
+    // Two different recordings can share the same name and artist.
+    static func musicPayload(_ result: NSAppleEventDescriptor?, for track: Track) -> NSAppleEventDescriptor? {
+        guard let result, result.numberOfItems == 4,
+              track.resumeID.isEmpty || result.atIndex(1)?.stringValue == track.resumeID,
+              result.atIndex(2)?.stringValue == track.title,
+              result.atIndex(3)?.stringValue == track.artist else { return nil }
+        return result.atIndex(4)
+    }
+
     private func musicArt(for track: Track) -> NSImage? {
-        // Music can change tracks between the metadata and artwork requests.
-        // Return the identity with the image so late art can't cross recordings.
         let script = """
         with timeout of 2 seconds
             tell application "Music"
@@ -137,12 +146,8 @@ final class PlayerReader: @unchecked Sendable {
             end tell
         end timeout
         """
-        guard let result = NSAppleScript(source: script)?.executeAndReturnError(nil),
-              result.numberOfItems == 4,
-              track.resumeID.isEmpty || result.atIndex(1)?.stringValue == track.resumeID,
-              result.atIndex(2)?.stringValue == track.title,
-              result.atIndex(3)?.stringValue == track.artist,
-              let data = result.atIndex(4)?.data else { return nil }
+        let result = NSAppleScript(source: script)?.executeAndReturnError(nil)
+        guard let data = Self.musicPayload(result, for: track)?.data else { return nil }
         return CoverAsset.thumbnail(data)
     }
 

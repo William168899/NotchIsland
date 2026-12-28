@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 // Run against a real, transparent panel with synthetic pointer locations and
 // a silent model. Don't launch companions, open a camera or control a player.
@@ -97,4 +98,53 @@ import AppKit
     delegate.applyFullScreen(false)
     precondition(!model.overlayHidden && !model.expanded && panel.alphaValue == 1)
     print("PASS panel transparency, click-through, startup readiness, hover, pinned pages, preview and nested fullscreen")
+    checkSeekBar()
+}
+
+// Deliver gestures only to our offscreen panel. An empty app name also
+// prevents a completed drag from sending a command to a real player.
+@MainActor private func checkSeekBar() {
+    let panel = NSPanel(contentRect: NSRect(x: -6000, y: -6000, width: 400, height: 64),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.isReleasedWhenClosed = false
+    defer { panel.close() }
+    let model = Model(forLyricsCheck: ())
+    var song = Track(app: "", title: "Demo", artist: "Artist", playing: false, pos: 2, dur: 90,
+                     key: "a", musicLyrics: "[00:00]Local")
+    model.applyForLyricsCheck(song)
+    let host = NSHostingView(rootView: SeekBar(model: model, height: 32).frame(width: 400, height: 64))
+    host.sizingOptions = []
+    panel.contentView = host
+    panel.orderBack(nil)
+    func settle() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12)) }
+    func mouse(_ type: NSEvent.EventType, _ x: CGFloat) {
+        let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 32), modifierFlags: [],
+                                       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                                       context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+        panel.sendEvent(event)
+        settle()
+    }
+    settle()
+    mouse(.leftMouseDown, 120)
+    mouse(.leftMouseDragged, 280)
+    precondition(model.scrubProgress == 0.7)
+    mouse(.leftMouseUp, 280)
+    precondition(model.scrubProgress == nil)
+    mouse(.leftMouseDown, 150)
+    mouse(.leftMouseDragged, 200)
+    precondition(model.scrubProgress == 0.5)
+    song.key = "b"
+    model.applyForLyricsCheck(song)
+    settle()
+    mouse(.leftMouseDragged, 320)
+    precondition(model.scrubProgress == nil)
+    mouse(.leftMouseUp, 320)
+    precondition(model.scrubProgress == nil)
+    mouse(.leftMouseDown, 100)
+    mouse(.leftMouseDragged, 300)
+    precondition(model.scrubProgress == 0.75)
+    panel.contentView = NSView()
+    settle()
+    precondition(model.scrubProgress == nil)
+    print("PASS SwiftUI seek preview on mouse-up, same-title song replacement and disappearing controls")
 }

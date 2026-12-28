@@ -88,6 +88,7 @@ func mark(_ url: URL, enabled: Bool = true) throws {
     var errors: [Int32] = []
     var began = [Capture]()
     var received = [Capture]()
+    var expired = Set<CaptureID>()
     var outcomes: [PasteSession.Outcome] = []
     let watcher = ScreenshotWatcher(directory: folder) { event in
         if ProcessInfo.processInfo.environment["SNAPPASTE_TRACE"] != nil { print("test event", event) }
@@ -95,7 +96,7 @@ func mark(_ url: URL, enabled: Bool = true) throws {
         case .watching: isWatching = true
         case .unavailable(let code): errors.append(code)
         case .discovered(let shot): session.discovered(shot)
-        case .expired(let id): session.expire(id)
+        case .expired(let id): session.expire(id); expired.insert(id)
         case .began(let shot): session.begin(shot); began.append(shot)
         case .finished(let shot, let data):
             outcomes.append(session.finish(shot, data))
@@ -172,7 +173,23 @@ func mark(_ url: URL, enabled: Bool = true) throws {
     session.begin(synthetic)
     session.cancel()
     try expect(session.finish(synthetic, ImagePayload.decode(sample)) == .superseded, "Cancel pending work")
+    session.begin(synthetic)
+    session.expire(synthetic.id)
+    try expect(session.finish(synthetic, ImagePayload.decode(sample)) == .superseded, "Expired decode ignored")
     print("PASS  Delayed metadata and partial writes retried, no duplicates, newer copies and cancellation respected")
+
+    let removed = folder.appendingPathComponent("Canceled save.png")
+    try sample.prefix(12).write(to: removed)
+    try mark(removed)
+    let removedID = Capture(url: removed)!.id
+    try waitFor("Started incomplete screenshot") { began.last?.id == removedID }
+    try FileManager.default.removeItem(at: removed)
+    watcher.check()
+    try waitFor("Expired vanished screenshot") { expired.contains(removedID) }
+    spin(0.24)
+    try expect(!received.contains { $0.id == removedID } && board.string(forType: .string) == "newer clipboard",
+               "Deleted screenshot must not finish as a failed copy or replace the clipboard")
+    print("PASS  Deleted in-flight screenshot cancels decoding without a false retry")
 
     let pending = folder.appendingPathComponent("Awaiting metadata.png")
     try sample.write(to: pending)

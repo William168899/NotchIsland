@@ -8,6 +8,13 @@ if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarized ]]; then
     echo "Usage: bash packaging/test.sh [release-directory] [--notarized]" >&2
     exit 2
 fi
+# Require the single digest and filename produced by build.sh. A checksum
+# list for another file can pass shasum -c without ever reading the installer.
+if ! (cd "$release" && shasum -a 256 Notcha-Setup.zip | cmp -s - Notcha-Setup.zip.sha256); then
+    echo "The checksum does not match Notcha-Setup.zip." >&2
+    exit 1
+fi
+echo "PASS Notcha-Setup.zip checksum."
 verify_distribution() {
     local details
     details=$(codesign -dvvv "$1" 2>&1)
@@ -34,17 +41,23 @@ cat > "$work/launchctl" <<'MOCK'
 set -eu
 if [[ "$1" == print ]]; then
     [[ "$2" == "gui/$(id -u)/com.local.notchisland" && -e "$HOME/active" ]] || exit 1
-    if [[ -e "$HOME/crash" ]]; then rm "$HOME/crash"; exit 1; fi
-    if [[ -e "$HOME/slow" ]]; then rm "$HOME/slow"; echo 'state = starting'; exit 0; fi
-    if [[ -e "$HOME/changed" ]]; then rm "$HOME/changed"; echo 'pid = 1233'; exit 0; fi
+    job="$HOME/Library/LaunchAgents/com.local.notchisland.plist"
+    if plutil -type EnvironmentVariables.NOTCHISLAND_READY_ID "$job" >/dev/null 2>&1; then
+        if [[ -e "$HOME/crash" ]]; then rm "$HOME/crash"; exit 1; fi
+        if [[ -e "$HOME/slow" ]]; then rm "$HOME/slow"; echo 'state = starting'; exit 0; fi
+        if [[ -e "$HOME/changed" ]]; then rm "$HOME/changed"; echo 'pid = 1233'; exit 0; fi
+    fi
     if [[ -e "$HOME/wrong-job" ]]; then
         echo "program = $HOME/Applications/Notcha.app/Contents/MacOS/NotchIsland-Other"
+    elif [[ -e "$job" ]]; then
+        echo "   program = $(plutil -extract ProgramArguments.0 raw -o - "$job")"
     else
         echo "   program = $HOME/Applications/Notcha.app/Contents/MacOS/NotchIsland"
     fi
     echo "pid = 1234"
     exit 0
 fi
+if [[ "$1" == bootout && -e "$HOME/fail-bootout" ]]; then exit 1; fi
 if [[ "$1" == bootout && "$2" == "gui/$(id -u)/com.local.notchisland" ]]; then rm -f "$HOME/active"; exit 0; fi
 [[ "$2" == "gui/$(id -u)" && "$3" == "$HOME/Library/LaunchAgents/com.local.notchisland.plist" ]] || exit 2
 case "$1" in
@@ -66,9 +79,8 @@ printf '#!/bin/bash\nexit 0\n' > "$work/ps"
 chmod +x "$work/launchctl" "$work/ps"
 [[ "$(command -v ps)" == "$work/ps" ]]
 [[ "$(command -v launchctl)" == "$work/launchctl" ]]
-(cd "$release" && shasum -a 256 -c Notcha-Setup.zip.sha256)
-ditto -x -k "$release/Notcha-Setup.zip" "$work"
-app="$work/Notcha Setup.app"
+ditto -x -k "$release/Notcha-Setup.zip" "$work/archive"
+app="$work/archive/Notcha Setup.app"
 codesign --verify --all-architectures --deep --strict "$app"
 expected="$version"
 if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then expected="$GITHUB_REF_NAME"; fi
@@ -141,6 +153,12 @@ grep -q 'already running' "$work/expected"
 [[ -e "$lock" && ! -e "$installed" && ! -e "$job" ]]
 rm "$lock"
 echo "PASS simultaneous Setup refused before any changes."
+touch "$HOME/active"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+grep -q 'still loaded' "$work/expected"
+[[ -e "$HOME/active" && ! -e "$installed" && ! -e "$job" ]]
+rm "$HOME/active"
+echo "PASS a fresh install leaves an existing login job alone."
 touch "$HOME/fail-next"
 if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
 [[ ! -e "$HOME/fail-next" && ! -e "$installed" && ! -e "$HOME/Library/Caches/com.local.notchisland.setup.lock" ]]
@@ -193,6 +211,20 @@ if plutil -extract EnvironmentVariables.NOTCHISLAND_SETUP_ID raw -o - "$job" >/d
     exit 1
 fi
 echo "PASS first install opens the guide, upgrades preserve preferences."
+touch "$HOME/wrong-job"
+if bash "$script" remove 2>"$work/expected"; then exit 1; fi
+grep -q 'Quit the current Notcha session' "$work/expected"
+rm "$HOME/wrong-job"
+touch "$HOME/fail-bootout"
+if bash "$script" remove 2>"$work/expected"; then exit 1; fi
+grep -q 'unload the Notcha login item' "$work/expected"
+rm "$HOME/fail-bootout"
+plutil -insert Program -string /usr/bin/true "$job"
+if bash "$script" remove 2>"$work/expected"; then exit 1; fi
+grep -q 'unrecognized file' "$work/expected"
+plutil -remove Program "$job"
+[[ -e "$HOME/active" && -x "$bin" && "$legacy" -ef "$bin" && -f "$job" ]]
+echo "PASS removal refuses a different loaded job, failed unload or conflicting Program."
 # Restore the exact path layout of a signed pre-rename installation and
 # exercise both rollback and successful migration under the mocked job.
 earlier="$HOME/Applications/NotchIsland.app"
@@ -309,6 +341,16 @@ plutil -create xml1 "$job"
 plutil -insert Label -string com.local.notchisland "$job"
 plutil -insert ProgramArguments -json '[]' "$job"
 plutil -insert ProgramArguments.0 -string "$legacy" "$job"
+chmod -x "$legacy"
+if bash "$script" remove 2>"$work/expected"; then exit 1; fi
+grep -q 'unrecognized file' "$work/expected"
+[[ -f "$legacy" && -f "$job" ]]
+mv "$legacy" "$work/saved-legacy"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+grep -q 'needs repair' "$work/expected"
+mv "$work/saved-legacy" "$legacy"
+chmod +x "$legacy"
+echo "PASS a stale legacy job cannot remove an unrelated document or skip repair."
 touch "$HOME/active" "$HOME/fail-next"
 if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
 [[ -f "$legacy" && ! -L "$legacy" && ! -e "$installed" && -e "$HOME/active" ]]

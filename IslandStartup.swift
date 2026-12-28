@@ -18,6 +18,8 @@ enum IslandStartup {
         let binary = home.appendingPathComponent("Applications/Notcha.app/Contents/MacOS/NotchIsland")
         guard job["Label"] as? String == identifier,
               let args = job["ProgramArguments"] as? [String], args == [binary.path],
+              // An explicit Program selects the executable even when argv[0] looks right.
+              job["Program"] == nil || job["Program"] as? String == binary.path,
               let environment = job["EnvironmentVariables"] as? [String: String],
               route(bundleID: identifier, environment: environment) == .owner,
               let services = job["MachServices"] as? [String: Bool],

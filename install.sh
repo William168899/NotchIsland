@@ -53,6 +53,10 @@ if exists "$PLIST"; then
     [[ -f "$PLIST" && ! -L "$PLIST" ]] || conflict
     [[ "$(plutil -extract Label raw -o - "$PLIST" 2>/dev/null)" == "$LABEL" ]] || conflict
     previous="$(plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null)" || conflict
+    # launchd can run Program instead of the first argument.
+    if plutil -type Program "$PLIST" >/dev/null 2>&1; then
+        [[ "$(plutil -extract Program raw -o - "$PLIST")" == "$previous" ]] || conflict
+    fi
     if [[ "$previous" == "$LEGACY_APP/Contents/MacOS/NotchIsland" ]]; then
         if exists "$DEST"; then
             fail "Both names are in use. Check ~/Applications/Notcha.app and ~/Applications/NotchIsland.app in Finder. Setup left both untouched."
@@ -67,7 +71,12 @@ if exists "$PLIST"; then
 fi
 BIN="$APP/Contents/MacOS/NotchIsland"
 if [[ "$previous" == "$OLD" ]]; then
-    if exists "$APP" || [[ -L "$OLD" || -d "$OLD" ]]; then conflict; fi
+    if exists "$APP"; then conflict; fi
+    if exists "$OLD"; then
+        [[ -f "$OLD" && -x "$OLD" && ! -L "$OLD" ]] || conflict
+    else
+        repair=yes
+    fi
 else
     if exists "$APP"; then
         known_bundle "$APP" || conflict
@@ -87,17 +96,20 @@ if [[ "$repair" == yes && "${NOTCHISLAND_REPAIR:-0}" != 1 ]]; then
 fi
 
 stop_installed() {
-    local state
+    local state loaded=no
+    # Loaded jobs can outlive their on-disk plist. Check the actual owner
+    # before asking any app to quit, including when the plist still exists.
+    if state="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)"; then
+        [[ "$(awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*/, ""); print; exit }' <<< "$state")" == "program = ${previous:-$BIN}" ]] ||
+            fail "Quit the current Notcha session, then run Setup again."
+        loaded=yes
+    fi
     if [[ -n "$staged_owner" && -x "$staged_owner" && -x "$BIN" ]]; then
         "$staged_owner" --request-setup-quit || true
     fi
-    if [[ -f "$PLIST" ]]; then
-        launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
-    elif state="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)"; then
-        # The on-disk job is missing. Only unload an owner with our exact path.
-        [[ "$(awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*/, ""); print; exit }' <<< "$state")" == "program = $BIN" ]] ||
-            fail "Quit the current Notcha session, then run Repair again."
-        launchctl bootout "$DOMAIN/$LABEL" || fail "Quit the current Notcha session, then run Repair again."
+    if [[ "$loaded" == yes ]]; then
+        launchctl bootout "$DOMAIN/$LABEL" ||
+            fail "Couldn’t unload the Notcha login item. Log out and back in, then run Setup again."
     fi
     if ! stop_helpers; then
         if [[ -f "$PLIST" ]]; then launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || true; fi
@@ -250,6 +262,9 @@ if [[ "$fresh" == no ]]; then
     fi
     stop_installed
 else
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+        fail "A Notcha login item is still loaded. Log out and back in, then run Setup again."
+    fi
     plutil -insert EnvironmentVariables.NOTCHISLAND_SETUP_ID -string "$(/usr/bin/uuidgen)" "$STAGING/job.plist"
 fi
 trap rollback EXIT

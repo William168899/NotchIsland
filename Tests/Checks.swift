@@ -619,6 +619,20 @@ private func checkYouTubeLanding() {
                                                    artist: "B", album: "C", duration: 10) }
     precondition(native("012") != native("013"))
     var sample = recording("A")
+    var nativeTrack = sample
+    nativeTrack.resumeID = "012"
+    let payload = NSAppleEventDescriptor.list()
+    for (index, field) in ["012", nativeTrack.title, nativeTrack.artist, "Test\u{1F}text"].enumerated() {
+        payload.insert(NSAppleEventDescriptor(string: field), at: index + 1)
+    }
+    precondition(PlayerReader.musicPayload(payload, for: nativeTrack)?.stringValue == "Test\u{1F}text")
+    nativeTrack.resumeID = "013"
+    precondition(PlayerReader.musicPayload(payload, for: nativeTrack) == nil)
+    nativeTrack.resumeID = ""
+    precondition(PlayerReader.musicPayload(payload, for: nativeTrack) != nil)
+    nativeTrack.title += " (Live)"
+    precondition(PlayerReader.musicPayload(payload, for: nativeTrack) == nil)
+    print("PASS Music rejects late payloads from a different recording with the same title and artist")
     for method: YouTubeSeek.Delivery in [.timeline(position: 23.94, origin: 23), .slider] {
         let seek = YouTubeSeek(key: sample.key, target: 23.94, delivery: method, sentAt: 0, sliderOrigin: 23)
         precondition(seek.response(to: sample, holding: false, now: 0.1) == .waiting)
@@ -659,6 +673,12 @@ private func checkYouTubeLanding() {
     changes = 0
     for _ in 0..<10 { model.applyForLyricsCheck(sample) }
     precondition(changes == 0)
+    sample.pos = 24
+    model.applyForLyricsCheck(sample)
+    precondition(model.lyricPosition(at: Date()) == 24)
+    sample.pos = 23
+    model.applyForLyricsCheck(sample)
+    precondition(model.lyricPosition(at: Date()) == 23 && model.lineIndex(at: Date()) == 0)
     sample.artist = "Revised artist"
     model.applyForLyricsCheck(sample)
     precondition(model.artist == sample.artist)
@@ -670,7 +690,28 @@ private func checkYouTubeLanding() {
     sample.pos = 15
     model.applyForLyricsCheck(sample)
     precondition(model.lyricPosition(at: Date()) == 15)
+    let original = model.lyrics
+    precondition(!model.useLocalLyrics("[00:01]\n[00:02]   ") && model.lyrics == original)
+    precondition(model.useLocalLyrics("[00:00]Local\n[00:12]Second"))
+    precondition(model.lyrics.last?.text == "Second" && model.lyricsStatus.isEmpty)
+    let bar = UUID(), otherBar = UUID()
+    let firstKey = sample.key
+    model.previewScrub(0.6, owner: bar, track: firstKey)
+    model.previewScrub(nil, owner: otherBar, track: firstKey)
+    precondition(model.scrubProgress == 0.6)
+    model.previewScrub(nil, owner: bar, track: firstKey)
+    precondition(model.scrubProgress == nil)
+    model.previewScrub(0.6, owner: bar, track: firstKey)
+    sample.key = "different recording"
+    model.applyForLyricsCheck(sample)
+    precondition(model.scrubProgress == nil)
+    model.previewScrub(0.8, owner: bar, track: firstKey)
+    precondition(model.scrubProgress == nil)
+    model.previewScrub(0.4, owner: otherBar, track: sample.key)
+    precondition(model.scrubProgress == 0.4)
     model.applyForLyricsCheck(nil)
+    precondition(model.scrubProgress == nil)
+    print("PASS short paused seeks, blank lyric imports and scrub cancellation across players")
     print("PASS distinct recordings, translated controls, seek evidence, LRC, cover retry, read grace, pause and zero duplicate player notifications")
 }
 
@@ -1068,6 +1109,25 @@ private func checkArtworkPalette() {
     chat.activity = .answering
     chat.chooseModel("first")
     let reopened = IslandChat(preferences: preferences)
+    func awaitLogin() {
+        let deadline = Date().addingTimeInterval(1)
+        while reopened.busy && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(!reopened.busy)
+    }
+    reopened.draft = "Keep this draft"
+    reopened.setModels(choices)
+    reopened.connect { _, _ in throw ChatIssue.expired }
+    awaitLogin()
+    precondition(reopened.models.isEmpty && reopened.selection.isEmpty && reopened.needsSignIn)
+    reopened.connect { _, _ in preconditionFailure("Canceled sign-in should never open the browser") }
+    reopened.stop()
+    awaitLogin()
+    precondition(reopened.setupState == .reconnect && reopened.issue == .expired)
+    reopened.connect { _, _ in throw ChatIssue.unavailable }
+    awaitLogin()
+    precondition(reopened.setupState == .reconnect && reopened.issue == .unavailable)
+    precondition(reopened.needsSignIn && !reopened.canSend && reopened.draft == "Keep this draft")
+    print("PASS canceled and failed reconnects preserve the draft and keep rejected sessions blocked")
     reopened.setModels(choices)
     precondition(reopened.selection == "second")
     reopened.setModels([choices[0]])
@@ -1252,7 +1312,7 @@ private final class SampleTransport: URLProtocol {
         if url.path == "/v1/models" {
             precondition(request.httpMethod == "GET")
             type = "application/json"
-            content = #"{"models":[{"slug":"hidden","visibility":"hide"},{"slug":"example","visibility":"list","display_name":"Example"}]}"#
+            content = #"{"models":[{"slug":"hidden","visibility":"hide"},{"slug":"","visibility":"list"},{"slug":"  ","visibility":"list"},{"slug":"example","visibility":"list","display_name":"Example"},{"slug":"example","visibility":"list"}]}"#
         } else {
             precondition(url.path == "/v1/responses" && request.httpMethod == "POST")
             type = "text/event-stream"
@@ -1423,7 +1483,13 @@ private final class TestForecast: URLProtocol {
     waitFor(.idle)
     precondition(weather.conditions != nil && !weather.showingLastReading)
     print("Passed sleep during location lookup, duplicate wake events, cached reading and automatic reconnect.")
+    weather.refresh(force: true)
+    source.onEvent?(.position(CLLocation(latitude: 44, longitude: -120)))
+    precondition(weather.phase == .updating)
     source.authorization = .denied
+    // Delay the delegate callback until the queued request has observed revocation.
+    waitFor(.blocked)
+    precondition(weather.conditions == nil && preferences.data(forKey: "weather.localReading") == nil)
     source.onEvent?(.permissionChanged)
     precondition(weather.phase == .blocked && weather.conditions == nil)
     precondition(preferences.data(forKey: "weather.localReading") == nil)

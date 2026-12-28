@@ -194,7 +194,10 @@ final class PasteSession {
         if candidates[shot.id] == nil { candidates[shot.id] = board.changeCount }
     }
 
-    func expire(_ id: CaptureID) { candidates[id] = nil }
+    func expire(_ id: CaptureID) {
+        candidates[id] = nil
+        if pending?.id == id { pending = nil }
+    }
 
     init(board: NSPasteboard) { self.board = board }
     var screenshotIsCurrent: Bool {
