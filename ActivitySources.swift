@@ -37,7 +37,7 @@ struct IslandRelease: Decodable {
 
     static func check(installed: String, session: URLSession) async throws -> String? {
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue("NotchIsland", forHTTPHeaderField: "User-Agent")
+        request.setValue("Notcha", forHTTPHeaderField: "User-Agent")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
@@ -71,39 +71,41 @@ struct AgendaHighlights {
 
     mutating func update(_ appointments: [IslandAppointment], at now: Date, board: inout ActivityBoard) {
         seen = seen.filter { $0.value > now }
-        guard let next = appointments.first(where: { $0.activity(at: now) != nil }),
-              let activity = next.activity(at: now) else {
-            board.clear(.calendar)
-            return
-        }
-        let delta = next.start.timeIntervalSince(now)
-        let stage = delta <= 0 ? "now" : delta <= 60 ? "soon" : "upcoming"
-        let key = next.id + stage
-        if seen[key] == nil {
-            board.put(activity, now: now)
-            seen[key] = next.start.addingTimeInterval(60)
-        } else {
-            board.refresh(activity)
+        let eligible = appointments.compactMap { item in item.activity(at: now).map { (item, $0) } }
+        board.retainCalendar(Set(eligible.map { $0.0.id }))
+        for (next, activity) in eligible {
+            let delta = next.start.timeIntervalSince(now)
+            let stage = delta <= 0 ? "now" : delta <= 60 ? "soon" : "upcoming"
+            let key = next.id + "|" + stage
+            if seen[key] == nil {
+                board.put(activity, now: now)
+                seen[key] = next.start.addingTimeInterval(60)
+            } else {
+                board.refresh(activity)
+            }
         }
     }
 }
 
 // A single serial queue owns the store. Only the title, start time and an
 // occurrence identifier leave this queue. No calendar data is sent or saved.
-final class IslandCalendar {
+// Only the private serial queue accesses the EventKit store.
+final class IslandCalendar: @unchecked Sendable {
     private let queue = DispatchQueue(label: "notchisland.events", qos: .utility)
-    private let store = EKEventStore()
+    private lazy var store = EKEventStore()
 
     static var allowed: Bool { EKEventStore.authorizationStatus(for: .event) == .fullAccess }
 
-    func request(_ completion: @escaping (Bool) -> Void) {
-        store.requestFullAccessToEvents { granted, _ in
-            DispatchQueue.main.async { completion(granted) }
+    func request(_ completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            store.requestFullAccessToEvents { granted, _ in
+                DispatchQueue.main.async { completion(granted) }
+            }
         }
     }
 
-    func fetch(now: Date, completion: @escaping ([IslandAppointment]) -> Void) {
-        queue.async { [store] in
+    func fetch(now: Date, completion: @escaping @MainActor @Sendable ([IslandAppointment]) -> Void) {
+        queue.async { [self] in
             guard Self.allowed else { DispatchQueue.main.async { completion([]) }; return }
             let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-15),
                                                       end: now.addingTimeInterval(12 * 60), calendars: nil)
@@ -262,7 +264,8 @@ struct DownloadTracker {
     var hasPartials: Bool { !previous.isEmpty }
 }
 
-final class DownloadFolderObserver {
+// Queue-confined state. The observer owns its directory descriptor and retries.
+final class DownloadFolderObserver: @unchecked Sendable {
     private let folder: URL
     private let queue = DispatchQueue(label: "notchisland.downloads", qos: .utility)
     private var source: DispatchSourceFileSystemObject?
@@ -271,9 +274,12 @@ final class DownloadFolderObserver {
     private var poll: DispatchWorkItem?
     private var unchangedPolls = 0
     private var paused = false
-    private let deliver: ([DownloadTracker.Change]?) -> Void
+    private var retry: DispatchWorkItem?
+    private var unavailable = false
+    private var failureCount = 0
+    private let deliver: @MainActor @Sendable ([DownloadTracker.Change]?) -> Void
 
-    init(folder: URL, deliver: @escaping ([DownloadTracker.Change]?) -> Void) {
+    init(folder: URL, deliver: @escaping @MainActor @Sendable ([DownloadTracker.Change]?) -> Void) {
         self.folder = folder
         self.deliver = deliver
     }
@@ -281,7 +287,10 @@ final class DownloadFolderObserver {
     func start() {
         queue.async { [weak self] in
             guard let self else { return }
-            let fd = open(self.folder.path, O_EVTONLY | O_CLOEXEC)
+            guard self.source == nil, !self.paused else { return }
+            self.retry?.cancel()
+            self.retry = nil
+            let fd = open(self.folder.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
             guard fd >= 0 else { self.failed(); return }
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
                 eventMask: [.write, .rename, .delete, .revoke], queue: self.queue)
@@ -307,7 +316,9 @@ final class DownloadFolderObserver {
         queue.async { [weak self] in
             guard let self, self.paused != pause else { return }
             self.paused = pause
-            if !pause { self.scan() }
+            if pause { self.retry?.cancel(); self.poll?.cancel() }
+            else if self.source == nil { self.start() }
+            else { self.scan() }
         }
     }
 
@@ -316,7 +327,9 @@ final class DownloadFolderObserver {
         do {
             let changes = try tracker.scan(folder, now: Date(), namesChanged: namesChanged)
             unchangedPolls = (namesChanged || !changes.isEmpty) ? 0 : min(30, unchangedPolls + 1)
-            if !changes.isEmpty { DispatchQueue.main.async { [deliver] in deliver(changes) } }
+            if unavailable || !changes.isEmpty { DispatchQueue.main.async { [deliver] in deliver(changes) } }
+            unavailable = false
+            failureCount = 0
         } catch { failed(); return }
         poll?.cancel()
         // Directory events cover starts and renames. While partials exist,
@@ -332,10 +345,23 @@ final class DownloadFolderObserver {
     private func failed() {
         source?.cancel()
         source = nil
-        DispatchQueue.main.async { [deliver] in deliver(nil) }
+        pending?.cancel()
+        pending = nil
+        poll?.cancel()
+        tracker = DownloadTracker()
+        if !unavailable { DispatchQueue.main.async { [deliver] in deliver(nil) } }
+        unavailable = true
+        retry?.cancel()
+        guard !paused else { return }
+        let item = DispatchWorkItem { [weak self] in self?.start() }
+        retry = item
+        let delays = [2, 5, 15, 30, 60]
+        queue.asyncAfter(deadline: .now() + .seconds(delays[failureCount]), execute: item)
+        failureCount = min(failureCount + 1, delays.count - 1)
     }
 
     deinit {
+        retry?.cancel()
         source?.cancel()
         pending?.cancel()
         poll?.cancel()

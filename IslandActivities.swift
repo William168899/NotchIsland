@@ -219,39 +219,84 @@ struct IslandActivity: Identifiable, Equatable {
 }
 
 struct ActivityBoard {
+    // Arrival order breaks ties. Only a visible card starts its display clock.
+    // Time-sensitive progress is refreshed in place, and obsolete alerts are
+    // discarded even if a higher-priority card kept them off screen.
     private struct Entry {
         var card: IslandActivity
-        var expires: Date
+        var duration: TimeInterval
+        var expires: Date?
+        var discardAfter: Date
+        func active(_ now: Date) -> Bool { (expires ?? discardAfter) > now }
     }
-    private var entries: [IslandActivity.Channel: Entry] = [:]
+    private var entries: [Entry] = []
 
     mutating func put(_ card: IslandActivity, now: Date, duration: TimeInterval? = nil) {
-        entries[card.channel] = Entry(card: card, expires: now.addingTimeInterval(duration ?? card.duration))
+        entries.removeAll { !$0.active(now) }
+        let life = duration ?? card.duration
+        let queued = card.kind == .timerDone || card.kind == .calendar || card.kind == .downloaded
+        entries.removeAll { entry in
+            guard entry.card.channel == card.channel, entry.card.id != card.id else { return false }
+            if card.channel == .timer { return entry.card.kind != .timerDone }
+            if card.channel == .download { return entry.card.kind != .downloaded }
+            return !queued
+        }
+        if let index = index(of: card) {
+            entries[index].card = card
+            if duration != nil || card.kind == .calendar {
+                entries[index].duration = life
+                if entries[index].expires != nil { entries[index].expires = now.addingTimeInterval(life) }
+            }
+            return
+        }
+        let maxDelay: TimeInterval = (card.kind == .timer || card.kind == .download) ? life : 60
+        entries.append(Entry(card: card, duration: life, expires: nil, discardAfter: now.addingTimeInterval(maxDelay)))
+    }
+
+    private func index(of card: IslandActivity) -> Int? {
+        entries.firstIndex { $0.card.channel == card.channel && $0.card.id == card.id }
     }
 
     mutating func refresh(_ card: IslandActivity) {
-        if entries[card.channel]?.card.id == card.id { entries[card.channel]?.card = card }
+        if let i = index(of: card) { entries[i].card = card }
     }
 
-    mutating func clear(_ channel: IslandActivity.Channel) { entries[channel] = nil }
+    mutating func clear(_ channel: IslandActivity.Channel) { entries.removeAll { $0.card.channel == channel } }
+    mutating func dismiss(_ card: IslandActivity) {
+        if let i = index(of: card) { entries.remove(at: i) }
+    }
+    mutating func retainCalendar(_ ids: Set<String>) {
+        entries.removeAll { $0.card.channel == .calendar && !ids.contains($0.card.id) }
+    }
+    mutating func retainTimers(_ timers: [IslandCountdown]) {
+        let live = Set(timers.filter { $0.completed || $0.running }.map(\.id))
+        entries.removeAll {
+            if case .timer(let id) = $0.card.action { return !live.contains(id) }
+            return false
+        }
+    }
 
     mutating func cancelDownload(id: String) {
-        if entries[.download]?.card.id == id { clear(.download) }
+        entries.removeAll { $0.card.channel == .download && $0.card.id == id }
     }
 
     mutating func refreshPower(_ reading: IslandPower, limit: Int?) {
-        guard case .power(let event) = entries[.power]?.card.kind else { return }
+        guard case .power(let event) = entries.first(where: { $0.card.channel == .power })?.card.kind else { return }
         refresh(.power(event, reading, limit: limit))
     }
 
     func showingFinishedTimer(at now: Date) -> Bool {
-        guard let timer = entries[.timer] else { return false }
-        return timer.card.kind == .timerDone && timer.expires > now
+        entries.contains { $0.card.kind == .timerDone && $0.active(now) }
     }
 
     mutating func visible(at date: Date) -> IslandActivity? {
-        entries = entries.filter { $0.value.expires > date }
-        return entries.values.max(by: { $0.card.priority < $1.card.priority })?.card
+        entries.removeAll { !$0.active(date) }
+        guard let best = entries.indices.max(by: { entries[$0].card.priority < entries[$1].card.priority }) else { return nil }
+        if entries[best].expires == nil {
+            let duration = entries[best].duration
+            entries[best].expires = date.addingTimeInterval(duration)
+        }
+        return entries[best].card
     }
 }
 
@@ -261,15 +306,16 @@ struct CountdownHighlights {
 
     mutating func update(_ timers: [IslandCountdown], now: Date, board: inout ActivityBoard) {
         defer { previous = Dictionary(uniqueKeysWithValues: timers.map { ($0.id, $0) }) }
-        if let finished = timers.first(where: { $0.completed && previous[$0.id]?.completed != true }) {
-            featured = finished.id
-            board.put(IslandActivity(kind: .timerDone, id: "done-\(finished.id)", title: "Time’s up",
+        board.retainTimers(timers)
+        let completed = timers.filter { $0.completed && previous[$0.id]?.completed != true }
+        for finished in completed {
+            let title = finished.label == "Timer" ? "Time’s up" : finished.label
+            board.put(IslandActivity(kind: .timerDone, id: "done-\(finished.id)", title: title,
                                      reading: "Done", action: .timer(finished.id)), now: now)
-            return
         }
+        if let first = completed.first { featured = first.id }
         if let featured, !timers.contains(where: { $0.id == featured && ($0.running || $0.completed) }) {
             self.featured = nil
-            board.clear(.timer)
         }
         // Don't let the next second of a parallel timer hide the Dismiss button.
         if board.showingFinishedTimer(at: now) { return }
@@ -308,7 +354,9 @@ final class IslandActivities: NSObject, ObservableObject {
     private var nextRefresh = Date.distantPast
     private var downloads: DownloadFolderObserver?
     private var downloadGeneration = 0
-    private var inactive = false
+    private var downloadUnavailable = false
+    @Published private(set) var inactive = false
+    private let headphones: HeadphoneMonitor
     private let prefs: UserDefaults
     private var updateTask: Task<Void, Never>?
     private var nextCheck: Date
@@ -323,7 +371,7 @@ final class IslandActivities: NSObject, ObservableObject {
 
     var calendarEnabled: Bool { enabled(.calendar) && IslandCalendar.allowed }
     var requestingCalendar: Bool { calendarPending }
-    var watchingDownloads: Bool { downloads != nil }
+    var watchingDownloads: Bool { downloads != nil && !downloadUnavailable }
     func setUpDownloads() { chooseFolder() }
     func setUpCalendar() {
         if !calendarEnabled { toggleCalendar() }
@@ -345,8 +393,10 @@ final class IslandActivities: NSObject, ObservableObject {
     }
 
     init(prefs: UserDefaults = MusicPlayer.preferences,
+         headphones: HeadphoneMonitor? = nil,
          installed: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") {
         self.prefs = prefs
+        self.headphones = headphones ?? HeadphoneMonitor()
         self.installed = installed
         let last = prefs.object(forKey: Option.lastCheck.key) as? Date ?? .distantPast
         nextCheck = last > Date() ? .distantPast : last.addingTimeInterval(24 * 60 * 60)
@@ -356,7 +406,19 @@ final class IslandActivities: NSObject, ObservableObject {
         super.init()
     }
 
+    func refreshHeadphones() {
+        guard enabled(.airPods) else {
+            headphones.stop()
+            board.clear(.airPods)
+            return
+        }
+        headphones.start { [weak self] device, announce in
+            self?.headphonesChanged(device, announce: announce)
+        }
+    }
+
     func start() {
+        refreshHeadphones()
         if let folder = prefs.url(forKey: Option.folder.key), folder.isFileURL { observe(folder: folder) }
         if enabled(.calendar), IslandCalendar.allowed { enableCalendar() }
         let center = NSWorkspace.shared.notificationCenter
@@ -374,6 +436,7 @@ final class IslandActivities: NSObject, ObservableObject {
 
     @objc private func suspend() {
         inactive = true
+        headphones.sleep()
         downloads?.setPaused(true)
         current = nil
         sweepStart = nil
@@ -384,12 +447,14 @@ final class IslandActivities: NSObject, ObservableObject {
 
     @objc private func resume() {
         inactive = false
+        headphones.wake()
         downloads?.setPaused(false)
         nextRefresh = .distantPast
     }
 
     func tick(power: IslandPower?, now: Date) {
         guard !inactive else { return }
+        headphones.tick(now)
         if let power, enabled(.power) {
             let previous = battery.previous
             if previous?.connected != power.connected { board.clear(.power) }
@@ -441,7 +506,7 @@ final class IslandActivities: NSObject, ObservableObject {
 
     func acknowledge(_ card: IslandActivity) {
         guard current?.id == card.id else { return }
-        board.clear(card.channel)
+        board.dismiss(card)
         publish()
     }
 
@@ -521,13 +586,14 @@ final class IslandActivities: NSObject, ObservableObject {
                 self.updateLabels()
                 let alert = NSAlert()
                 alert.messageText = "Calendar access is off"
-                alert.informativeText = "To see upcoming events, allow full access for NotchIsland in System Settings → Privacy & Security → Calendars. NotchIsland only reads upcoming events."
+                alert.informativeText = "To see upcoming events, allow full access for Notcha in System Settings → Privacy & Security → Calendars. Notcha only reads upcoming events."
                 alert.runModal()
             }
         }
     }
 
     private func observe(folder: URL?) {
+        downloadUnavailable = false
         downloadGeneration += 1
         let generation = downloadGeneration
         downloads = nil
@@ -538,12 +604,18 @@ final class IslandActivities: NSObject, ObservableObject {
             let observer = DownloadFolderObserver(folder: folder) { [weak self] changes in
                 guard let self, generation == self.downloadGeneration else { return }
                 guard let changes else {
-                    self.observe(folder: nil)
+                    self.downloadUnavailable = true
+                    self.updateLabels()
                     let date = Date()
                     self.board.put(IslandActivity(kind: .download, id: "folder-missing",
-                                                  title: "Choose the downloads folder again", reading: "Offline"), now: date)
+                                                  title: "Waiting for downloads folder", reading: "Retrying"), now: date)
                     self.publish(date)
                     return
+                }
+                if self.downloadUnavailable {
+                    self.downloadUnavailable = false
+                    self.board.cancelDownload(id: "folder-missing")
+                    self.updateLabels()
                 }
                 let date = Date()
                 for change in changes {
@@ -574,7 +646,7 @@ final class IslandActivities: NSObject, ObservableObject {
         panel.canCreateDirectories = false
         panel.directoryURL = prefs.url(forKey: Option.folder.key) ??
             FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        panel.message = "Choose the folder your browser downloads to. NotchIsland checks download names and progress on this Mac."
+        panel.message = "Choose the folder your browser downloads to. Notcha checks download names and progress on this Mac."
         panel.prompt = "Watch Folder"
         NSApp.activate(ignoringOtherApps: true)
         if panel.runModal() == .OK, let url = panel.url { observe(folder: url) }
@@ -616,7 +688,7 @@ final class IslandActivities: NSObject, ObservableObject {
         prefs.set(now, forKey: Option.lastCheck.key)
         nextCheck = now.addingTimeInterval(24 * 60 * 60)
         if let tag, changed || manual {
-            board.put(IslandActivity(kind: .update, id: "release-" + tag, title: "NotchIsland update",
+            board.put(IslandActivity(kind: .update, id: "release-" + tag, title: "Notcha update",
                                      reading: tag, action: .release), now: now)
         } else if tag == nil && manual {
             board.put(IslandActivity(kind: .update, id: "current", title: "You’re up to date",
@@ -666,7 +738,7 @@ final class IslandActivities: NSObject, ObservableObject {
 
     private func updateLabels() {
         downloadsItem?.state = downloads == nil ? .off : .on
-        downloadsItem?.title = downloads == nil ? "Downloads…" : "Downloads"
+        downloadsItem?.title = downloads == nil ? "Downloads…" : downloadUnavailable ? "Downloads · Retrying…" : "Downloads"
         folderItem?.isHidden = downloads == nil
         let events = enabled(.calendar) && IslandCalendar.allowed
         calendarItem?.state = events ? .on : .off
@@ -699,7 +771,7 @@ final class IslandActivities: NSObject, ObservableObject {
             highlights = CountdownHighlights()
             board.clear(.timer)
         case .airPods:
-            board.clear(.airPods)
+            refreshHeadphones()
         case .updates:
             if on {
                 checkRelease(manual: false)

@@ -2,37 +2,6 @@ import AppKit
 import SwiftUI
 import OSLog
 
-// The island and its study helper share this versioned, read-only interface.
-@objc(NotchStudyDisplayV1) protocol NotchStudyDisplay: NSObjectProtocol {
-    func accept(_ request: String, reply: @escaping (Bool) -> Void)
-    func show(_ kind: String, title: String, detail: String)
-}
-
-enum StudyLink {
-    static let service = "com.local.notchisland.study"
-    static let request = Notification.Name("com.local.notchisland.requestStudyAnswer.v1")
-
-    static func matches(_ pid: pid_t, executable: URL) -> Bool {
-        guard pid > 0 else { return false }
-        var path = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
-        guard let target = realpath(executable.path, nil) else { return false }
-        defer { free(target) }
-        return String(cString: path) == String(cString: target)
-    }
-
-    static func restricted(_ identifier: String?, _ name: String?) -> Bool {
-        let identifier = identifier?.lowercased() ?? ""
-        let name = name?.lowercased().filter { $0.isLetter || $0.isNumber } ?? ""
-        return identifier.hasPrefix("com.respondus.") || identifier.contains("lockdownbrowser") ||
-            identifier.contains("safeexambrowser") || name.contains("lockdownbrowser") || name.contains("safeexambrowser")
-    }
-
-    @MainActor static var allowed: Bool {
-        !NSWorkspace.shared.runningApplications.contains { restricted($0.bundleIdentifier, $0.localizedName) }
-    }
-}
-
 // The listener hands off the suspended connection once. Only the main queue
 // resumes, retains, or invalidates it after this transfer.
 private struct PendingStudyChannel: @unchecked Sendable {
@@ -45,17 +14,15 @@ private final class StudyInbox: NSObject, NotchStudyDisplay {
 
     init(_ reader: IslandStudy) { self.reader = reader }
 
-    func accept(_ request: String, reply: @escaping (Bool) -> Void) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let reader = self.reader else { reply(false); return }
-            reply(reader.accept(request, id: self.id))
+    func accept(_ request: String, reply: @escaping @Sendable (Bool) -> Void) {
+        DispatchQueue.main.async { [weak reader, id] in
+            reply(reader?.accept(request, id: id) ?? false)
         }
     }
 
     func show(_ kind: String, title: String, detail: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let reader = self.reader else { return }
-            reader.receive(kind, title: title, detail: detail, id: self.id)
+        DispatchQueue.main.async { [weak reader, id] in
+            reader?.receive(kind, title: title, detail: detail, id: id)
         }
     }
 }
@@ -218,6 +185,7 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     private var screensAwake = true
     private var sessionActive = true
+    private var locked = false
     private var connected = false
     private var listener: NSXPCListener?
     private var request: String?
@@ -237,6 +205,10 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         listener.delegate = self
         self.listener = listener
         listener.resume()
+        for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(sessionChanged(_:)),
+                                                               name: .init(name), object: nil)
+        }
         let events = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification,
                      NSWorkspace.didTerminateApplicationNotification] {
@@ -258,6 +230,8 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     @objc private func sessionChanged(_ event: Notification) {
         switch event.name {
+        case .init("com.apple.screenIsLocked"): locked = true
+        case .init("com.apple.screenIsUnlocked"): locked = false
         case NSWorkspace.screensDidSleepNotification: screensAwake = false
         case NSWorkspace.screensDidWakeNotification: screensAwake = true
         case NSWorkspace.sessionDidResignActiveNotification: sessionActive = false
@@ -268,7 +242,7 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
     }
 
     @objc private func refreshAvailability() {
-        let enabled = screensAwake && sessionActive && StudyLink.allowed
+        let enabled = screensAwake && sessionActive && !locked && StudyLink.allowed
         guard available != enabled else { return }
         available = enabled
         if enabled { subscribe() } else { reset() }
@@ -297,14 +271,17 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
     func openPreview() {
         guard available, StudyLink.allowed else { return }
         if latest == nil && lastNotice == nil && preview != nil { close(); showControls(); return }
-        openLatest()
+        openLatest(showingNotice: true)
     }
 
-    func openLatest() {
+    func openLatest() { openLatest(showingNotice: false) }
+
+    private func openLatest(showingNotice: Bool) {
         guard available, StudyLink.allowed else { return }
         dismissPreview()
         guard connected else { showControls(); return }
-        page = lastNotice ?? latest ?? .notice(working ? "Reading your question…" : "No answer yet",
+        let visible = showingNotice ? (lastNotice ?? latest) : (latest ?? lastNotice)
+        page = visible ?? .notice(working ? "Reading your question…" : "No answer yet",
                                  guidance())
         expandIsland()
         if shortOnly { disconnect() }
@@ -392,6 +369,7 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
     }
 
     nonisolated func listener(_ listener: NSXPCListener, shouldAcceptNewConnection incoming: NSXPCConnection) -> Bool {
+        if StartupResponder.accept(incoming, service: StudyLink.service) { return true }
         guard incoming.effectiveUserIdentifier == getuid(),
               Companion.study.matches(incoming.processIdentifier) else { return false }
         let inbox = StudyInbox(self)
@@ -459,22 +437,21 @@ final class IslandStudy: NSObject, ObservableObject, NSXPCListenerDelegate {
         working = kind == "working"
         lastNotice = nil
         if kind == "working" {
-            latest = nil
             dismissPreview()
             if page != nil { page = .notice("Reading your question…", title) }
             return
         }
-        if let answer = StudyPage(kind: kind, title: title, detail: shortOnly ? nil : detail) {
+        if let answer = StudyPage(kind: kind == "restored" ? "answer" : kind, title: title, detail: shortOnly ? nil : detail) {
             latest = answer
             if page != nil { page = answer; return }
-            guard announce, previewsEnabled else { return }
+            guard announce, kind != "restored", previewsEnabled else { return }
             dismissPreview()
             pending = StudyPreview(title: title, timing: timing)
             pending?.pause(true)
         } else {
-            latest = nil
-            dismissPreview()
             let review = kind == "review"
+            if !review { latest = nil }
+            dismissPreview()
             if review, !title.isEmpty {
                 lastNotice = .notice(String(title.prefix(100)), String(detail.prefix(380)))
             }
@@ -709,11 +686,11 @@ struct IslandStudyView: View {
 private func formatted(_ value: String, size: CGFloat) -> AttributedString {
     let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
     var text = (try? AttributedString(markdown: value, options: options)) ?? AttributedString(value)
-    text.link = nil
+    text[AttributeScopes.FoundationAttributes.LinkAttribute.self] = nil
     guard value.contains("^(") else { return text }
     let plain = String(text.characters)
     for match in plain.matches(of: #/\^\(([+−-]?\d+(?:\/\d+|\.\d+))\)/#).reversed() {
-        guard let range = Range(match.range, in: text), text[range].inlinePresentationIntent?.contains(.code) != true else { continue }
+        guard let range = Range(match.range, in: text), text[range][AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self]?.contains(.code) != true else { continue }
         var exponent = AttributedString(String(match.1))
         exponent.swiftUI.font = Font.system(size: size * 0.68, weight: .medium)
         exponent.swiftUI.baselineOffset = size * 0.35

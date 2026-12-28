@@ -1,5 +1,6 @@
 #!/bin/bash
 # Sourced from build.sh and install.sh. Use the same Mac signing mode as the host.
+source packaging/sources.sh
 build_companion() {
     local project="$1" name="$2" exe="$3" arch
     local src="$PWD/Suite/$project"
@@ -20,14 +21,14 @@ build_companion() {
             mkdir -p "$work/SnapPaste.iconset"
             swift "$src/Resources/Icon.swift" "$work/SnapPaste.iconset"
             iconutil -c icns "$work/SnapPaste.iconset" -o "$resources/SnapPaste.icns"
-            flags=(-warnings-as-errors -D NOTCHISLAND_EMBEDDED "$PWD/Suite/ClipboardHistory/NotchLink.swift") ;;
+            flags=(-D NOTCHISLAND_EMBEDDED) ;;
         *) return 1 ;;
     esac
     local minimum
     minimum=$(plutil -extract LSMinimumSystemVersion raw -o - "$src/Info.plist")
     for arch in arm64 x86_64; do
-        swiftc -O -swift-version 5 -target "$arch-apple-macosx$minimum" "${flags[@]}" \
-            "$src"/*.swift -o "$work/$exe-$arch"
+        swiftc -O "${strict_flags[@]}" -target "$arch-apple-macosx$minimum" "${flags[@]}" \
+            "${shared_sources[@]}" "$src"/*.swift -o "$work/$exe-$arch"
     done
     lipo -create "$work/$exe-arm64" "$work/$exe-x86_64" -output "$mac/$exe"
     codesign --force "${host_signing[@]}" "$target"

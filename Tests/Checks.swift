@@ -12,14 +12,17 @@ import AVFoundation
         checkSetup()
         try checkStartup()
         checkDisplayFit()
+        checkFullScreenDisplay()
         checkPlayerPriority()
         checkYouTubeMusic()
         checkYouTubeSeeking()
         checkCoverChanges()
+        checkMusicRepairs()
         checkCamera()
         checkArtworkPalette()
+        checkLargeCovers()
         checkBeatRoutes()
-        checkFullScreenLighting()
+        checkFullScreenBackdrop()
         checkBeatResponse()
         try checkActivities()
         try checkCompanions()
@@ -156,6 +159,17 @@ import AVFoundation
         precondition(move(1, [], precise: false) > 0)
         print("Passed timer adjustment, reset, wheel, trackpad and momentum checks.")
 
+        let precision = IslandTimer()
+        precision.start(seconds: 5)
+        let originalDeadline = precision.current!.deadline!
+        for i in 1...4 {
+            let now = originalDeadline.addingTimeInterval(-5 + Double(i) * 0.36)
+            precision.toggle(at: now)
+            precision.toggle(at: now)
+        }
+        precondition(abs(precision.current!.deadline!.timeIntervalSince(originalDeadline)) < 0.001)
+        precision.removeCurrent()
+        print("PASS repeated pause and resume preserve fractional time")
         let clock = PlaybackClock()
         let start = Date()
         var ticks = [Int]()
@@ -184,8 +198,25 @@ import AVFoundation
         precondition(weather.degrees == "55°F" && weather.symbol == "cloud.moon.fill")
         checkWeather()
         let files = IslandFiles()
-        let first = URL(fileURLWithPath: "/tmp/Example page.txt")
-        let second = URL(fileURLWithPath: "/tmp/Music 🎧.mp3")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = dir.appendingPathComponent("Example page.txt")
+        let second = dir.appendingPathComponent("Music 🎧.mp3")
+        try Data().write(to: first)
+        try Data().write(to: second)
+        var deliveries = 0
+        let batch = IslandFiles.Batch(count: 4, timeout: .milliseconds(40)) { valid, skipped in
+            precondition(valid == [first, second] && skipped == 2)
+            deliveries += 1
+        }
+        batch.resolve(second, at: 2)
+        batch.resolve(first, at: 0)
+        batch.resolve(nil, at: 1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        batch.resolve(second, at: 3)
+        precondition(deliveries == 1)
+        print("PASS mixed drop with one failed, one stalled and one late result")
         precondition(IslandFiles.fileURL(Data("https://example.org/no".utf8)) == nil)
         var received: [URL]?
         let providers = [first, second, first].map { NSItemProvider(object: $0 as NSURL) }
@@ -201,12 +232,13 @@ import AVFoundation
 
 @MainActor private final class TestCameraFeed: CameraFeed {
     let preview = CALayer()
-    var report: (@MainActor (IslandCamera.Phase) -> Void)?
+    var supportsTracking = true
+    var report: (@MainActor @Sendable (IslandCamera.Phase) -> Void)?
     var stops = 0
     var trackingStates: [Bool] = []
     func setTrackingEnabled(_ enabled: Bool) { trackingStates.append(enabled) }
 
-    func start(_ update: @escaping @MainActor (IslandCamera.Phase) -> Void) { report = update }
+    func start(_ update: @escaping @MainActor @Sendable (IslandCamera.Phase) -> Void) { report = update }
     func stop() { stops += 1 }
 }
 
@@ -539,6 +571,76 @@ private func checkYouTubeLanding() {
     print("PASS one targeted retry for a swallowed click, no repeat during buffering or after a real jump")
 }
 
+@MainActor private func checkMusicRepairs() {
+    for label in ["Riproduci", "Reproduzir", "재생", "Afspelen"] {
+        precondition(YouTubeSong.playingState(label) == false)
+    }
+    func recording(_ album: String, _ video: YouTubeCover? = nil) -> Track {
+        YouTubeSong(title: "Sample", artist: "Singer", playing: false, position: 23, duration: 120,
+                    album: album, recording: video)!.track()
+    }
+    precondition(recording("A").key != recording("B").key)
+    let id = YouTubeCover(link: URL(string: "https://music.youtube.com/watch?v=TestVideo12"))!
+    precondition(recording("", id).key == recording("A", id).key)
+    let native = { (id: String) in Track.identity(player: "Music", id: id, title: "A",
+                                                   artist: "B", album: "C", duration: 10) }
+    precondition(native("012") != native("013"))
+    var sample = recording("A")
+    for method: YouTubeSeek.Delivery in [.timeline(position: 23.94, origin: 23), .slider] {
+        let seek = YouTubeSeek(key: sample.key, target: 23.94, delivery: method, sentAt: 0, sliderOrigin: 23)
+        precondition(seek.response(to: sample, holding: false, now: 0.1) == .waiting)
+        precondition(seek.response(to: sample, holding: false, now: 0.9) != .confirmed)
+        sample.pos = 23.94
+        precondition(seek.response(to: sample, holding: false, now: 0.12) == .confirmed)
+        sample.pos = 23
+    }
+    let repeated = Model.parseLRC("\u{FEFF}[00:01][00:03]One\n[00:03]Two\n[00:71]bad", duration: 5)
+    precondition(repeated.map(\.text) == ["One", "One / Two"])
+    for (title, artist) in [("Something", "Demo"), ("Thing (Live)", "Demo"), ("Thing", "Other")] {
+        let row: [String: Any] = ["trackName": title, "artistName": artist, "duration": 10,
+                                  "syncedLyrics": "[00:01]example"]
+        precondition(Model.rankedLyrics([row], title: "Thing", artist: "Demo", album: "", duration: 10).isEmpty)
+    }
+    var grace = NativeReadGrace()
+    precondition(grace.shouldHold(key: "1", at: 1) && grace.shouldHold(key: "1", at: 2.4))
+    precondition(!grace.shouldHold(key: "1", at: 3.6) && grace.shouldHold(key: "2", at: 4))
+    var retry = ArtworkRetry()
+    retry.failed(at: 10)
+    precondition(!retry.due(at: 10.25) && retry.due(at: 11))
+    for i in 1...5 { retry.failed(at: 11 + Double(i)) }
+    precondition(!retry.due(at: 1000))
+    let model = Model(forLyricsCheck: ())
+    var changes = 0
+    let observe = model.objectWillChange.sink { changes += 1 }
+    defer { observe.cancel() }
+    for _ in 0..<10 { model.applyForLyricsCheck(nil) }
+    precondition(changes == 0)
+    sample.app = "Fixture"
+    sample.musicLyrics = "[00:01]One\n[00:23.12]Two"
+    sample.playing = true
+    model.applyForLyricsCheck(sample)
+    let leading = model.lyricPosition(at: sample.sampledAt)
+    sample.playing = false
+    model.applyForLyricsCheck(sample)
+    precondition(leading > 23.12 && model.lyricPosition(at: Date()) == leading)
+    changes = 0
+    for _ in 0..<10 { model.applyForLyricsCheck(sample) }
+    precondition(changes == 0)
+    sample.artist = "Revised artist"
+    model.applyForLyricsCheck(sample)
+    precondition(model.artist == sample.artist)
+    sample.artFetched = true
+    sample.art = NSImage(size: NSSize(width: 48, height: 48))
+    model.applyForLyricsCheck(sample)
+    precondition(model.art === sample.art)
+    sample.artFetched = false
+    sample.pos = 15
+    model.applyForLyricsCheck(sample)
+    precondition(model.lyricPosition(at: Date()) == 15)
+    model.applyForLyricsCheck(nil)
+    print("PASS distinct recordings, translated controls, seek evidence, LRC, cover retry, read grace, pause and zero duplicate player notifications")
+}
+
 @MainActor private func checkCoverChanges() {
     // Complete requests out of order, including one after the player quits.
     var pending: [CheckedContinuation<NSImage, Never>] = []
@@ -634,13 +736,18 @@ private func checkYouTubeLanding() {
     feeds[0].report?(.live)
     precondition(camera.phase == .starting && feeds.count == 2)
     precondition(!camera.trackingEnabled && feeds[1].trackingStates == [false])
+    feeds[1].report?(.live)
     camera.toggleTracking()
     precondition(camera.trackingEnabled && feeds[1].trackingStates == [false, true])
     let onFeed = TestCameraFeed()
     let restoredOn = IslandCamera(authorization: { .authorized }, preferences: UserDefaults(suiteName: suite)!, makeFeed: { onFeed })
     precondition(restoredOn.trackingEnabled)
+    onFeed.supportsTracking = false
     restoredOn.open()
-    precondition(onFeed.trackingStates == [true])
+    onFeed.report?(.live)
+    precondition(restoredOn.phase == .live && restoredOn.preview != nil && !restoredOn.trackingAvailable)
+    restoredOn.toggleTracking()
+    precondition(restoredOn.trackingEnabled && onFeed.trackingStates == [true])
     restoredOn.stop()
     feeds[1].report?(.missing)
     precondition(camera.phase == .missing && camera.preview == nil && feeds[1].stops == 1)
@@ -652,6 +759,17 @@ private func checkYouTubeLanding() {
 }
 
 private func checkBeatRoutes() {
+    var retry = BeatRetry()
+    var time = 1.0
+    for delay in [2.0, 4, 8, 16, 32, 60, 60, 60, 60] {
+        precondition(retry.due(time))
+        retry.failed(time)
+        time += delay
+        precondition(!retry.due(time - 0.1) && retry.due(time))
+    }
+    retry = BeatRetry()
+    precondition(retry.due(0))
+    print("PASS continued audio-tap retry after three misses, capped delay and route reset")
     let host = "com.apple.Safari.WebApp.test"
     let service = "com.apple.WebKit.GPU"
     let entries: [BeatRoute.Process] = [
@@ -681,7 +799,7 @@ private func checkBeatRoutes() {
     print("PASS scoped YT Music audio selection, duplicate identities, missing routes and unrelated apps")
 }
 
-@MainActor private func checkFullScreenLighting() {
+@MainActor private func checkFullScreenBackdrop() {
     let model = Model(forLyricsCheck: ())
     // Keep these synthetic tracks out of the real players' resume preferences.
     model.startingPlayer = true
@@ -699,37 +817,78 @@ private func checkBeatRoutes() {
         precondition(source() == player && source(true) == nil)
         model.fullScreen = true
         model.expanded = false
+        precondition(source() == nil)
         model.showNormalNotch()
+        model.expanded = true
+        precondition(source() == nil)
+        model.openNowPlaying()
         precondition(source() == player && source(reduced: true) == nil)
         model.playing = false
         precondition(source() == nil)
+        model.expanded = false
         model.fullScreen = false
         model.playing = true
         precondition(source() == nil)
+        model.expanded = true
+        precondition(source() == player)
     }
-    model.applyForLyricsCheck(nil)
-    let raw = BeatLevels(impact: 1, glow: 1, detail: 1)
-    let peak = raw.forFullScreen
-    precondition(peak.impact < raw.forGlass.impact && peak.glow < raw.forGlass.glow)
-    precondition(peak.impact > BeatLevels(impact: 0.25).forFullScreen.impact)
-    func render(_ levels: BeatLevels, _ time: Double) -> [UInt8] {
-        let glow = FullScreenGlow(palette: .graphite, levels: levels, time: time).frame(width: 640, height: 420)
-        let image = ImageRenderer(content: glow).cgImage!
-        var buffer = [UInt8](repeating: 0, count: 640 * 420 * 4)
+    func render<V: View>(_ view: V, width: Int = 640, height: Int = 420) -> [UInt8] {
+        let renderer = ImageRenderer(content: view.frame(width: CGFloat(width), height: CGFloat(height)))
+        let image = renderer.cgImage!
+        var buffer = [UInt8](repeating: 0, count: width * height * 4)
         buffer.withUnsafeMutableBytes { bytes in
-            let context = CGContext(data: bytes.baseAddress, width: 640, height: 420, bitsPerComponent: 8,
-                                    bytesPerRow: 640 * 4, space: CGColorSpaceCreateDeviceRGB(),
+            let context = CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                    bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-            context.draw(image, in: CGRect(x: 0, y: 0, width: 640, height: 420))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
-        return stride(from: 3, to: buffer.count, by: 4).map { buffer[$0] }
+        return buffer
     }
-    let quiet = render(BeatLevels(), 0), first = render(peak, 0), next = render(peak, 0.45)
-    let middle = (210*640 + 240)..<(210*640 + 400)
-    precondition(quiet.max() == 0)
-    precondition((12...50).contains(Int(first.max()!)))
-    precondition(first[middle] != next[middle] && first[middle].max()! < 40)
-    print("PASS full-screen player handoff, pause, Reduce Motion, subtle edge lights and moving center wave")
+
+    // Only a new cover or palette should change the full-screen background.
+    model.fullScreen = true
+    model.expanded = false
+    model.palette = AlbumPalette(wash: .red, edge: .blue, accent: .white)
+    func backdrop() -> [UInt8] {
+        render(AlbumBackdrop(art: model.art, palette: model.palette, compact: false))
+    }
+    let first = backdrop()
+    // Gradient dithering can vary slightly across independent SwiftUI renders.
+    func difference() -> (mean: Double, peak: Int) {
+        let next = backdrop()
+        var sum = 0, peak = 0
+        for i in first.indices {
+            let delta = abs(Int(first[i]) - Int(next[i]))
+            sum += delta
+            peak = max(peak, delta)
+        }
+        return (Double(sum) / Double(first.count), peak)
+    }
+    model.pos = 30
+    let seek = difference()
+    model.playing = false
+    let pause = difference()
+    model.palette = .silver
+    let changed = difference()
+    for delta in [seek, pause] {
+        precondition(delta.mean < 0.5 && delta.peak <= 4, "Unexpected backdrop change: \(delta)")
+    }
+    // Leave room for the extra dark overlay in Increase Contrast mode.
+    precondition(changed.mean > 2 && changed.peak > 15)
+    model.applyForLyricsCheck(nil)
+
+    // Even the brightest cover should leave the active line legible.
+    let white = ImageRenderer(content: Color.white.frame(width: 128, height: 128)).nsImage!
+    for compact in [false, true] {
+        let view = AlbumBackdrop(art: white, palette: .silver, compact: compact)
+        let width = compact ? 320 : 640
+        let pixels = render(view, width: width)
+        let columns = compact ? 66..<264 : 280..<570
+        for y in stride(from: 172, through: 248, by: 4) {
+            precondition(columns.allSatisfy { pixels[4 * (y * width + $0)] < 144 })
+        }
+    }
+    print("PASS static full-screen album colors, bright cover contrast and beat analysis only for the expanded island")
 }
 
 private func checkBeatResponse() {
@@ -801,6 +960,38 @@ private func checkBeatResponse() {
         precondition(kick(0.0) < 0.01)
     }
     print("Passed light, medium and heavy accents, sustained bass, silence and treble at four buffer sizes.")
+}
+
+@MainActor private func checkLargeCovers() {
+    // Exercise the same worker as the two network players without a real account.
+    let data: Data = autoreleasepool {
+        let source = CGContext(data: nil, width: 3000, height: 3000, bitsPerComponent: 8, bytesPerRow: 12000,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        source.setFillColor(CGColor(srgbRed: 0.1, green: 0.35, blue: 0.95, alpha: 1))
+        source.fill(CGRect(x: 0, y: 0, width: 3000, height: 3000))
+        return NSBitmapImageRep(cgImage: source.makeImage()!).representation(using: .png, properties: [:])!
+    }
+    var done = false
+    Task { @MainActor in
+        for side in [840, 640] {
+            let asset = await CoverAsset.prepare(data, side: side, minimum: 48)
+            let frame = asset?.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            precondition(frame?.width == side && frame?.height == side)
+            precondition(asset?.palette != .graphite && asset?.palette != .silver)
+        }
+        let invalid = await CoverAsset.prepare(Data())
+        precondition(invalid == nil)
+        let superseded = Task { @MainActor in await CoverAsset.prepare(data) }
+        superseded.cancel()
+        let late = await superseded.value
+        precondition(late == nil)
+        done = true
+    }
+    let end = Date().addingTimeInterval(4)
+    while !done && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    precondition(done)
+    print("PASS 3000px background cover preparation at both player sizes, palette, invalid images and cancellation")
 }
 
 private func checkArtworkPalette() {
@@ -887,12 +1078,50 @@ private func checkArtworkPalette() {
     precondition(completed && stream.text == "A reply")
     let failed = try? stream.consume(#"data: {"type":"response.failed"}"#)
     precondition(failed == nil)
+    precondition(IslandPage.chat.isPrivate && IslandPage.camera.isPrivate && IslandPage.clipboard.isPrivate)
+    chat.question = "Previous question"
+    chat.incoming = "A partial answer"
+    let streamingID = chat.visibleExchanges.last!.id
+    chat.finishReply(interrupted: true)
+    precondition(chat.draft == "Keep this draft" && chat.history.last?.id == streamingID)
+    precondition(chat.history.last!.interrupted && chat.history.last?.answer == "A partial answer")
+    chat.draft = ""
+    chat.question = "Stopped before receiving text"
+    chat.finishReply(interrupted: true)
+    precondition(chat.history.count == 2 && chat.draft == "Stopped before receiving text")
+    var follow = ChatScroll()
+    follow.moved(away: 80, by: 0, growth: 80)
+    precondition(follow.shouldFollow(selected: false))
+    precondition(!follow.shouldFollow(selected: true))
+    precondition(!follow.shouldFollow(selected: false)) // Latest stays available after a selection.
+    follow.moved(away: 0, by: 80, growth: 0)
+    precondition(follow.shouldFollow(selected: false))
+    follow.moved(away: 100, by: -100, growth: 0)
+    follow.moved(away: 180, by: 0, growth: 80)
+    precondition(!follow.shouldFollow(selected: false))
+    follow.moved(away: 1, by: 179, growth: 0)
+    precondition(follow.shouldFollow(selected: false))
     let history = (0...6).map { ChatExchange(question: String($0), answer: "answer") }
-    let body = try ChatAPI.payload("new question", history: history, model: "sample")
+    let body = try ChatAPI.payload("new question", history: history + chat.history, model: "sample")
     let json = try JSONSerialization.jsonObject(with: body) as! [String: Any]
     let input = json["input"] as! [[String: String]]
     precondition(input.count == 9 && input.first?["content"] == "3" && input.last?["content"] == "new question")
     precondition(json["stream"] as? Bool == true && json["store"] as? Bool == false)
+    for i in 1...65 {
+        chat.question = String(i)
+        chat.incoming = "reply"
+        chat.finishReply(interrupted: false)
+    }
+    precondition(chat.history.count == IslandChat.maxTurns && chat.history.last?.question == "65" && chat.trimmed)
+    for _ in 1...6 {
+        chat.question = "New"
+        chat.incoming = String(repeating: "🟢", count: 32_768)
+        chat.finishReply(interrupted: false)
+    }
+    precondition(chat.history.count == 2 && chat.history.reduce(0) { $0 + $1.bytes } <= IslandChat.byteLimit)
+    chat.clear()
+    precondition(chat.history.isEmpty && !chat.trimmed && chat.draft.isEmpty)
+    print("PASS chat lock, preserved drafts, interrupted replies excluded from context, manual scroll and both history bounds")
     print("Passed ChatGPT sign-in parameters, callback validation, streaming, errors and context limits.")
     checkTransport()
     if CommandLine.arguments.contains("--loopback") { checkLoopback(attempt) }
@@ -1087,6 +1316,24 @@ private final class TestForecast: URLProtocol {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
         precondition(weather.phase == phase, "Expected \(phase), got \(weather.phase)")
+    }
+    do {
+        let prompt = TestPosition()
+        let asleep = IslandWeather(prefs: preferences, location: prompt, session: transport,
+                                   locationTimeout: .seconds(1), promptTimeout: .milliseconds(35))
+        asleep.select(nil)
+        precondition(asleep.phase == .asking)
+        asleep.prepareForSleep()
+        prompt.authorization = .authorizedAlways
+        prompt.onEvent?(.permissionChanged)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        precondition(prompt.fixes == 0)
+        asleep.resume(after: 0.02)
+        asleep.resume(after: 0.03)
+        waitFor(.locating, on: asleep)
+        precondition(prompt.fixes == 1)
+        asleep.disable()
+        print("PASS permission while asleep starts exactly one location lookup on wake")
     }
     weather.start()
     precondition(!weather.automatic && source.permissionRequests == 0)

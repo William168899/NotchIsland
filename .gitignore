@@ -29,3 +29,6 @@ com.apple.DeveloperTools/
 
 # Standalone executable
 /NotchIsland
+
+# Local recovery archives and previous builds
+/Backups/

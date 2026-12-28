@@ -63,7 +63,7 @@ final class PreviewHotkeys {
         refreshRegistration()
     }
 
-    deinit {
+    isolated deinit {
         if let activationObserver { notifications.removeObserver(activationObserver) }
         if let registration { UnregisterEventHotKey(registration) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
@@ -143,7 +143,7 @@ final class PreviewSelection {
     private var panel: SelectionPanel?
     private var completion: ((CGRect?) -> Void)?
 
-    deinit {
+    isolated deinit {
         if let activationObserver { notifications.removeObserver(activationObserver) }
     }
 
@@ -271,13 +271,13 @@ final class SelectionSurface: NSView {
         // A trackpad release can be delivered outside the panel. Watch button
         // state only during this drag, including during event tracking.
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
+            let active = MainActor.assumeIsolated { () -> Bool in
                 guard let self, let window = self.window, window.isVisible,
-                      self.dragStart != nil else { timer.invalidate(); return }
+                      self.dragStart != nil else { return false }
                 if NSEvent.pressedMouseButtons & 3 != 0 {
                     self.lastPosition = self.position(window.convertPoint(fromScreen: NSEvent.mouseLocation))
                     self.releasedOnce = false
-                    return
+                    return true
                 }
                 // Give the normal mouse-up event the first chance to finish.
                 if self.releasedOnce, let last = self.lastPosition {
@@ -285,7 +285,9 @@ final class SelectionSurface: NSView {
                 } else {
                     self.releasedOnce = true
                 }
+                return self.dragStart != nil
             }
+            if !active { timer.invalidate() }
         }
         releaseTimer = timer
         RunLoop.main.add(timer, forMode: .common)

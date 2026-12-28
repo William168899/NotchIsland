@@ -13,6 +13,8 @@ struct ChatExchange: Identifiable {
     var id = UUID()
     let question: String
     let answer: String
+    var interrupted = false
+    var bytes: Int { question.utf8.count + answer.utf8.count }
 
     @MainActor static func copy(_ text: String, to pasteboard: NSPasteboard) -> Bool {
         guard !text.isEmpty else { return false }
@@ -42,7 +44,7 @@ enum ChatAPI {
         // The last few completed exchanges supply follow-up context. No other
         // island state (files, track names, location or clipboard) enters chat.
         var input = [[String: String]]()
-        for item in history.suffix(4) {
+        for item in history.filter({ !$0.interrupted }).suffix(4) {
             input.append(["role": "user", "content": String(item.question.prefix(4000))])
             input.append(["role": "assistant", "content": String(item.answer.prefix(6000))])
         }
@@ -54,6 +56,7 @@ enum ChatAPI {
     }
 
     struct Stream {
+        static let byteLimit = 192 * 1024
         private(set) var text = ""
 
         mutating func consume(_ line: String) throws -> Bool {
@@ -63,13 +66,17 @@ enum ChatAPI {
                   let type = event["type"] as? String else { throw ChatIssue.badResponse }
             switch type {
             case "response.output_text.delta", "response.refusal.delta":
-                if let chunk = event["delta"] as? String { text += chunk }
+                if let chunk = event["delta"] as? String {
+                    guard text.utf8.count + chunk.utf8.count <= Self.byteLimit else { throw ChatIssue.tooLong }
+                    text += chunk
+                }
             case "response.completed":
                 if text.isEmpty, let response = event["response"] as? [String: Any],
                    let items = response["output"] as? [[String: Any]] {
                     text = items.flatMap { $0["content"] as? [[String: Any]] ?? [] }
                         .compactMap { $0["text"] as? String ?? $0["refusal"] as? String }.joined(separator: "\n")
                 }
+                guard text.utf8.count <= Self.byteLimit else { text = ""; throw ChatIssue.tooLong }
                 guard !text.isEmpty else { throw ChatIssue.badResponse }
                 return true
             case "error", "response.failed", "response.incomplete":
@@ -87,7 +94,7 @@ enum ChatAPI {
 
     static func reply(_ question: String, history: [ChatExchange], model: String, session: ChatSession,
                       transport: URLSession = ChatTransport.session,
-                      update: @escaping @MainActor (String) -> Void) async throws -> String {
+                      update: @escaping @MainActor @Sendable (String) -> Void) async throws -> String {
         var request = try request("/responses", session)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -98,15 +105,21 @@ enum ChatAPI {
         try ChatTransport.check(response)
         var stream = Stream()
         var lastUpdate = Date.distantPast
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            if try stream.consume(line) { return stream.text }
-            if !stream.text.isEmpty && Date().timeIntervalSince(lastUpdate) >= 0.06 {
-                await update(stream.text)
-                lastUpdate = Date()
+        do {
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                if try stream.consume(line) { return stream.text }
+                if !stream.text.isEmpty && Date().timeIntervalSince(lastUpdate) >= 0.06 {
+                    await update(stream.text)
+                    lastUpdate = Date()
+                }
             }
+            throw ChatIssue.disconnected
+        } catch {
+            // Publish the throttled tail as well when the stream is interrupted.
+            if !stream.text.isEmpty { await update(stream.text) }
+            throw error
         }
-        throw ChatIssue.disconnected
     }
 }
 
@@ -116,7 +129,11 @@ final class IslandChat: ObservableObject {
     @Published var draft = ""
     @Published private(set) var selection = ""
     @Published private(set) var models: [ChatModel] = []
-    @Published var history: [ChatExchange] = []
+    static let maxTurns = 32
+    static let byteLimit = 384 * 1024
+    static let promptLimit = 64 * 1024
+    @Published private(set) var history: [ChatExchange] = []
+    @Published private(set) var trimmed = false
     @Published var question = ""
     @Published var incoming = ""
     private var replyID = UUID()
@@ -151,9 +168,7 @@ final class IslandChat: ObservableObject {
         issue = nil
         operation = Task {
             defer {
-                if !question.isEmpty && draft.isEmpty { draft = question }
-                question = ""
-                incoming = ""
+                if !question.isEmpty { finishReply(interrupted: true) }
                 operation = nil
                 activity = .idle
             }
@@ -233,6 +248,7 @@ final class IslandChat: ObservableObject {
 
     func clear() {
         history = []
+        trimmed = false
         draft = ""
         issue = nil
     }
@@ -257,20 +273,49 @@ final class IslandChat: ObservableObject {
 
     func send() {
         guard canSend else { return }
-        let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft = ""
+        submit(draft)
+    }
+
+    func retry(_ turn: ChatExchange) {
+        guard turn.interrupted, ready, !busy, !selection.isEmpty else { return }
+        submit(turn.question)
+    }
+
+    private func submit(_ text: String) {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        guard prompt.utf8.count <= Self.promptLimit else { issue = .tooLong; return }
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == prompt { draft = "" }
         replyID = UUID()
         question = prompt
         run(.answering) {
             let session = try await self.currentSession()
+            try Task.checkCancellation()
             let answer = try await ChatAPI.reply(prompt, history: self.history, model: self.selection,
                                                   session: session) { text in
-                if !Task.isCancelled { self.incoming = text }
+                self.incoming = text
             }
             try Task.checkCancellation()
-            self.history.append(ChatExchange(id: self.replyID, question: prompt, answer: answer))
-            self.question = ""
+            self.incoming = answer
+            self.finishReply(interrupted: false)
         }
+    }
+
+    // A stopped reply stays selectable. Do not send its partial text as context.
+    func finishReply(interrupted: Bool) {
+        guard !question.isEmpty else { return }
+        if interrupted && draft.isEmpty { draft = question }
+        var turns = history
+        turns.append(ChatExchange(id: replyID, question: question, answer: incoming, interrupted: interrupted))
+        var bytes = turns.reduce(0) { $0 + $1.bytes }
+        while turns.count > Self.maxTurns || bytes > Self.byteLimit {
+            bytes -= turns.removeFirst().bytes
+            if !trimmed { trimmed = true }
+        }
+        history = turns
+        replyID = UUID()
+        question = ""
+        incoming = ""
     }
 
     func stop() { operation?.cancel() }
@@ -388,11 +433,31 @@ private struct ChatReply: View {
     }
 }
 
+// Track actual scroll movement separately from an increase in reply height.
+struct ChatScroll: Equatable {
+    struct Position: Equatable {
+        let offset: CGFloat
+        let height: CGFloat
+        let distanceToBottom: CGFloat
+    }
+    var following = true
+    var interacting = false
+    mutating func moved(away: CGFloat, by delta: CGFloat, growth: CGFloat) {
+        if away <= 20 { following = true }
+        else if interacting || (delta < -0.5 && abs(growth) < 0.5) { following = false }
+    }
+    mutating func shouldFollow(selected: Bool) -> Bool {
+        if selected { following = false }
+        return following && !interacting
+    }
+}
+
 struct ChatPage: View {
     @ObservedObject var chat: IslandChat
     let back: () -> Void
     @FocusState private var typing: Bool
     @LyricState private var settingsOpen = false
+    @LyricState private var follow = ChatScroll()
 
     var body: some View {
         VStack(spacing: 10) {
@@ -549,37 +614,73 @@ struct ChatPage: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if chat.trimmed {
+                        Text("Older messages were cleared to limit memory use.").font(.caption).foregroundStyle(.secondary)
+                    }
                     ForEach(chat.visibleExchanges) { item in
                         prompt(item.question)
-                        if item.answer.isEmpty {
+                        if item.answer.isEmpty && !item.interrupted {
                             HStack {
                                 ProgressView().controlSize(.mini)
                                 Text("Thinking…").foregroundStyle(.secondary)
                             }
-                        } else {
+                        } else if !item.answer.isEmpty {
                             ChatReply(text: item.answer)
+                        }
+                        if item.interrupted {
+                            HStack {
+                                Label("Interrupted", systemImage: "pause.circle").foregroundStyle(.secondary)
+                                Button("Retry") { chat.retry(item) }.disabled(chat.busy)
+                            }.font(.caption)
                         }
                     }
                     Color.clear.frame(height: 1).id("last")
                 }.padding(.horizontal, 2).padding(.top, 2)
             }
-            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .alignment)
+            .defaultScrollAnchor(.top, for: .sizeChanges)
+            .onScrollPhaseChange { _, phase in
+                follow.interacting = phase == .interacting || phase == .decelerating || phase == .tracking
+            }
+            .onScrollGeometryChange(for: ChatScroll.Position.self) { g in
+                ChatScroll.Position(offset: g.contentOffset.y, height: g.contentSize.height,
+                                    distanceToBottom: g.contentSize.height - g.visibleRect.maxY)
+            } action: { old, new in
+                follow.moved(away: new.distanceToBottom, by: new.offset - old.offset, growth: new.height - old.height)
+            }
+            .overlay(alignment: .bottom) {
+                if !follow.following && !chat.visibleExchanges.isEmpty {
+                    Button {
+                        follow = ChatScroll()
+                        proxy.scrollTo("last", anchor: .bottom)
+                    } label: {
+                        Label("Latest", systemImage: "arrow.down").font(.caption.bold())
+                            .padding(.horizontal, 11).padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain).padding(.bottom, 4)
+                }
+            }
             .overlay {
                 if chat.history.isEmpty && chat.question.isEmpty {
                     Text("What’s on your mind?").font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
             }
-            .onChange(of: chat.history.count) { _, _ in followReply(proxy) }
+            .onChange(of: chat.history.last?.id) { _, _ in
+                if chat.history.isEmpty { follow = ChatScroll() }
+                followReply(proxy)
+            }
             .onChange(of: chat.incoming) { _, _ in followReply(proxy) }
             .onChange(of: chat.question) { _, _ in followReply(proxy) }
         }
     }
 
     private func followReply(_ proxy: ScrollViewProxy) {
-        if let reply = NSApp.keyWindow?.firstResponder as? ReplyTextView,
-           reply.selectedRange().length > 0 { return }
-        proxy.scrollTo("last")
+        let selected = (NSApp.keyWindow?.firstResponder as? ReplyTextView)?.selectedRange().length ?? 0
+        guard follow.shouldFollow(selected: selected > 0) else { return }
+        proxy.scrollTo("last", anchor: .bottom)
     }
 
     private func prompt(_ text: String) -> some View {

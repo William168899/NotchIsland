@@ -116,6 +116,30 @@ struct ImagePayload {
     }
 
     static func decode(_ data: Data) -> Self? {
+        if data.starts(with: "%PDF-".utf8) {
+            // Screenshots are single-page PDFs. Preserve the file and provide
+            // image paste formats for editors that cannot accept a PDF.
+            guard let provider = CGDataProvider(data: data as CFData),
+                  let document = CGPDFDocument(provider), !document.isEncrypted,
+                  document.numberOfPages == 1, let page = document.page(at: 1) else { return nil }
+            let bounds = page.getBoxRect(.cropBox)
+            guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0,
+                  bounds.width <= 16384, bounds.height <= 16384 else { return nil }
+            let rotate = page.rotationAngle % 180 != 0
+            let width = Int(ceil(rotate ? bounds.height : bounds.width))
+            let height = Int(ceil(rotate ? bounds.width : bounds.height))
+            guard width <= 32_000_000 / height,
+                  let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            let rect = CGRect(x: 0, y: 0, width: width, height: height)
+            ctx.setFillColor(gray: 1, alpha: 1)
+            ctx.fill(rect)
+            ctx.concatenate(page.getDrawingTransform(.cropBox, rect: rect, rotate: 0, preserveAspectRatio: true))
+            ctx.drawPDFPage(page)
+            guard let image = ctx.makeImage() else { return nil }
+            return encodedImage(image, original: nil, typeID: nil, properties: [:])
+        }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetStatus(source) == .statusComplete,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -125,8 +149,13 @@ struct ImagePayload {
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
               CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
 
+        return encodedImage(image, original: data, typeID: CGImageSourceGetType(source) as String?, properties: properties)
+    }
+
+    private static func encodedImage(_ image: CGImage, original: Data?, typeID: String?,
+                                     properties: [CFString: Any]) -> Self? {
         func encoded(_ type: UTType) -> Data? {
-            if CGImageSourceGetType(source) as String? == type.identifier { return data }
+            if type.identifier == typeID, let original { return original }
             let bytes = NSMutableData()
             guard let output = CGImageDestinationCreateWithData(bytes, type.identifier as CFString, 1, nil)
             else { return nil }
@@ -140,14 +169,15 @@ struct ImagePayload {
         }
 
         guard let png = encoded(.png), let tiff = encoded(.tiff) else { return nil }
-        return ImagePayload(png: png, tiff: tiff, width: width, height: height)
+        return ImagePayload(png: png, tiff: tiff, width: image.width, height: image.height)
     }
 
-    func write(to board: NSPasteboard) -> Int? {
+    func write(to board: NSPasteboard, ifUnchanged expected: Int? = nil) -> Int? {
         // A single image in two native formats. Don't put a path or a text
         // fallback on the board — a browser might paste that instead.
         let item = NSPasteboardItem()
         guard item.setData(png, forType: .png), item.setData(tiff, forType: .tiff) else { return nil }
+        if let expected, expected != board.changeCount { return nil }
         board.clearContents()
         return board.writeObjects([item]) ? board.changeCount : nil
     }
@@ -159,6 +189,13 @@ final class PasteSession {
     let board: NSPasteboard
     private var pending: (id: CaptureID, count: Int)?
     private var ownedCount: Int?
+    private var candidates: [CaptureID: Int] = [:]
+
+    func discovered(_ shot: Capture) {
+        if candidates[shot.id] == nil { candidates[shot.id] = board.changeCount }
+    }
+
+    func expire(_ id: CaptureID) { candidates[id] = nil }
 
     init(board: NSPasteboard) { self.board = board }
     var screenshotIsCurrent: Bool {
@@ -168,17 +205,24 @@ final class PasteSession {
     }
 
     func begin(_ shot: Capture) {
-        pending = (shot.id, board.changeCount)
+        pending = (shot.id, candidates.removeValue(forKey: shot.id) ?? board.changeCount)
     }
 
     func finish(_ shot: Capture, _ payload: ImagePayload?) -> Outcome {
         guard let pending, pending.id == shot.id else { return .superseded }
         self.pending = nil
         guard pending.count == board.changeCount else { return .superseded }
-        guard let payload, let count = payload.write(to: board) else { return .failed }
+        guard let payload else { return .failed }
+        guard let count = payload.write(to: board, ifUnchanged: pending.count) else {
+            return board.changeCount == pending.count ? .failed : .superseded
+        }
+        // A successful automatic copy must not disqualify a newer file from the same burst.
+        for id in candidates.keys.filter({ $0 > shot.id && candidates[$0] == pending.count }) {
+            candidates[id] = count
+        }
         ownedCount = count
         return .copied
     }
 
-    func cancel() { pending = nil }
+    func cancel() { pending = nil; candidates.removeAll() }
 }

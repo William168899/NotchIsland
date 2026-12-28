@@ -20,7 +20,6 @@ enum Companion: CaseIterable {
     case study, clipboard, snapPaste
     var name: String { String(describing: self) }
 }
-enum CompanionWire { static let ok = Data([1]) }
 enum StudyReadiness { case ready, screenPermission }
 final class CompanionCenter {
     var online: Set<Companion> = [.study]
@@ -29,14 +28,16 @@ final class CompanionCenter {
     var paste = "ready|permission"
     var requests = [String]()
     var starting = Set<Companion>()
+    var problems: [Companion: String] = [:]
     func enableForSetup(_ app: Companion, completion: @escaping (Bool) -> Void) {
+        if problems[app] != nil { completion(false); return }
         online.insert(app)
         completion(true)
     }
     func requestStudyPermission() { studyReadiness = .ready }
     func send(_ helper: Companion, _ command: String, done: (Data?) -> Void = { _ in }) {
         if command == "setupStatus" {
-            done(Data((helper == .snapPaste ? paste : "running").utf8))
+            done(Data((helper == .snapPaste ? paste : helper == .study ? "signIn" : "running").utf8))
         } else {
             requests.append(command)
             done(CompanionWire.ok)
@@ -65,7 +66,12 @@ final class BeatMeter {
 final class IslandWeather {
     let locationAccess = CLAuthorizationStatus.notDetermined
     let automatic = false, apple = false
-    enum Phase { case asking, idle }
+    enum Phase { case asking, idle, locationFailed, networkFailed
+        var busy: Bool { false }
+    }
+    let lastReading: Date? = nil
+    let status = ""
+    func refresh(force: Bool) { fatalError() }
     let phase = Phase.idle
     func select(_ city: String?) { fatalError() }
 }
@@ -90,7 +96,7 @@ final class IslandActivities {
         var opened = [IslandPage]()
         let guide = InstallGuide(model: model, companions: helpers, activities: IslandActivities(),
                                  weather: IslandWeather()) { opened.append($0) }
-        func windows() -> [NSWindow] { NSApp.windows.filter { $0.title == "Set Up NotchIsland" && $0.contentView != nil } }
+        func windows() -> [NSWindow] { NSApp.windows.filter { $0.title == "Set Up Notcha" && $0.contentView != nil } }
         func row(_ id: GuideRow.Feature) -> GuideRow { guide.rows.first { $0.id == id }! }
         func open() {
             guide.open()
@@ -101,9 +107,17 @@ final class IslandActivities {
             precondition(guide.page == .tools && guide.rows.count == 5)
         }
         open()
-        precondition(helpers.requests.isEmpty && model.resumed == 0 && opened.isEmpty)
+        guide.finish()
+        precondition(InstallGuide.pending() && !model.settingUp)
+        open()
+        precondition(helpers.requests.isEmpty && model.resumed == 1 && opened.isEmpty)
         precondition(row(.clipboard).action == .start(.clipboard) && row(.screenshots).action == .start(.snapPaste))
+        helpers.problems[.clipboard] = "Older helper. Save temporary items, quit that copy and reconnect."
         guide.perform(row(.clipboard).action)
+        precondition(guide.message?.contains("Older helper") == true && !row(.clipboard).ready)
+        helpers.problems[.clipboard] = nil
+        guide.perform(row(.clipboard).action)
+        precondition(guide.message == nil)
         guide.perform(row(.screenshots).action)
         precondition(row(.clipboard).ready && row(.screenshots).ready && row(.paste).action == .paste)
         guide.perform(row(.paste).action)
@@ -112,11 +126,16 @@ final class IslandActivities {
         guide.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
         precondition(row(.paste).ready && guide.message == nil)
         guide.perform(row(.study).action)
-        precondition(row(.study).ready)
+        precondition(row(.study).ready && row(.answers).button == "Sign In")
         guide.perform(row(.answers).action)
         precondition(helpers.requests == ["allowPaste", "answers"])
         guide.select(.music)
         precondition(guide.rows.count == 4)
+        guide.finish()
+        precondition(windows().isEmpty && InstallGuide.pending())
+        guide.open()
+        windows().first!.setFrameOrigin(NSPoint(x: -6000, y: -6000))
+        precondition(guide.page == .music && guide.rows.count == 4)
         guide.select(.extras)
         precondition(guide.rows.count == 5)
         guide.perform(row(.chat).action)

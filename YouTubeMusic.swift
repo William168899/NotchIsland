@@ -48,7 +48,7 @@ enum YouTubeMusicApp {
     // Only explicit player and setup actions can show the system prompt.
     @MainActor static func requestAccess() {
         guard !AXIsProcessTrusted() else { return }
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         let suffix = privacyPane.isEmpty ? "" : "?Privacy_" + privacyPane
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security" + suffix) {
@@ -111,11 +111,14 @@ struct YouTubeCover: Equatable {
 // Independent of the player queue so slow artwork can never delay Next.
 final class YouTubeCoverLoader: NSObject, URLSessionTaskDelegate {
     static let shared = YouTubeCoverLoader()
-    private static let images: NSCache<NSURL, NSImage> = {
-        let cache = NSCache<NSURL, NSImage>()
-        cache.countLimit = 24
-        return cache
-    }()
+    private let images = CoverCache()
+    private final class CoverCache: @unchecked Sendable {
+        let storage: NSCache<NSURL, CoverAsset> = {
+            let cache = NSCache<NSURL, CoverAsset>()
+            cache.countLimit = 24
+            return cache
+        }()
+    }
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -152,11 +155,11 @@ final class YouTubeCoverLoader: NSObject, URLSessionTaskDelegate {
         return data
     }
 
-    func cached(_ source: YouTubeCover) -> NSImage? {
-        Self.images.object(forKey: source.url as NSURL)
+    func cached(_ source: YouTubeCover) -> CoverAsset? {
+        images.storage.object(forKey: source.url as NSURL)
     }
 
-    func load(_ source: YouTubeCover) async throws -> NSImage {
+    func load(_ source: YouTubeCover) async throws -> CoverAsset {
         if let cached = cached(source) { return cached }
         var url = source.url
         if source.isAlbum {
@@ -167,16 +170,12 @@ final class YouTubeCoverLoader: NSObject, URLSessionTaskDelegate {
             url = image
         }
         let payload = try await data(url, image: true)
-        let options: [CFString: Any] = [kCGImageSourceThumbnailMaxPixelSize: 640,
-                                       kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                       kCGImageSourceCreateThumbnailWithTransform: true,
-                                       kCGImageSourceShouldCacheImmediately: true]
-        guard let file = CGImageSourceCreateWithData(payload as CFData, nil),
-              let bitmap = CGImageSourceCreateThumbnailAtIndex(file, 0, options as CFDictionary),
-              min(bitmap.width, bitmap.height) >= 48 else { throw URLError(.cannotDecodeContentData) }
+        guard let image = await CoverAsset.prepare(payload, side: 640, minimum: 48) else {
+            try Task.checkCancellation()
+            throw URLError(.cannotDecodeContentData)
+        }
         try Task.checkCancellation()
-        let image = NSImage(cgImage: bitmap, size: .zero)
-        Self.images.setObject(image, forKey: source.url as NSURL)
+        images.storage.setObject(image, forKey: source.url as NSURL)
         return image
     }
 }
@@ -190,6 +189,7 @@ struct YouTubeSong: Equatable {
     let duration: Double
     let album: String
     let cover: YouTubeCover?
+    let recording: YouTubeCover?
 
     static func time(_ text: String) -> Double? {
         let parts = text.split(separator: ":", omittingEmptySubsequences: false)
@@ -213,14 +213,14 @@ struct YouTubeSong: Equatable {
     static func playingState(_ label: String) -> Bool? {
         let name = label.lowercased().components(separatedBy: " (")[0].trimmingCharacters(in: .whitespaces)
         switch name {
-        case "pause", "暂停", "暫停", "一時停止", "pausar", "pausa", "mettre en pause", "pausieren": return true
-        case "play", "replay", "播放", "重新播放", "再生", "reproducir", "lecture", "lire", "wiedergabe": return false
+        case "pause", "暂停", "暫停", "一時停止", "pausar", "pausa", "mettre en pause", "pausieren", "일시중지", "일시 중지", "pauzeren", "пауза", "duraklat", "wstrzymaj", "إيقاف مؤقت": return true
+        case "play", "replay", "播放", "重新播放", "再生", "reproducir", "lecture", "lire", "wiedergabe", "riproduci", "reproduzir", "재생", "afspelen", "воспроизвести", "oynat", "odtwórz", "تشغيل": return false
         default: return nil
         }
     }
 
     init?(title: String, artist: String, playing: Bool, position: Double, duration: Double,
-          album: String = "", cover: YouTubeCover? = nil) {
+          album: String = "", cover: YouTubeCover? = nil, recording: YouTubeCover? = nil) {
         var name = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let byline = artist.components(separatedBy: " • ").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let prefix = byline + " - "
@@ -234,12 +234,14 @@ struct YouTubeSong: Equatable {
         self.duration = duration
         self.album = album
         self.cover = cover
+        self.recording = recording ?? (cover?.isAlbum == false ? cover : nil)
     }
 
     func track() -> Track {
         let name = MusicPlayer.youtube.rawValue
         var track = Track(app: name, title: title, artist: artist, playing: playing, pos: position, dur: duration,
-                          key: "\(name)|\(title)|\(artist)||\(Int(duration))")
+                          key: Track.identity(player: name, id: recording?.url.absoluteString ?? "",
+                                              title: title, artist: artist, album: album, duration: duration))
         track.album = album
         track.youtubeCover = cover
         return track
@@ -355,6 +357,7 @@ struct YouTubeSeek {
     var lineEnd: Double?
     var retried = false
     var sawBuffering = false
+    var sliderOrigin: Double? = nil
 
     private var longJump: Bool {
         guard case let .timeline(_, origin?) = delivery else { return false }
@@ -379,7 +382,7 @@ struct YouTubeSeek {
         // land just before a second boundary, especially on a narrow player.
         let advance = sample.playing ? elapsed : 0
         var landed = target
-        var origin: Double?
+        var origin = sliderOrigin
         if case let .timeline(position, before) = delivery {
             landed = position - adjustment
             origin = before
@@ -387,6 +390,12 @@ struct YouTubeSeek {
         let moved = origin.map { sample.pos < $0 || sample.pos > $0 + ceil(advance) } ?? false
         // YouTube reports the integer part of time. A change to the
         // requested second confirms the click even if the fraction is lost.
+        // The same rounded reading cannot prove a fractional jump. Preserve
+        // the real clock and wait for a changed or precise slider value.
+        if let origin, origin == sample.pos, abs(target - origin) > 0.001,
+           floor(origin) == floor(target) {
+            return elapsed < 0.48 ? .waiting : .failed
+        }
         if sample.pos >= floor(min(target, landed)),
            sample.pos <= max(target, landed) + advance + 0.75 { return .confirmed }
         if moved, let lineEnd, sample.pos >= target, sample.pos < lineEnd,
@@ -674,6 +683,7 @@ final class YouTubeMusicBridge {
         var playback: Bool?
         var title = "", artist = "", album = ""
         var cover: YouTubeCover?
+        var recording: YouTubeCover?
         var time: (position: Double, duration: Double)?
         var loadingTime = false
         for node in children(bar).prefix(48) {
@@ -681,9 +691,15 @@ final class YouTubeMusicBridge {
             case "AXButton":
                 let text = label(node)
                 let name = text.lowercased().components(separatedBy: " (")[0]
-                if let playing = YouTubeSong.playingState(text) { toggle = node; playback = playing }
-                else if ["previous", "previous song", "上一首", "上一曲", "前へ", "anterior", "précédent", "zurück"].contains(name) { previous = node }
-                else if ["next", "next song", "下一首", "下一曲", "次へ", "siguiente", "suivant", "weiter"].contains(name) { next = node }
+                let id = string(node, "AXDOMIdentifier")
+                if id == "previous-button" || id == "previous-song-button" { previous = node }
+                else if id == "next-button" || id == "next-song-button" { next = node }
+                else if let playing = YouTubeSong.playingState(text) { toggle = node; playback = playing }
+                else if id == "play-pause-button", let state = YouTubeSong.playingState(string(node, kAXHelpAttribute)) {
+                    toggle = node; playback = state
+                }
+                else if ["previous", "previous song", "上一首", "上一曲", "前へ", "anterior", "précédent", "zurück", "precedente", "이전", "vorige", "anterior música"].contains(name) { previous = node }
+                else if ["next", "next song", "下一首", "下一曲", "次へ", "siguiente", "suivant", "weiter", "successivo", "próxima", "próximo", "다음", "volgende"].contains(name) { next = node }
             case "AXHeading":
                 title = label(node)
             case "AXLink":
@@ -691,7 +707,7 @@ final class YouTubeMusicBridge {
                     if source.isAlbum {
                         album = label(node)
                         cover = source
-                    } else if cover == nil { cover = source }
+                    } else { recording = source; if cover == nil { cover = source } }
                 } else if artist.isEmpty { artist = label(node) }
             case "AXStaticText":
                 let text = string(node, kAXValueAttribute)
@@ -710,9 +726,19 @@ final class YouTubeMusicBridge {
            let maximum = attribute(seek, kAXMaxValueAttribute) as? NSNumber {
             time = (current.doubleValue, maximum.doubleValue)
         }
+        if let seek, let current = attribute(seek, kAXValueAttribute) as? NSNumber,
+           let maximum = attribute(seek, kAXMaxValueAttribute) as? NSNumber,
+           let stamp = time, maximum.doubleValue > 0 {
+            let position = current.doubleValue / maximum.doubleValue * stamp.duration
+            // Only trust a higher-resolution read that agrees with the bar clock.
+            if position.isFinite, position >= 0, position <= stamp.duration,
+               position.rounded(.down) == stamp.position, abs(position - stamp.position) > 0.001 {
+                time = (position, stamp.duration)
+            }
+        }
         let song = time.flatMap { YouTubeSong(title: title, artist: artist, playing: playback,
                                                position: $0.position, duration: $0.duration, album: album,
-                                               cover: cover ?? YouTubeCover(link: pageURL)) }
+                                               cover: cover ?? YouTubeCover(link: pageURL), recording: recording) }
         return Controls(previous: previous, toggle: toggle, next: next, seek: seek, playing: playback, song: song)
     }
 

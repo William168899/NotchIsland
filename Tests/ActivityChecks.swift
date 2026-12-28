@@ -7,6 +7,7 @@ import IOKit.ps
     checkTwoFingerSwipe()
     checkActivityPriority()
     try checkDownloadEvents()
+    try checkFolderRecovery()
     checkReleaseVersions()
     checkActivityUI()
 }
@@ -134,7 +135,49 @@ private func checkActivityPriority() {
     first.deadline = nil
     countdown.update([first], now: at(54), board: &board)
     precondition(board.visible(at: at(54)) == nil)
+    var simultaneous = ActivityBoard()
+    var both = CountdownHighlights()
+    let done = [IslandCountdown(label: "Tea", remaining: 0, deadline: nil, completed: true),
+                IslandCountdown(label: "Lunch", remaining: 0, deadline: nil, completed: true)]
+    both.update(done, now: date, board: &simultaneous)
+    simultaneous.put(warning, now: date)
+    precondition(simultaneous.visible(at: date) == warning)
+    precondition(simultaneous.visible(at: at(11))?.action == .timer(done[0].id))
+    precondition(simultaneous.visible(at: at(17))?.action == .timer(done[1].id))
+    let meetings = ["A", "B"].map { IslandAppointment(id: $0, title: $0, start: at(500)) }
+    var sameTime = AgendaHighlights()
+    sameTime.update(meetings, at: at(24), board: &simultaneous)
+    precondition(simultaneous.visible(at: at(24))?.id == "A")
+    precondition(simultaneous.visible(at: at(31))?.id == "B")
+    sameTime.update([], at: at(32), board: &simultaneous)
+    precondition(simultaneous.visible(at: at(32)) == nil)
+    print("PASS simultaneous timer finishes and calendar events survive priority changes")
     print("Passed competing activities, expiry, calendar lead times, multiple timers and pause checks.")
+}
+
+@MainActor private func checkFolderRecovery() throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? fm.removeItem(at: folder) }
+    var status = [Bool]()
+    let observer = DownloadFolderObserver(folder: folder) { status.append($0 != nil) }
+    func wait(_ expected: [Bool], timeout: Double = 4.5) {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.015)) }
+        while status.count < expected.count && Date() < deadline
+        precondition(status == expected, "Download observer did not reconnect")
+    }
+    observer.start()
+    wait([false])
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    wait([false, true])
+    try fm.removeItem(at: folder)
+    wait([false, true, false])
+    observer.setPaused(true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    observer.setPaused(false)
+    wait([false, true, false, true], timeout: 1.5)
+    print("PASS actual missing download folder, automatic recovery, removal and immediate wake retry")
 }
 
 private func checkDownloadEvents() throws {

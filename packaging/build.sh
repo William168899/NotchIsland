@@ -2,15 +2,23 @@
 # Build locally by default. Only --notarize may use a Developer ID or submit to Apple.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-2.0.1}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.0.1" >&2; exit 1; }
+declared=$(plutil -extract CFBundleShortVersionString raw -o - packaging/Player.plist)
+VERSION="${1:-$declared}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.0.2" >&2; exit 1; }
 if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize && "${2:-}" != --personal ]]; then
     echo "Usage: bash packaging/build.sh [version] [--personal | --notarize]" >&2
     exit 2
 fi
+for metadata in packaging/Info.plist packaging/Player.plist; do
+    for key in CFBundleShortVersionString CFBundleVersion; do
+        [[ "$(plutil -extract "$key" raw -o - "$metadata")" == "$VERSION" ]] || {
+            echo "Version mismatch. Check $metadata and the intended release tag." >&2; exit 1
+        }
+    done
+done
 mode="${2:-local}"
 signing=(--options runtime --sign -)
-destination=Release
+destination="Release/local/$VERSION"
 if [[ "$mode" == --notarize ]]; then
     destination="Release/notarized/$VERSION"
     [[ ! -e "$destination" ]] || { echo "$destination already exists. Use a new version." >&2; exit 1; }
@@ -34,12 +42,12 @@ if [[ "$mode" == --personal ]]; then
     identity=$(bash packaging/local-signing.sh --identity)
     [[ -n "$identity" ]] || { echo "Run bash packaging/local-signing.sh --create first." >&2; exit 1; }
     host_signing=(--options runtime --sign "$identity" --keychain "$HOME/Library/Keychains/login.keychain-db" --timestamp=none)
-    destination=Release/personal
+    destination="Release/personal/$VERSION"
     mkdir -p "$destination"
 fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchIsland.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
-app="$work/NotchIsland Setup.app"
+app="$work/Notcha Setup.app"
 contents="$app/Contents"
 player="$contents/Helpers/NotchIsland.app"
 binary="$player/Contents/MacOS/NotchIsland"
@@ -51,11 +59,12 @@ for key in CFBundleVersion CFBundleShortVersionString; do
     plutil -replace "$key" -string "$VERSION" "$contents/Info.plist"
     plutil -replace "$key" -string "$VERSION" "$player/Contents/Info.plist"
 done
-cp install.sh "$contents/Resources/"
+cp install.sh packaging/processes.sh "$contents/Resources/"
+source packaging/sources.sh
 for arch in arm64 x86_64; do
-    swiftc -O -target "$arch-apple-macosx15.0" main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift IslandStartup.swift FeatureSetup.swift \
+    swiftc -O "${strict_flags[@]}" -target "$arch-apple-macosx15.0" "${host_sources[@]}" \
         -o "$work/NotchIsland-$arch"
-    swiftc -O -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"
+    swiftc -O "${strict_flags[@]}" -parse-as-library -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"
 done
 swift packaging/Icon.swift "$contents/Resources/NotchIsland.icns"
 cp "$contents/Resources/NotchIsland.icns" "$player/Contents/Resources/"
@@ -73,7 +82,7 @@ for binary in "$binary" "$contents/MacOS/Setup"; do
     lipo "$binary" -verify_arch arm64
     lipo "$binary" -verify_arch x86_64
 done
-archive=NotchIsland-Setup.zip
+archive=Notcha-Setup.zip
 # Preserve the stapled tickets when creating and checking the final ZIP.
 unset COPYFILE_DISABLE
 if [[ "$mode" == --notarize ]]; then
@@ -101,7 +110,9 @@ if [[ "$mode" == --notarize ]]; then
     mv "$work/final" "$destination"
 else
     ditto -x -k "$work/final/$archive" "$work/check"
-    codesign --verify --deep --strict "$work/check/NotchIsland Setup.app"
+    codesign --verify --deep --strict --all-architectures "$work/check/Notcha Setup.app"
+    bash packaging/check-version.sh "$work/check/Notcha Setup.app" "$VERSION"
+    mkdir -p "$destination"
     mv "$work/final/$archive" "$work/final/$archive.sha256" "$destination/"
     echo "Local test build only. This ZIP has no Apple notarization."
 fi

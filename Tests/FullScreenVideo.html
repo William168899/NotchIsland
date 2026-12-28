@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>NotchIsland fullscreen check</title>
+<style>
+  * { box-sizing: border-box }
+  body { display: grid; place-items: center; min-height: 100vh; margin: 0; background: #0c1014;
+         color: white; text-align: center; font: 17px/1.5 system-ui, sans-serif }
+  main { width: min(94vw, 44rem); padding: 1.5rem 0 }
+  h1 { margin: 0; letter-spacing: -.03em; font-size: 1.65rem }
+  p { color: #ccd3db; max-width: 36rem; margin: .75rem auto }
+  video { display: block; background: black; width: 100%; aspect-ratio: 2.2; margin: 1.5rem auto }
+  button { margin: .25rem; background: #afe7ed; color: #102428; border: 0; padding: .7rem 1rem;
+           font: inherit; font-weight: 600; border-radius: 10px; cursor: pointer }
+  #page { color: white; background: #2a3139 }
+</style>
+<main>
+  <h1>NotchIsland fullscreen check</h1>
+  <p>Choose a mode. The top of the screen should stay clear until you hover at the very top center. Move away to hide the island. Press Escape to return.</p>
+  <video playsinline autoplay muted aria-label="Silent local video with a moving progress bar"></video>
+  <button id="player">Full-screen video</button>
+  <button id="page">Full-screen page</button>
+  <p role="status">This silent test runs locally.</p>
+</main>
+<script>
+  const video = document.querySelector('video')
+  const status = document.querySelector('[role=status]')
+  const canvas = document.createElement('canvas')
+  canvas.width = 1100
+  canvas.height = 500
+  const ctx = canvas.getContext('2d')
+  const still = matchMedia('(prefers-reduced-motion: reduce)')
+  function paint() {
+    ctx.fillStyle = '#16303b'
+    ctx.fillRect(0, 0, 1100, 500)
+    ctx.fillStyle = '#fff'
+    ctx.font = '500 30px system-ui'
+    ctx.textAlign = 'center'
+    ctx.fillText('Hover at the very top center, then move away.', 550, 240)
+    ctx.fillStyle = '#92dee8'
+    ctx.fillRect(390, 278, still.matches ? 320 : (performance.now() / 15) % 320, 4)
+  }
+  paint()
+  setInterval(paint, 80)
+  video.srcObject = canvas.captureStream(12)
+  function report(error) { status.textContent = error.message }
+  video.play().catch(report)
+  document.querySelector('#player').onclick = async () => {
+    try {
+      if (video.webkitEnterFullscreen) video.webkitEnterFullscreen()
+      else await video.requestFullscreen()
+    } catch (error) { report(error) }
+  }
+  document.querySelector('#page').onclick = async () => {
+    try { await document.documentElement.requestFullscreen() }
+    catch (error) { report(error) }
+  }
+</script>
+</html>

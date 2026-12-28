@@ -172,7 +172,7 @@ final class ChatGPTCallback {
         self.signIn = signIn
     }
 
-    func authorize(open: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) async throws -> ChatGPTSignIn.Grant {
+    func authorize(open: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) }) async throws -> ChatGPTSignIn.Grant {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         parameters.requiredInterfaceType = .loopback

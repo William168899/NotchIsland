@@ -30,12 +30,10 @@ final class PreviewPractice: ObservableObject {
     }
 
     struct Result {
-        let image: ImportedQuestionImage
         let answer: PracticeAnswer
         let menu: MenuAnswer
 
-        init(image: ImportedQuestionImage, answer: PracticeAnswer) {
-            self.image = image
+        init(answer: PracticeAnswer) {
             self.answer = answer
             // Format once, after the provider has validated the original choices.
             self.menu = MenuAnswer(capture: answer)
@@ -60,6 +58,25 @@ final class PreviewPractice: ObservableObject {
             defaults.set(provider.rawValue, forKey: "practiceProvider")
         }
     }
+    @Published private(set) var needsContext: String?
+    @Published private(set) var savedKey: Bool?
+    @Published var clearOnLock: Bool {
+        didSet { defaults.set(clearOnLock, forKey: "clearStudyOnLock") }
+    }
+    var answerStatus: StudyAnswerStatus {
+        switch provider {
+        case .apple:
+            if StudyTutor.aiUnavailableReason != nil { return .unavailable }
+            return StudyTutor.canUseImages ? .appleVision : .appleText
+        case .chatGPT: return plan.setupStatus
+        case .openAI:
+            guard let savedKey else { return .checkKey }
+            return savedKey ? .keySaved : .addKey
+        }
+    }
+
+    func keyStatus(_ present: Bool) { savedKey = present }
+
     @Published var model: String {
         didSet { defaults.set(model, forKey: "practiceModel") }
     }
@@ -84,7 +101,7 @@ final class PreviewPractice: ObservableObject {
     }
 
     let plan = ChatGPTPlan()
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let selection = PreviewSelection()
     private var lastSource: NSRunningApplication?
     private var openFallback: (() -> Void)?
@@ -94,7 +111,9 @@ final class PreviewPractice: ObservableObject {
     private var requestID: UUID?
     private var shouldSetUpChatGPT = CommandLine.arguments.contains("--setup-chatgpt")
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        clearOnLock = defaults.object(forKey: "clearStudyOnLock") as? Bool ?? true
         let providerName = defaults.string(forKey: "practiceProvider") ?? ""
         provider = PracticeProviderKind(rawValue: providerName) ?? .apple
         let savedModel = defaults.string(forKey: "practiceModel")?
@@ -195,7 +214,7 @@ final class PreviewPractice: ObservableObject {
         let id = UUID()
         requestID = id
         showsPreview = true
-        latest = nil
+        needsContext = nil
         issue = nil
         planIssue = nil
         permissionRequired = false
@@ -229,7 +248,7 @@ final class PreviewPractice: ObservableObject {
                 let answer = try await PracticeProvider.solve(image, configuration: configuration)
                 try Task.checkCancellation()
                 guard requestID == id, StudyLink.allowed else { return }
-                latest = Result(image: image, answer: answer)
+                complete(answer)
                 revealResult = true
             } catch is CancellationError {
                 return
@@ -244,6 +263,21 @@ final class PreviewPractice: ObservableObject {
                 revealResult = true
             }
         }
+    }
+
+    // Keep a completed answer independent of the selection in progress. Never
+    // keep the captured pixels after the provider finishes.
+    func complete(_ answer: PracticeAnswer) {
+        if answer.status == .needsContext {
+            needsContext = MenuAnswer(capture: answer).explanation
+        } else {
+            needsContext = nil
+            latest = Result(answer: answer)
+        }
+    }
+
+    func screenHidden() {
+        if clearOnLock { clear() } else { cancel() }
     }
 
     func startFromMenu(close: () -> Void) {
@@ -275,6 +309,7 @@ final class PreviewPractice: ObservableObject {
     func clear() {
         cancel()
         latest = nil
+        needsContext = nil
         issue = nil
         planIssue = nil
         permissionRequired = false

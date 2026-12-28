@@ -1,6 +1,6 @@
 import AppKit
 
-enum Interface {
+@MainActor enum Interface {
     static func header(_ text: String, detail: String, color: NSColor) -> NSMenuItem {
         let item = NSMenuItem()
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 292, height: 61))

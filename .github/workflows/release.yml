@@ -1,29 +1,73 @@
-name: Publish Mac installer
+name: Check and publish Mac installer
 
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: "Verify and publish a notarized draft for the selected tag"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  check:
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Build and check both Mac architectures
+      - name: Verify release tag, illustrated guide and build targets
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          bash packaging/release-notes.sh "$GITHUB_REF_NAME" >/dev/null
+          bash packaging/check-swift.sh
+      - name: Build Apple silicon and Intel for testing
         run: bash packaging/build.sh "${GITHUB_REF_NAME#v}"
-      - name: Test setup and recovery in a temporary home
+      - name: Test the archive and recovery with isolated login jobs
         run: bash packaging/test.sh
-      - name: Publish the verified installer
+      - name: Exercise app windows in a logged-in session
+        run: bash Tests/desktop.sh
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_draft
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch only the draft assets for this tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag \
-            --title "NotchIsland ${GITHUB_REF_NAME#v} for Mac" \
-            --notes-file packaging/release.md \
-            Release/NotchIsland-Setup.zip Release/NotchIsland-Setup.zip.sha256
+          test "$GITHUB_REF_TYPE" = tag
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          mkdir -p "$RUNNER_TEMP/notarized"
+          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/notarized" \
+            --pattern Notcha-Setup.zip --pattern Notcha-Setup.zip.sha256
+      - name: Check Apple's tickets, architectures, signatures, version and recovery
+        run: |
+          bash packaging/test.sh "$RUNNER_TEMP/notarized" --notarized
+          bash packaging/release-notes.sh "$GITHUB_REF_NAME" --notarized > "$RUNNER_TEMP/notes.md"
+      - name: Publish the exact verified download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/second-check" \
+            --pattern Notcha-Setup.zip --pattern Notcha-Setup.zip.sha256
+          for asset in Notcha-Setup.zip Notcha-Setup.zip.sha256; do
+            cmp "$RUNNER_TEMP/notarized/$asset" "$RUNNER_TEMP/second-check/$asset"
+          done
+          gh release edit "$GITHUB_REF_NAME" --draft=false \
+            --title "Notcha ${GITHUB_REF_NAME#v} for Mac" \
+            --notes-file "$RUNNER_TEMP/notes.md"

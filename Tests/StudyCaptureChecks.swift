@@ -5,6 +5,38 @@ struct StudyCaptureChecks {
     typealias Window = PreviewCapture.DisplayedWindow
 
     @MainActor static func main() async throws {
+        let suite = "test.notchisland.study." + UUID().uuidString
+        let settings = UserDefaults(suiteName: suite)!
+        defer { settings.removePersistentDomain(forName: suite) }
+        let practice = PreviewPractice(defaults: settings)
+        let success = PracticeAnswer(questionType: .numerical, answer: "24", explanation: "4 × 6",
+                                     selectedOptions: [], status: .answered)
+        let missing = PracticeAnswer(questionType: .unknown, answer: "", explanation: "Try again",
+                                     selectedOptions: [], status: .needsContext)
+        practice.complete(success)
+        let saved = practice.latest!.menu.id
+        practice.cancel()
+        precondition(practice.latest?.menu.id == saved)
+        practice.complete(missing)
+        precondition(practice.latest?.menu.id == saved && practice.needsContext != nil)
+        precondition(practice.clearOnLock)
+        practice.screenHidden()
+        precondition(practice.latest == nil && practice.needsContext == nil)
+        practice.clearOnLock = false
+        practice.complete(success)
+        practice.screenHidden()
+        precondition(practice.latest != nil)
+        practice.clear()
+        precondition(practice.latest == nil)
+        practice.provider = .openAI
+        precondition(practice.answerStatus == .checkKey)
+        practice.keyStatus(false)
+        precondition(practice.answerStatus == .addKey)
+        practice.keyStatus(true)
+        precondition(practice.answerStatus == .keySaved)
+        practice.provider = .chatGPT
+        precondition(practice.answerStatus == .checkPlan)
+        print("PASS provider checks, canceled selection, incomplete question, lock retention and explicit clear")
         let frame = CGRect(x: -1200, y: -240, width: 1040, height: 840)
         let primary: CGFloat = 900
         let document = PreviewCaptureGeometry.appKitFrame(for: frame, primaryTop: primary)

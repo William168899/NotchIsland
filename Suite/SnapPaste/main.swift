@@ -3,7 +3,7 @@ import ServiceManagement
 import CoreGraphics
 import OSLog
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = UserDefaults.standard
     private let log = Logger(subsystem: "local.snappaste", category: "state")
     private let menu = NSMenu()
@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastCheck = Date()
     private var lastShot: Capture?
     private var lastCopy: Date?
+    private var failedShot: Capture?
     private var manualCopy: UUID?
     private var failure: String?
     private var pulse: Timer?
@@ -63,8 +64,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.recheckPermission()
                 let folder = self.setupStatus.rawValue
                 let shortcut = self.scope == .off ? "off" : !self.permitted ? "permission" :
-                    self.key.error != noErr ? "conflict" : "allowed"
-                return Data("\(folder)|\(shortcut)".utf8)
+                    self.key.error != noErr ? "conflict" : self.key.registered ? "allowed" : "waiting"
+                let outcome = self.failedShot == nil ? "" : "|failed"
+                return Data("\(folder)|\(shortcut)\(outcome)".utf8)
+            case "retry":
+                guard let shot = self.failedShot, self.setupStatus == .ready else { return Data() }
+                self.copy(shot)
             case "setup":
                 self.presentSetup()
             case "allowPaste":
@@ -130,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         manualCopy = nil
         ready = false
         folderError = nil
-        failure = nil
+        if failedShot == nil { failure = nil }
         guard !paused, location.target == "file" else { return }
         let watcher = ScreenshotWatcher(directory: location.directory, since: since) { [weak self] event in
             self?.accept(event)
@@ -149,6 +154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ready = false
             folderError = code
             log.error("Screenshot folder unavailable (\(code))")
+        case .discovered(let shot): session.discovered(shot); return
+        case .expired(let id): session.expire(id); return
         case .began(let shot):
             manualCopy = nil
             session.begin(shot)
@@ -168,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch session.finish(shot, payload) {
         case .copied:
             failure = nil
+            failedShot = nil
             lastShot = shot
             lastCopy = Date()
             #if !NOTCHISLAND_EMBEDDED
@@ -178,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .superseded:
             log.info("Kept newer clipboard")
         case .failed:
+            failedShot = shot
             failure = "Couldn’t copy the screenshot"
             log.error("Screenshot could not be read or copied")
         }
@@ -190,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if current != location {
             location = current
             lastShot = nil
+            failedShot = nil
             lastCopy = nil
             startWatcher(since: lastCheck)
         } else {
@@ -279,7 +289,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var windowIfVisible: Bool { window.isWindowLoaded && window.window?.isVisible == true }
 
     private func render() {
-        #if !NOTCHISLAND_EMBEDDED
+        #if NOTCHISLAND_EMBEDDED
+        island?.changed()
+        #else
         let symbol: String
         if paused { symbol = "pause.circle" }
         else if failure != nil || folderError != nil || key.error != noErr { symbol = "exclamationmark.triangle" }
@@ -353,7 +365,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func copyLast() {
-        guard let shot = lastShot, !paused else { return }
+        guard let shot = lastShot else { return }
+        copy(shot)
+    }
+
+    private func copy(_ shot: Capture) {
+        guard !paused, ready else { return }
         let request = UUID()
         manualCopy = request
         session.begin(shot)
@@ -437,6 +454,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.configure(title: "Checking screenshot folder",
                 body: "Allow access to your screenshot folder if macOS asks. SnapPaste will keep the original files.",
                 detail: detail, color: color, main: "Check Again") { [weak self] in self?.refresh() }
+        } else if let failedShot {
+            window.configure(title: "Last screenshot didn’t copy",
+                body: "The folder is connected. Retry when the file finishes saving or take a new screenshot. Retrying replaces the clipboard.",
+                detail: detail, color: color, main: "Retry Copy") { [weak self] in self?.copy(failedShot) }
         } else if scope != .off && !permitted {
             let pane: String
             if #available(macOS 27.3, *) { pane = "System & App Protection Override" }

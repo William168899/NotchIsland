@@ -1,37 +1,6 @@
 import AppKit
 import Foundation
 
-// Both standalone targets use this same versioned, read-only interface.
-@objc(NotchStudyDisplayV1) protocol NotchStudyDisplay: NSObjectProtocol {
-    func accept(_ request: String, reply: @escaping (Bool) -> Void)
-    func show(_ kind: String, title: String, detail: String)
-}
-
-enum StudyLink {
-    static let service = "com.local.notchisland.study"
-    static let request = Notification.Name("com.local.notchisland.requestStudyAnswer.v1")
-
-    static func matches(_ pid: pid_t, executable: URL) -> Bool {
-        guard pid > 0 else { return false }
-        var path = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
-        guard let target = realpath(executable.path, nil) else { return false }
-        defer { free(target) }
-        return String(cString: path) == String(cString: target)
-    }
-
-    static func restricted(_ identifier: String?, _ name: String?) -> Bool {
-        let identifier = identifier?.lowercased() ?? ""
-        let name = name?.lowercased().filter { $0.isLetter || $0.isNumber } ?? ""
-        return identifier.hasPrefix("com.respondus.") || identifier.contains("lockdownbrowser") ||
-            identifier.contains("safeexambrowser") || name.contains("lockdownbrowser") || name.contains("safeexambrowser")
-    }
-
-    @MainActor static var allowed: Bool {
-        !NSWorkspace.shared.runningApplications.contains { restricted($0.bundleIdentifier, $0.localizedName) }
-    }
-}
-
 /// The notification carries just a process ID and a one-use request ID.
 /// The current reply travels only on the connection to the installed NotchIsland.
 @MainActor
@@ -43,6 +12,7 @@ final class IslandLink {
     private var active = false
     private var previewID: UUID?
     private var previous: [String]?
+    private var lastAnswer: UUID?
     private var read: (() -> StudyMenuState)?
 
     func observe(_ read: @escaping () -> StudyMenuState) {
@@ -118,7 +88,10 @@ final class IslandLink {
         } else {
             switch state {
             case .result(let answer, _):
-                kind = answer.isHint ? "hint" : "answer"
+                // Canceling a drag restores the book without another pop-up.
+                let restoring = lastAnswer == answer.id
+                lastAnswer = answer.id
+                kind = answer.isHint ? "hint" : restoring ? "restored" : "answer"
                 title = answer.headline
                 detail = answer.explanation
             case .working(let label, _):
@@ -145,7 +118,7 @@ final class IslandLink {
                 }
             }
         }
-        let snapshot = [kind, title, detail]
+        let snapshot = [kind == "restored" ? "answer" : kind, title, detail]
         guard snapshot != previous else { return }
         previous = snapshot
         let ticket = generation

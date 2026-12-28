@@ -2,25 +2,7 @@ import AppKit
 import SwiftUI
 import OSLog
 
-// Local, versioned XPC. A peer must validate the other process before sending
-// requests or accepting commands. The launch notification never carries data.
-@objc(NotchCompanionHostV1) protocol NotchCompanionHost: NSObjectProtocol {
-    func hello(_ reply: @escaping (Bool) -> Void)
-    func ready()
-    func changed()
-}
-
-@objc(NotchCompanionClientV1) protocol NotchCompanionClient: NSObjectProtocol {
-    func request(_ action: String, argument: String, reply: @escaping (Data) -> Void)
-}
-
-enum CompanionWire {
-    static let service = "com.local.notchisland.companions"
-    static let started = Notification.Name(service + ".started.v1")
-    static let ok = Data([1])
-}
-
-// New launches always come from this copy of NotchIsland. An older standalone
+// New launches always come from this copy of Notcha. An older standalone
 // process can finish its session during an upgrade without a second watcher,
 // second shortcut registration or loss of the existing clipboard list.
 struct IslandTool {
@@ -99,7 +81,7 @@ enum Companion: Hashable, CaseIterable {
 private final class CompanionInbox: NSObject, NotchCompanionHost {
     let id = UUID()
     let peer: Companion
-    weak var hub: CompanionCenter?
+    private weak var hub: CompanionCenter?
 
     init(_ hub: CompanionCenter, peer: Companion) {
         self.hub = hub
@@ -108,16 +90,10 @@ private final class CompanionInbox: NSObject, NotchCompanionHost {
 
     func hello(_ reply: @escaping (Bool) -> Void) { reply(true) }
     func ready() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.hub?.ready(self.peer, id: self.id)
-        }
+        DispatchQueue.main.async { [weak hub, peer, id] in hub?.ready(peer, id: id) }
     }
     func changed() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.hub?.changed(self.peer, id: self.id)
-        }
+        DispatchQueue.main.async { [weak hub, peer, id] in hub?.changed(peer, id: id) }
     }
 }
 
@@ -151,13 +127,61 @@ enum StudyReadiness: String {
 }
 
 @MainActor
-private final class CompanionReply {
+final class CompanionReply {
+    static func request(_ link: NSXPCConnection, action: String, argument: String, timeout: TimeInterval,
+                        current: @escaping @MainActor @Sendable () -> Bool, done: @escaping (Data?) -> Void) {
+        let reply = CompanionReply(done)
+        guard let proxy = link.remoteObjectProxyWithErrorHandler({ _ in
+            DispatchQueue.main.async { reply.finish(nil) }
+        }) as? NotchCompanionClient else { reply.finish(nil); return }
+        proxy.request(action, argument: argument) { result in
+            DispatchQueue.main.async { reply.finish(current() ? result : nil) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { reply.finish(nil) }
+    }
+
     private var handler: ((Data?) -> Void)?
     init(_ handler: @escaping (Data?) -> Void) { self.handler = handler }
     func finish(_ value: Data?) {
         let callback = handler
         handler = nil
         callback?(value)
+    }
+}
+
+// One content-free handshake per connection. Unsupported peers cannot ask
+// for history or a study result while their capabilities are being checked.
+@MainActor
+enum CompanionProbe {
+    enum Outcome: Equatable {
+        case connected, timedOut, incompatible, invalidStatus
+        var message: String? {
+            switch self {
+            case .connected: return nil
+            case .timedOut: return "No response. Save temporary items, then reconnect or restart the tool."
+            case .incompatible: return "Older helper. Save temporary items, quit that copy and reconnect."
+            case .invalidStatus: return "The tool sent an unknown status. Reconnect the built-in copy."
+            }
+        }
+    }
+    static func check(_ app: Companion, query: @escaping (String, @escaping (Data?) -> Void) -> Void,
+                      done: @escaping (Outcome) -> Void) {
+        query("protocol") { version in
+            guard let version else { done(.timedOut); return }
+            guard version == CompanionWire.version else { done(.incompatible); return }
+            query("setupStatus") { data in
+                guard let data else { done(.timedOut); return }
+                var status = ToolSetupStatus()
+                status.update(app, response: data)
+                let valid: Bool
+                switch app {
+                case .clipboard: valid = status.clipboard != nil
+                case .snapPaste: valid = status.folder != nil && status.shortcut != nil
+                case .study: valid = status.answers != nil
+                }
+                done(valid ? .connected : .invalidStatus)
+            }
+        }
     }
 }
 
@@ -169,6 +193,12 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     private var listener: NSXPCListener?
     private var peers: [Companion: (id: UUID, link: NSXPCConnection)] = [:]
     @Published private(set) var online: Set<Companion> = []
+    @Published private(set) var problems: [Companion: String] = [:]
+    private var verifying = Set<UUID>()
+    static func shouldStart(_ key: String, prefs: UserDefaults = .standard) -> Bool {
+        // Missing preferences on older installations are not consent.
+        prefs.object(forKey: key) as? Bool == true
+    }
     // Launch Services completing a request does not mean a tool has connected.
     // Pending clicks share a single launch until the verified peer is ready.
     @Published private(set) var starting = Set<Companion>()
@@ -183,7 +213,7 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
         switch studyReadiness {
         case .screenPermission:
             let study = IslandTool.study
-            let owner = study.runningURL?.path == study.installed?.path ? "NotchIsland" : "Margin Study"
+            let owner = study.runningURL?.path == study.installed?.path ? "Notcha" : "Margin Study"
             return "Allow \(owner) in Privacy & Security → Screen & System Audio Recording."
         case .shortcutsOff, .shortcutConflict: return "Check the area shortcut in Margin Study settings."
         case .ready:
@@ -196,14 +226,14 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     @Published private(set) var studyReadiness: StudyReadiness = .unavailable
     private var startupItems: [String: NSMenuItem] = [:]
     var startsClipboard: Bool {
-        UserDefaults.standard.object(forKey: "startClipboard") as? Bool ?? true
+        Self.shouldStart("startClipboard")
     }
     private var studyHidden: Bool {
-        get { UserDefaults.standard.object(forKey: "studyInBackground") as? Bool ?? true }
+        get { Self.shouldStart("studyInBackground") }
         set { UserDefaults.standard.set(newValue, forKey: "studyInBackground") }
     }
 
-    func start(menu: NSMenu, firstInstall: Bool = false) {
+    func start(menu: NSMenu) {
         guard listener == nil else { return }
         let listener = NSXPCListener(machServiceName: CompanionWire.service)
         listener.delegate = self
@@ -218,21 +248,21 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
         options.addItem(withTitle: "Show Controls…", action: #selector(showStudy), keyEquivalent: "").target = self
         studySettings = options.addItem(withTitle: "Settings…", action: #selector(settings), keyEquivalent: "")
         studySettings?.target = self
-        studyToggle = options.addItem(withTitle: "Start with NotchIsland", action: #selector(toggleStudy), keyEquivalent: "")
+        studyToggle = options.addItem(withTitle: "Start with Notcha", action: #selector(toggleStudy), keyEquivalent: "")
         studyToggle?.target = self
         menu.addItem(withTitle: options.title, action: nil, keyEquivalent: "").submenu = options
         refreshStudy()
         if ProcessInfo.processInfo.environment["NOTCHISLAND_SUITE"] == "1" {
-            let startup = NSMenu(title: "Start with NotchIsland")
+            let startup = NSMenu(title: "Start with Notcha")
             for (label, key) in [("Clipboard History", "startClipboard"), ("SnapPaste", "startSnapPaste")] {
                 let item = startup.addItem(withTitle: label, action: #selector(toggleStartup(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = key
                 startupItems[key] = item
-                if firstInstall && UserDefaults.standard.object(forKey: key) == nil {
+                if UserDefaults.standard.object(forKey: key) == nil {
                     UserDefaults.standard.set(false, forKey: key)
                 }
-                item.state = UserDefaults.standard.object(forKey: key) as? Bool == false ? .off : .on
+                item.state = Self.shouldStart(key) ? .on : .off
                 if item.state == .on { startTool(key) }
             }
             menu.addItem(withTitle: startup.title, action: nil, keyEquivalent: "").submenu = startup
@@ -280,6 +310,7 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
         waiters[app, default: []].append(completion)
         guard launches[app] == nil else { return }
         let ticket = UUID()
+        problems[app] = nil
         launches[app] = ticket
         starting.insert(app)
         for delay in [0.0, 0.45, 1.4, 3.5, 6.0] {
@@ -300,7 +331,7 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
         config.addsToRecentItems = false
         NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, error in
             guard error != nil else { return }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.launches[app] == ticket else { return }
                 self.finishLaunch(app, connected: false)
             }
@@ -308,6 +339,9 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     }
 
     private func finishLaunch(_ app: Companion, connected: Bool) {
+        if !connected && problems[app] == nil {
+            problems[app] = app.running ? "Save temporary items, quit the older copy and reconnect." : "No response. Try again or repair the installation."
+        }
         launches.removeValue(forKey: app)
         starting.remove(app)
         let callbacks = waiters.removeValue(forKey: app) ?? []
@@ -315,6 +349,7 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     }
 
     nonisolated func listener(_ listener: NSXPCListener, shouldAcceptNewConnection incoming: NSXPCConnection) -> Bool {
+        if StartupResponder.accept(incoming, service: CompanionWire.service) { return true }
         let pid = incoming.processIdentifier
         guard incoming.effectiveUserIdentifier == getuid(),
               let peer = Companion.allCases.first(where: { $0.matches(pid) }) else { return false }
@@ -324,7 +359,7 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
         incoming.exportedObject = inbox
         incoming.remoteObjectInterface = NSXPCInterface(with: NotchCompanionClient.self)
         let end: @Sendable () -> Void = { [weak self] in
-            DispatchQueue.main.async { self?.remove(peer, id: id) }
+            DispatchQueue.main.async { [weak self] in self?.remove(peer, id: id) }
         }
         incoming.invalidationHandler = end
         incoming.interruptionHandler = end
@@ -343,21 +378,29 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
     }
 
     fileprivate func ready(_ peer: Companion, id: UUID) {
-        guard peers[peer]?.id == id, !online.contains(peer) else { return }
-        online.insert(peer)
-        finishLaunch(peer, connected: true)
-        log.notice("Connected to \(peer.name, privacy: .public)")
-        if peer == .study { refreshStudy(); onStudyConnection?(true) }
-        else {
-            // A successful launch alone cannot tell us whether a reply can get
-            // back to the island. Probe a content-free command, never a list.
-            send(peer, "setupStatus") { [weak self] data in
-                var status = ToolSetupStatus()
-                status.update(peer, response: data)
-                let valid = peer == .clipboard ? status.clipboard != nil : status.folder != nil
-                self?.log.notice("Status reply from \(peer.name, privacy: .public) valid=\(valid, privacy: .public)")
+        guard peers[peer]?.id == id, !online.contains(peer), verifying.insert(id).inserted else { return }
+        CompanionProbe.check(peer, query: { [weak self] action, reply in
+            guard let self, self.peers[peer]?.id == id else { reply(nil); return }
+            self.send(peer, action, done: reply)
+        }) { [weak self] outcome in
+            guard let self, self.peers[peer]?.id == id else { return }
+            if let message = outcome.message {
+                self.reject(peer, id: id, problem: message)
+                return
             }
+            self.verifying.remove(id)
+            self.problems[peer] = nil
+            self.online.insert(peer)
+            self.finishLaunch(peer, connected: true)
+            self.log.notice("Verified helper \(peer.name, privacy: .public)")
+            if peer == .study { self.refreshStudy(); self.onStudyConnection?(true) }
         }
+    }
+
+    private func reject(_ app: Companion, id: UUID, problem: String) {
+        problems[app] = problem
+        finishLaunch(app, connected: false)
+        remove(app, id: id)
     }
 
     fileprivate func changed(_ peer: Companion, id: UUID) {
@@ -368,6 +411,7 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     private func remove(_ peer: Companion, id: UUID) {
         guard peers[peer]?.id == id else { return }
+        verifying.remove(id)
         let old = peers.removeValue(forKey: peer)
         online.remove(peer)
         log.notice("Disconnected from \(peer.name, privacy: .public)")
@@ -377,21 +421,16 @@ final class CompanionCenter: NSObject, ObservableObject, NSXPCListenerDelegate {
 
     func send(_ app: Companion, _ action: String, _ argument: String = "",
               done: @escaping (Data?) -> Void = { _ in }) {
-        guard online.contains(app), let peer = peers[app], app.matches(peer.link.processIdentifier) else {
+        guard let peer = peers[app], app.matches(peer.link.processIdentifier),
+              online.contains(app) || (verifying.contains(peer.id) && ["protocol", "setupStatus"].contains(action)) else {
             done(nil)
             return
         }
-        let reply = CompanionReply(done)
-        let proxy = peer.link.remoteObjectProxyWithErrorHandler { _ in
-            DispatchQueue.main.async { reply.finish(nil) }
-        } as? NotchCompanionClient
         let ticket = peer.id
-        proxy?.request(action, argument: argument) { [weak self] result in
-            DispatchQueue.main.async {
-                reply.finish(self?.peers[app]?.id == ticket ? result : nil)
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { reply.finish(nil) }
+        CompanionReply.request(peer.link, action: action, argument: argument,
+                               timeout: verifying.contains(ticket) ? 2.4 : 4,
+                               current: { [weak self] in self?.peers[app]?.id == ticket },
+                               done: done)
     }
 
     private func refreshStudy() {

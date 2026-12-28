@@ -55,19 +55,23 @@ struct GuideRow: Identifiable, Equatable {
 struct ToolSetupStatus {
     enum Clipboard: String { case running, paused, firstCopy, ask, denied }
     enum Folder: String { case ready, folder, destination, starting, paused }
-    enum Shortcut: String { case allowed, off, conflict, permission }
+    enum Shortcut: String { case allowed, off, conflict, permission, waiting }
+    var answers: StudyAnswerStatus?
+    var copyFailed = false
     var clipboard: Clipboard?
     var folder: Folder?
     var shortcut: Shortcut?
 
     mutating func update(_ app: Companion, response: Data?) {
         let label = response.flatMap { $0.count <= 64 ? String(data: $0, encoding: .utf8) : nil } ?? ""
+        if app == .study { answers = StudyAnswerStatus(rawValue: label) }
         if app == .clipboard { clipboard = Clipboard(rawValue: label) }
         if app == .snapPaste {
             let parts = label.components(separatedBy: "|")
             folder = nil
             shortcut = nil
-            if parts.count == 2, let f = Folder(rawValue: parts[0]), let s = Shortcut(rawValue: parts[1]) {
+            copyFailed = parts.count == 3 && parts[2] == "failed"
+            if parts.count == 2 || copyFailed, let f = Folder(rawValue: parts[0]), let s = Shortcut(rawValue: parts[1]) {
                 folder = f
                 shortcut = s
             }
@@ -87,7 +91,7 @@ struct ToolSetupStatus {
             case .running:
                 rows.append(.init(.clipboard, clip, history, "Copy text with ⌘C, then open History and pick the new entry.", "Open", .manageClipboard, ready: true))
             case .firstCopy:
-                rows.append(.init(.clipboard, clip, history, "Copy text with ⌘C. Allow pasting if asked, then open History.", "Open", .manageClipboard, ready: true))
+                rows.append(.init(.clipboard, clip, history, "Copy a word and allow pasting if asked. Check History for the new word.", "Open", .manageClipboard))
             case .paused:
                 rows.append(.init(.clipboard, clip, history, "Click Open, then click ▶ in History to resume copying.", "Open", .manageClipboard))
             case .ask:
@@ -105,6 +109,8 @@ struct ToolSetupStatus {
             rows.append(.init(.screenshots, snap, "SnapPaste", snapInfo, "Enable", .start(.snapPaste)))
         } else {
             switch folder {
+            case .ready where copyFailed:
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Last copy failed. Click Setup to retry or take another screenshot.", "Setup", .snap))
             case .ready:
                 rows.append(.init(.screenshots, snap, "SnapPaste", "Press ⇧⌘4 and drag. When the screenshot saves, paste with ⌘V.", "Setup", .snap, ready: true))
             case .folder:
@@ -124,6 +130,10 @@ struct ToolSetupStatus {
             rows.append(.init(.paste, "keyboard", paste, "Set up SnapPaste first. You can paste with ⌘V without enabling this shortcut.", "Optional"))
         } else if shortcut == .allowed {
             rows.append(.init(.paste, "keyboard", paste, "SnapPaste can send the paste command to the active app.", "Allowed", ready: true))
+        } else if shortcut == .waiting {
+            rows.append(.init(.paste, "keyboard", paste, "Permission granted. Take a screenshot to activate Control–V.", "Waiting"))
+        } else if shortcut == .conflict {
+            rows.append(.init(.paste, "keyboard", paste, "Control–V is in use. Check other shortcuts or paste with ⌘V.", "Setup", .snap))
         } else if shortcut == .permission {
             let pane: String
             if #available(macOS 27.3, *) { pane = "System & App Protection Override" }
@@ -137,14 +147,24 @@ struct ToolSetupStatus {
         if !online.contains(.study) {
             rows.append(.init(.study, book, studyName, "Select a question with ⌃⌥R and see the answer in the island.", "Start", .start(.study)))
         } else if study == .ready {
-            rows.append(.init(.study, book, studyName, guidance, "Ready", ready: true))
+            rows.append(.init(.study, book, "Study capture", guidance, "Ready", ready: true))
         } else if study == .screenPermission {
             rows.append(.init(.study, book, studyName, "Allow Screen Recording so Margin Study can read the area you select.", "Allow", .capture))
         } else {
             rows.append(.init(.study, book, studyName, guidance, "Set Up", .study))
         }
         if online.contains(.study) {
-            rows.append(.init(.answers, "text.bubble", "Study answers", "Choose how to answer questions. Sign in here if you use ChatGPT for study.", "Choose", .answers))
+            let button: String
+            switch answers {
+            case .signIn: button = "Sign In"
+            case .addKey: button = "Add Key"
+            case .appleText, .appleVision, .planReady, .keySaved: button = "Review"
+            case .unavailable: button = "Choose"
+            default: button = "Check"
+            }
+            rows.append(.init(.answers, "text.bubble", "Study answers",
+                answers?.explanation ?? "Check your provider or try an offline sample. No screen content is needed.",
+                button, .answers))
         }
         return rows.map { row in
             guard case .start(let app) = row.action, starting.contains(app) else { return row }
@@ -178,7 +198,7 @@ enum MusicAuthorization: Equatable {
         case .missing: return .init(id, icon, player.label, "Install the desktop app if you use this player.", "Optional")
         case .closed: return .init(id, icon, player.label, "Click Open. Once the app launches, return here and click Allow.", "Open", .player(player))
         case .granted: return .init(id, icon, player.label, "Play a song and hover at the top center to see the controls.", "Allowed", ready: true)
-        case .denied: return .init(id, icon, player.label, "In Automation, allow NotchIsland to control \(player.label).", "Settings", .privacy("Automation"))
+        case .denied: return .init(id, icon, player.label, "In Automation, allow Notcha to control \(player.label).", "Settings", .privacy("Automation"))
         case .ask, .unavailable: return .init(id, icon, player.label, "Allow Automation for track info and playback controls.", "Allow", .player(player))
         }
     }
@@ -199,9 +219,9 @@ extension GuideRow {
         if !youtubeInstalled {
             result.append(.init(.youtube, "play.rectangle", youtube, "In Safari, open music.youtube.com and choose File → Add to Dock.", "Optional"))
         } else if !hasAccess {
-            result.append(.init(.youtube, "play.rectangle", youtube, "Allow NotchIsland to read and control the Safari web app. Choose just YouTube Music if prompted.", "Allow", .youtube))
+            result.append(.init(.youtube, "play.rectangle", youtube, "Allow Notcha to read and control the Safari web app. Choose just YouTube Music if prompted.", "Allow", .youtube))
         } else if !canSeek {
-            result.append(.init(.youtube, "play.rectangle", youtube, "To jump to lyrics, allow NotchIsland to click the YouTube Music timeline.", "Allow", .seek))
+            result.append(.init(.youtube, "play.rectangle", youtube, "To jump to lyrics, allow Notcha to click the YouTube Music timeline.", "Allow", .seek))
         } else {
             result.append(.init(.youtube, "play.rectangle", youtube, "The Safari web app can connect automatically.", "Allowed", ready: true))
         }
@@ -218,17 +238,23 @@ extension GuideRow {
 
     static func extras(location: CLAuthorizationStatus, local: Bool, askingLocation: Bool,
                        camera: AVAuthorizationStatus, checkingCamera: Bool, events: EKAuthorizationStatus,
-                       enabled: Bool, waiting: Bool, downloads: Bool) -> [GuideRow] {
+                       enabled: Bool, waiting: Bool, downloads: Bool, reading: Date? = nil,
+                       updating: Bool = false, weatherProblem: String? = nil) -> [GuideRow] {
         var result = [GuideRow]()
         let blocked = location == .denied || location == .restricted
         let usesLocation = local && location == .authorizedAlways
-        let description = blocked ? "Enable Location Services for NotchIsland, or choose a city in Weather Settings." :
-            usesLocation ? "Location is allowed. The weather updates every 30 minutes." :
+        let fresh = usesLocation && weatherProblem == nil && reading.map {
+            (0...1800).contains(Date().timeIntervalSince($0))
+        } == true
+        let stamp = reading.map { "Last reading " + $0.formatted(date: .omitted, time: .shortened) + "." }
+        let description = blocked ? "Enable Location Services for Notcha, or choose a city in Weather Settings." :
+            usesLocation ? (weatherProblem ?? (updating ? "Updating weather…" : stamp ?? "No forecast yet. Retry to get a reading.")) :
             "Use your location for weather. Open-Meteo receives rounded coordinates."
+        let pending = askingLocation || (usesLocation && updating)
         result.append(.init(.weather, "cloud.sun", "Local weather", description,
-            usesLocation ? "Allowed" : blocked ? "Settings" : askingLocation ? "Waiting" : "Use Location",
-            usesLocation || askingLocation ? .none : blocked ? .privacy("LocationServices") : .weather,
-            ready: usesLocation))
+            blocked ? "Settings" : pending ? "Waiting" : fresh ? "Current" : usesLocation ? "Retry" : "Use Location",
+            pending || fresh ? .none : blocked ? .privacy("LocationServices") : .weather,
+            ready: fresh && !pending))
         let approved = camera == .authorized
         result.append(.init(.camera, "camera", "Camera mirror", "Preview your camera in the island. No photos or video are saved.",
                             approved ? "Allowed" : checkingCamera ? "Waiting" : camera == .notDetermined ? "Allow" : "Settings",
@@ -248,10 +274,6 @@ extension GuideRow {
 
 @MainActor
 final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
-    nonisolated static var freshInstall: Bool {
-        ProcessInfo.processInfo.environment["NOTCHISLAND_SETUP_ID"] != nil
-    }
-
     nonisolated static func installID(_ environment: [String: String]) -> String? {
         guard environment["NOTCHISLAND_SUITE"] == "1",
               let id = environment["NOTCHISLAND_SETUP_ID"] ?? environment["NOTCHISLAND_REVIEW_ID"],
@@ -307,7 +329,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 592),
                                   styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
-            window.title = "Set Up NotchIsland"
+            window.title = "Set Up Notcha"
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
             window.isMovableByWindowBackground = true
@@ -323,6 +345,10 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
             window.setContentSize(NSSize(width: min(550, available.width - 18), height: min(600, available.height - 22)))
             window.center()
             page = .tools
+            if let id = Self.installID(ProcessInfo.processInfo.environment),
+               UserDefaults.standard.string(forKey: "deferredInstallGuide") == id {
+                page = GuidePage(rawValue: UserDefaults.standard.integer(forKey: "deferredGuidePage")) ?? .tools
+            }
             message = nil
             refresh()
             let timer = Timer(timeInterval: 1.6, repeats: true) { [weak self] _ in
@@ -353,16 +379,26 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
         audioCheck = nil
         window?.contentView = nil
         window = nil
+        if let id = Self.installID(ProcessInfo.processInfo.environment), Self.pending() {
+            UserDefaults.standard.set(id, forKey: "deferredInstallGuide")
+            UserDefaults.standard.set(page.rawValue, forKey: "deferredGuidePage")
+        }
         if model.settingUp {
-            if let id = Self.installID(ProcessInfo.processInfo.environment) {
-                UserDefaults.standard.set(id, forKey: "completedInstallGuide")
-            }
             model.settingUp = false
             model.readMusic()
         }
     }
 
-    func finish() { window?.close() }
+    func finish() {
+        // Only Done on the last page completes onboarding. Closing the
+        // window or choosing Finish Later preserves the current page.
+        if page == .extras, let id = Self.installID(ProcessInfo.processInfo.environment) {
+            UserDefaults.standard.set(id, forKey: "completedInstallGuide")
+            UserDefaults.standard.removeObject(forKey: "deferredInstallGuide")
+            UserDefaults.standard.removeObject(forKey: "deferredGuidePage")
+        }
+        window?.close()
+    }
 
     func select(_ page: GuidePage) {
         guard self.page != page else { return }
@@ -384,7 +420,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                     guard let self, ticket == self.generation else { return }
                     self.pendingChecks.remove(app)
                     self.tools.update(app, response: data)
-                    if self.noticeAction == .revealSnap && self.tools.shortcut == .allowed { self.message = nil }
+                    if self.noticeAction == .revealSnap && (self.tools.shortcut == .allowed || self.tools.shortcut == .waiting) { self.message = nil }
                     if app == .study && self.noticeAction == .privacy("ScreenCapture") &&
                         self.companions.studyReadiness == .ready { self.message = nil }
                     if self.page == .tools { self.updateRows() }
@@ -449,7 +485,9 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                                    askingLocation: weather.phase == .asking,
                                    camera: AVCaptureDevice.authorizationStatus(for: .video), checkingCamera: checkingCamera,
                                    events: EKEventStore.authorizationStatus(for: .event), enabled: activities.calendarEnabled,
-                                   waiting: activities.requestingCalendar, downloads: activities.watchingDownloads)
+                                   waiting: activities.requestingCalendar, downloads: activities.watchingDownloads,
+                                   reading: weather.lastReading, updating: weather.phase.busy,
+                                   weatherProblem: [.locationFailed, .networkFailed].contains(weather.phase) ? weather.status : nil)
         }
         if next != rows { rows = next }
     }
@@ -481,7 +519,8 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
             companions.enableForSetup(app) { [weak self] connected in
                 guard let self, ticket == self.generation, self.page == .tools else { return }
                 if !connected {
-                    self.message = "\(app.name) didn’t connect. Quit any separate copy, then try Enable again. If it stays offline, run NotchIsland Setup again."
+                    let advice = self.companions.problems[app] ?? "Try again or run Notcha Setup to repair the installation."
+                    self.message = "\(app.name) didn’t connect. \(advice)"
                 }
                 self.refresh()
             }
@@ -507,7 +546,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                 config.activates = false
                 config.addsToRecentItems = false
                 NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] _, error in
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [weak self] in
                         if error != nil { self?.message = "Open \(player.label) and try again." }
                         self?.refresh()
                     }
@@ -522,7 +561,9 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                 explainPlayerAccess()
             }
         case .testAudio: tryLighting()
-        case .weather: weather.select(nil)
+        case .weather:
+            if weather.automatic && !weather.apple { weather.refresh(force: true) }
+            else { weather.select(nil) }
         case .camera:
             checkingCamera = true
             Task { [weak self] in
@@ -541,7 +582,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
         let section: String
         if #available(macOS 27.3, *) { section = "System & App Protection Override" }
         else { section = "Accessibility" }
-        message = "In Privacy & Security → \(section), select NotchIsland. Choose YouTube Music if asked."
+        message = "In Privacy & Security → \(section), select Notcha. Choose YouTube Music if asked."
         noticeAction = .privacy(YouTubeMusicApp.privacyPane)
     }
 
@@ -596,16 +637,13 @@ struct GuideContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(LinearGradient(colors: [.cyan, .blue, .indigo], startPoint: .topTrailing, endPoint: .bottomLeading))
-                    Image(systemName: "waveform").font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.cyan).frame(width: 37, height: 22).background(.black, in: Capsule())
-                }
-                .frame(width: 48, height: 48)
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 48, height: 48)
                 .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Set up NotchIsland").font(.system(size: 23, weight: .bold, design: .rounded))
+                    Text("Set up Notcha").font(.system(size: 23, weight: .bold, design: .rounded))
                     Text(page.subtitle).foregroundStyle(.secondary).font(.callout)
                 }
                 Spacer(minLength: 2)
@@ -615,7 +653,7 @@ struct GuideContent: View {
                 .accessibilityIdentifier("setup.instructions")
             }
             .padding(.horizontal, 24).padding(.top, 36).padding(.bottom, 18)
-            Picker("Setup section", selection: Binding(get: { page }, set: select)) {
+            Picker("Setup section", selection: Binding(get: { page }, set: { select($0) })) {
                 ForEach(GuidePage.allCases) { option in Text(option.title).tag(option) }
             }
             .labelsHidden().pickerStyle(.segmented)
@@ -722,8 +760,8 @@ extension GuidePage {
             ]
         case .music:
             [
-                ("Apple Music or Spotify", "Click Open. Return here and choose Allow. If you see Settings, open Automation and turn on your player under NotchIsland."),
-                ("YouTube Music", "In Safari, visit music.youtube.com and choose File → Add to Dock. Open the new web app, then allow NotchIsland to control it. A normal browser tab won’t connect."),
+                ("Apple Music or Spotify", "Click Open. Return here and choose Allow. If you see Settings, open Automation and turn on your player under Notcha."),
+                ("YouTube Music", "In Safari, visit music.youtube.com and choose File → Add to Dock. Open the new web app, then allow Notcha to control it. A normal browser tab won’t connect."),
                 ("Try a song", "Start a song, then pause your pointer at the top center. Use the triangle to open Now Playing. Choose your preferred player in the capsule → Default Music App."),
                 ("Test beat lighting", "Keep music playing and click Test. Allow system audio if asked. The test listens for up to ten seconds and saves nothing.")
             ]

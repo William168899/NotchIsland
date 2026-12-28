@@ -1,24 +1,6 @@
 import AppKit
 
-// Local, versioned XPC. A peer must validate the other process before sending
-// requests or accepting commands. The launch notification never carries data.
-@objc(NotchCompanionHostV1) protocol NotchCompanionHost: NSObjectProtocol {
-    func hello(_ reply: @escaping (Bool) -> Void)
-    func ready()
-    func changed()
-}
-
-@objc(NotchCompanionClientV1) protocol NotchCompanionClient: NSObjectProtocol {
-    func request(_ action: String, argument: String, reply: @escaping (Data) -> Void)
-}
-
-enum CompanionWire {
-    static let service = "com.local.notchisland.companions"
-    static let started = Notification.Name(service + ".started.v1")
-    static let ok = Data([1])
-}
-
-// This file is shared by the two independently built menu bar apps.
+// All three embedded tools authenticate their host through this link.
 @MainActor
 final class NotchLink: NSObject, NotchCompanionClient {
     private var connection: NSXPCConnection?
@@ -28,6 +10,7 @@ final class NotchLink: NSObject, NotchCompanionClient {
     private var retries = 0
     var disconnected: (() -> Void)?
     var respond: ((String, String) -> Data)?
+    var list: ((String, @escaping @Sendable (Data) -> Void) -> Void)?
 
     func start() {
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(wake),
@@ -72,7 +55,7 @@ final class NotchLink: NSObject, NotchCompanionClient {
         link.exportedInterface = NSXPCInterface(with: NotchCompanionClient.self)
         link.exportedObject = self
         let finished: @Sendable () -> Void = { [weak self] in
-            DispatchQueue.main.async { self?.end(ticket) }
+            DispatchQueue.main.async { [weak self] in self?.end(ticket) }
         }
         link.invalidationHandler = finished
         link.interruptionHandler = finished
@@ -106,12 +89,11 @@ final class NotchLink: NSObject, NotchCompanionClient {
     }
 
     private func scheduleRetry() {
-        guard retries < 5 else { return }
-        retries += 1
+        retries = min(retries + 1, 6)
         reconnect?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.connect() }
         reconnect = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6 * Double(retries), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (retries == 6 ? 30 : 0.6 * Double(retries)), execute: work)
     }
 
     func changed() {
@@ -119,7 +101,7 @@ final class NotchLink: NSObject, NotchCompanionClient {
         (connection?.remoteObjectProxy as? NotchCompanionHost)?.changed()
     }
 
-    nonisolated func request(_ action: String, argument: String, reply: @escaping (Data) -> Void) {
+    nonisolated func request(_ action: String, argument: String, reply: @escaping @Sendable (Data) -> Void) {
         // A request queued by an old or unauthenticated connection cannot use a new session.
         guard let sender = NSXPCConnection.current() else { reply(Data()); return }
         let identity = ObjectIdentifier(sender)
@@ -128,6 +110,8 @@ final class NotchLink: NSObject, NotchCompanionClient {
                   argument.utf8.count <= 4096, self.verifiedIsland(link.processIdentifier) else {
                 reply(Data()); return
             }
+            if action == "protocol" { reply(CompanionWire.version); return }
+            if action == "list", let list = self.list { list(argument, reply); return }
             reply(self.respond?(action, argument) ?? Data())
         }
     }

@@ -46,6 +46,13 @@ final class ChatGPTPlan: ObservableObject {
     var usagePaused: Bool { authorized && pausedAccounts.contains(selectedID) }
     private var retryDates: [String: Date] = [:]
     var onResume: (() -> Void)?
+    var onSignOut: (() -> Void)?
+    var setupStatus: StudyAnswerStatus {
+        guard restored else { return .checkPlan }
+        guard authorized else { return .signIn }
+        if usagePaused { return .planPaused }
+        return modelID.isEmpty ? .checkPlan : .planReady
+    }
 
     func resumeUsage() {
         guard pausedAccounts.remove(selectedID) != nil else { return }
@@ -168,7 +175,7 @@ final class ChatGPTPlan: ObservableObject {
         do { try update(account) } catch { message = error.localizedDescription }
     }
 
-    func connect(newAccount: Bool = false, open: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) async {
+    func connect(newAccount: Bool = false, open: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) }) async {
         await perform {
             let current = newAccount ? nil : selected
             if accounts.registrations.isEmpty { try save() }
@@ -207,7 +214,7 @@ final class ChatGPTPlan: ObservableObject {
         }
     }
 
-    private func authorize(_ signIn: ChatGPTSignIn, open: @escaping (URL) -> Bool) async throws -> ChatGPTSignIn.Grant {
+    private func authorize(_ signIn: ChatGPTSignIn, open: @escaping @MainActor @Sendable (URL) -> Bool) async throws -> ChatGPTSignIn.Grant {
         waitingForBrowser = true
         defer {
             browser = nil
@@ -230,6 +237,7 @@ final class ChatGPTPlan: ObservableObject {
             }
             account.grant = nil
             try update(account)
+            onSignOut?()
             pausedAccounts.remove(account.clientID)
             retryDates[account.clientID] = nil
             if !confirmed {
@@ -273,7 +281,7 @@ final class ChatGPTPlan: ObservableObject {
         models = options
     }
 
-    func complete(_ makeRequest: (String, String) throws -> URLRequest) async throws -> String {
+    func complete(_ makeRequest: @Sendable (String, String) throws -> URLRequest) async throws -> String {
         try restore()
         if usagePaused { throw ChatGPTError.usageLimit }
         if let until = retryDates[selectedID], until > Date() { throw ChatGPTError.rateLimited(until: until) }

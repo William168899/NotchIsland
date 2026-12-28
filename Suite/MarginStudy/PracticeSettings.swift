@@ -7,6 +7,7 @@ struct PracticeSettings: View {
     let clearSession: () -> Void
     let trySample: () -> Void
     @StateObject private var credentials = CredentialEditor()
+    @ViewState private var checked = false
     @ViewState private var confirmingClear = false
 
     var body: some View {
@@ -19,7 +20,7 @@ struct PracticeSettings: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Margin Study").font(.system(size: 20, weight: .semibold, design: .serif))
                     #if NOTCHISLAND_EMBEDDED
-                    Text("Built into NotchIsland").font(.callout).foregroundStyle(StudyColor.muted)
+                    Text("Built into Notcha").font(.callout).foregroundStyle(StudyColor.muted)
                     #else
                     Text("Runs in the menu bar").font(.callout).foregroundStyle(StudyColor.muted)
                     #endif
@@ -77,7 +78,7 @@ struct PracticeSettings: View {
                 }
                 Text(practice.hasPermission
                      ? "Reads only the area you select. Some apps block capture."
-                     : "Look for NotchIsland in Screen & System Audio Recording. Screen capture starts only when you ask.")
+                     : "Look for Notcha in Screen & System Audio Recording. Screen capture starts only when you ask.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section("Shortcut") {
@@ -89,8 +90,8 @@ struct PracticeSettings: View {
                 }
             }
             #if NOTCHISLAND_EMBEDDED
-            Section("NotchIsland") {
-                Text("Click the book in the island to read the last answer. Manage answer previews and startup in the NotchIsland menu.")
+            Section("Notcha") {
+                Text("Click the book in the island to read the last answer. Manage answer previews and startup in the Notcha menu.")
             }
             #else
             Section("Menu bar") {
@@ -134,6 +135,7 @@ struct PracticeSettings: View {
                         Text(provider.title).tag(provider)
                     }
                 }
+                .onChange(of: practice.provider) { _, _ in checked = false }
                 switch practice.provider {
                 case .chatGPT:
                     ChatGPTSettings(plan: practice.plan)
@@ -145,15 +147,15 @@ struct PracticeSettings: View {
                     }
                 case .openAI:
                     TextField("Model", text: $practice.model)
-                        .onAppear { credentials.checkSavedKey() }
+                        .onAppear { credentials.checkSavedKey(); practice.keyStatus(credentials.hasKey) }
                     if practice.model != PracticeProviderConfiguration.defaultModel {
                         Button("Use default model") { practice.model = PracticeProviderConfiguration.defaultModel }
                     }
                     SecureField("OpenAI API key", text: $credentials.key)
                     HStack {
-                        Button("Save API Key") { credentials.save() }
+                        Button("Save API Key") { credentials.save(); practice.keyStatus(credentials.hasKey); checked = false }
                             .disabled(credentials.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Button("Remove API Key") { credentials.remove() }
+                        Button("Remove API Key") { credentials.remove(); practice.keyStatus(credentials.hasKey); checked = false }
                             .disabled(!credentials.hasKey)
                         if credentials.hasKey {
                             Text("Stored in Keychain").foregroundStyle(.secondary)
@@ -162,6 +164,27 @@ struct PracticeSettings: View {
                     Text("API usage is billed separately. Choose ChatGPT plan above to use your ChatGPT allowance.")
                     if let status = credentials.status {
                         Text(status).foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Button("Check setup") {
+                        let kind = practice.provider
+                        Task { @MainActor in
+                            if kind == .chatGPT { await practice.plan.load(refresh: true) }
+                            if kind == .openAI {
+                                credentials.checkSavedKey()
+                                practice.keyStatus(credentials.hasKey)
+                            }
+                            if kind == practice.provider { checked = true }
+                        }
+                    }
+                    Text("No question or screenshot is sent.").font(.caption).foregroundStyle(.secondary)
+                }
+                if checked {
+                    if practice.provider == .chatGPT {
+                        PlanCheck(plan: practice.plan)
+                    } else {
+                        Text(practice.answerStatus.explanation).font(.callout)
                     }
                 }
                 if practice.provider != .apple {
@@ -182,7 +205,8 @@ struct PracticeSettings: View {
     private var privacy: some View {
         Form {
             Section("Questions and privacy") {
-                Text("There’s no saved question history. The latest capture and the editor’s current question and reply stay in memory until replaced, cleared or you quit.")
+                Toggle("Clear questions and answers on lock or sleep", isOn: $practice.clearOnLock)
+                Text("The captured image is released after processing. Only the last answer and the current editor contents stay in memory until replaced, cleared or you quit.")
                 Text("ChatGPT plan and OpenAI API send questions and included images to OpenAI. Apple Intelligence and simple calculations run on this Mac.")
                     .foregroundStyle(.secondary)
                 Button("Clear questions and answers…") { confirmingClear = true }
@@ -192,8 +216,8 @@ struct PracticeSettings: View {
                         Text("This clears the current editor and latest capture, including their answers, on this Mac. Clipboard contents and provider records are unchanged.")
                     }
             }
-            Section("NotchIsland") {
-                Text("If previews are enabled, NotchIsland receives the short answer on this Mac. Opening the book requests the explanation. The image and original question stay out of the island.")
+            Section("Notcha") {
+                Text("If previews are enabled, Notcha receives the short answer on this Mac. Opening the book requests the explanation. The image and original question stay out of the island.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -219,6 +243,12 @@ struct PlanRecovery: View {
     }
 }
 
+// Keep the result current if the user switches accounts or signs out.
+private struct PlanCheck: View {
+    @ObservedObject var plan: ChatGPTPlan
+    var body: some View { Text(plan.setupStatus.explanation).font(.callout) }
+}
+
 private struct ChatGPTSettings: View {
     @ObservedObject var plan: ChatGPTPlan
 
@@ -240,7 +270,7 @@ private struct ChatGPTSettings: View {
 
             if plan.authorized {
                 if !plan.models.isEmpty {
-                    Picker("Model", selection: Binding(get: { plan.modelID }, set: plan.selectModel)) {
+                    Picker("Model", selection: Binding(get: { plan.modelID }, set: { plan.selectModel($0) })) {
                         ForEach(plan.models) { model in
                             Text(model.displayName).tag(model.slug)
                         }

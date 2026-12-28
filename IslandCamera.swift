@@ -6,7 +6,8 @@ import SwiftUI
 @MainActor
 protocol CameraFeed: AnyObject {
     var preview: CALayer { get }
-    func start(_ update: @escaping @MainActor (IslandCamera.Phase) -> Void)
+    var supportsTracking: Bool { get }
+    func start(_ update: @escaping @MainActor @Sendable (IslandCamera.Phase) -> Void)
     func stop()
     func setTrackingEnabled(_ enabled: Bool)
 }
@@ -19,6 +20,11 @@ final class IslandCamera: ObservableObject {
     private static let trackingPreferenceKey = "cameraTrackingEnabled"
     @Published private(set) var trackingEnabled: Bool
     var preview: CALayer? { feed?.preview }
+    var trackingAvailable: Bool { phase == .live && feed?.supportsTracking == true }
+    var trackingLabel: String {
+        guard trackingAvailable else { return "Head tracking is unavailable on this camera" }
+        return trackingEnabled ? "Turn head tracking off" : "Turn head tracking on"
+    }
 
     private let preferences: UserDefaults
     private let authorization: () -> AVAuthorizationStatus
@@ -76,6 +82,7 @@ final class IslandCamera: ObservableObject {
     }
 
     func toggleTracking() {
+        guard trackingAvailable else { return }
         trackingEnabled.toggle()
         preferences.set(trackingEnabled, forKey: Self.trackingPreferenceKey)
         feed?.setTrackingEnabled(trackingEnabled)
@@ -101,6 +108,7 @@ private final class MacCameraFeed: CameraFeed {
     private let session = AVCaptureSession()
     private let video: AVCaptureVideoPreviewLayer
     var preview: CALayer { container }
+    private(set) var supportsTracking = false
     private let container = CALayer()
     private var tracker: FaceTracker?
     private nonisolated static let trackingQueue = DispatchQueue(label: "notchisland.face", qos: .userInitiated)
@@ -122,7 +130,7 @@ private final class MacCameraFeed: CameraFeed {
         container.addSublayer(video)
     }
 
-    func start(_ update: @escaping @MainActor (IslandCamera.Phase) -> Void) {
+    func start(_ update: @escaping @MainActor @Sendable (IslandCamera.Phase) -> Void) {
         active = true
         let tracker = FaceTracker(enabled: trackingEnabled, generation: trackingGeneration) { [weak self] point, size, generation in
             guard let self, self.active, self.trackingEnabled, self.trackingGeneration == generation else { return }
@@ -150,14 +158,23 @@ private final class MacCameraFeed: CameraFeed {
             let output = AVCaptureVideoDataOutput()
             output.alwaysDiscardsLateVideoFrames = true
             
-            if session.canAddOutput(output) { session.addOutput(output); output.setSampleBufferDelegate(tracker, queue: Self.trackingQueue) }
-            if let dataConnection = output.connection(with: .video), dataConnection.isVideoMirroringSupported { dataConnection.automaticallyAdjustsVideoMirroring = false; dataConnection.isVideoMirrored = false }
+            if session.canAddOutput(output) {
+                session.addOutput(output)
+                output.setSampleBufferDelegate(tracker, queue: Self.trackingQueue)
+                if let data = output.connection(with: .video), data.isVideoMirroringSupported {
+                    data.automaticallyAdjustsVideoMirroring = false
+                    data.isVideoMirrored = false
+                }
+                let yuv = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                let format = output.availableVideoPixelFormatTypes.contains(yuv) ? yuv : kCVPixelFormatType_32BGRA
+                output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
+            }
             if session.canSetSessionPreset(.hd1280x720) { session.sessionPreset = .hd1280x720 }
-            let format = output.availableVideoPixelFormatTypes.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
-            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: format]
             session.commitConfiguration()
-            DispatchQueue.main.async {
+            let tracking = output.connection(with: .video)?.isEnabled == true
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.active else { return }
+                self.supportsTracking = tracking
                 guard let connection = self.video.connection else { update(.unavailable); return }
                 if connection.isVideoMirroringSupported {
                     connection.automaticallyAdjustsVideoMirroring = false
@@ -300,18 +317,18 @@ struct CameraPage: View {
                 Spacer()
                 if camera.phase == .live {
                     Button(action: camera.toggleTracking) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "person.crop.rectangle")
-                                }
+                        Image(systemName: "person.crop.rectangle")
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 8).frame(height: 24)
-                        .background(camera.trackingEnabled ? Color.blue.opacity(0.75) : Color.black.opacity(0.54), in: Capsule())
+                        .background(camera.trackingAvailable && camera.trackingEnabled ? Color.blue.opacity(0.75) : Color.black.opacity(0.54), in: Capsule())
                         .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.7))
                     }
                     .buttonStyle(PressStyle())
-                    .accessibilityLabel(camera.trackingEnabled ? "Turn head tracking off" : "Turn head tracking on")
-                    .accessibilityValue(camera.trackingEnabled ? "On" : "Off")
-                    .help(camera.trackingEnabled ? "Turn head tracking off" : "Turn head tracking on")
+                    .disabled(!camera.trackingAvailable)
+                    .opacity(camera.trackingAvailable ? 1 : 0.48)
+                    .accessibilityLabel(camera.trackingLabel)
+                    .accessibilityValue(camera.trackingAvailable && camera.trackingEnabled ? "On" : "Off")
+                    .help(camera.trackingLabel)
                 }
                 Button(action: close) {
                     Image(systemName: "xmark")
@@ -346,7 +363,7 @@ struct CameraPage: View {
                 Image(systemName: "camera.fill").font(.system(size: 26)).foregroundStyle(.secondary)
                 Group {
                     switch camera.phase {
-                    case .denied: Text("Allow NotchIsland in Camera settings.")
+                    case .denied: Text("Allow Notcha in Camera settings.")
                     case .restricted: Text("Camera access is restricted on this Mac.")
                     case .missing: Text("Connect a camera to use the preview.")
                     default: Text("The camera is unavailable right now.")
@@ -375,7 +392,7 @@ struct CameraPage: View {
 // Detect faces locally from camera frames; no images are saved.
 // Mutable tracking state is confined to the serial tracking queue.
 private final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private let onFace: @MainActor (CGPoint?, CGSize, Int) -> Void
+    private let onFace: @MainActor @Sendable (CGPoint?, CGSize, Int) -> Void
     private let sequence = VNSequenceRequestHandler()
     private var trackingRequest: VNTrackObjectRequest?
     private var lastDetection = 0.0
@@ -383,7 +400,7 @@ private final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private var center: CGPoint?
     private var enabled: Bool
     private var generation: Int
-    init(enabled: Bool, generation: Int, onFace: @escaping @MainActor (CGPoint?, CGSize, Int) -> Void) {
+    init(enabled: Bool, generation: Int, onFace: @escaping @MainActor @Sendable (CGPoint?, CGSize, Int) -> Void) {
         self.enabled = enabled
         self.generation = generation
         self.onFace = onFace

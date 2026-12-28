@@ -70,6 +70,29 @@ import WebKit
         let target = PreviewCaptureTarget(
             frame: box, processID: getpid(), windowFrame: box, quartzFrame: quartz,
             windowID: identifier, applicationID: Bundle.main.bundleIdentifier)
+        if CommandLine.arguments.contains("--own-view") {
+            // Deterministic OCR test for CI, separate from the live capture API.
+            let image: CGImage
+            if let webView = panel.contentView as? WKWebView {
+                let config = WKSnapshotConfiguration()
+                config.rect = NSRect(x: area.minX, y: box.height - area.maxY, width: area.width, height: area.height)
+                let bitmap = try await webView.takeSnapshot(configuration: config)
+                guard let cgImage = bitmap.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(4) }
+                image = cgImage
+            } else {
+                guard let own = panel.contentView, let rep = own.bitmapImageRepForCachingDisplay(in: area) else { exit(4) }
+                own.cacheDisplay(in: area, to: rep)
+                guard let cgImage = rep.cgImage else { exit(4) }
+                image = cgImage
+            }
+            let crop = try QuestionImage.read(crop: image)
+            // Only the local arithmetic path is exercised.
+            guard try StudyTutor.capturedArithmeticSolution(to: crop.text)?.value == "24" else { exit(3) }
+            let answer = try await PracticeProvider.solve(crop, configuration: PracticeProviderConfiguration())
+            precondition(answer.answer == "24" && !answer.explanation.isEmpty)
+            print("PASS generated " + (web ? "web" : "native") + " view → OCR → offline arithmetic 24")
+            return
+        }
         let selection = target.quartzRect(for: region)
         guard let display = content.displays.first(where: { $0.frame.contains(selection) }) else {
             print("Self display unavailable")

@@ -241,9 +241,7 @@ enum PracticeProvider {
     }
     #endif
 
-    private nonisolated static func viaOpenAI(
-        image: ImportedQuestionImage, configuration: PracticeProviderConfiguration
-    ) async throws -> PracticeAnswer {
+    private nonisolated static var worksheetFormat: [String: Any] {
         let fields: [String: Any] = [
             "questionType": ["type": "string", "enum": PracticeAnswer.QuestionType.allCases.map(\.rawValue)],
             "status": ["type": "string", "enum": PracticeAnswer.Status.allCases.map(\.rawValue)],
@@ -254,17 +252,22 @@ enum PracticeProvider {
         let schema: [String: Any] = [
             "type": "object", "properties": fields, "required": fields.keys.sorted(), "additionalProperties": false
         ]
-        let outputFormat: [String: Any] = [
+        return [
             "type": "json_schema", "name": "practice_answer", "schema": schema, "strict": true
         ]
+    }
+
+    private nonisolated static func viaOpenAI(
+        image: ImportedQuestionImage, configuration: PracticeProviderConfiguration
+    ) async throws -> PracticeAnswer {
         let output = try await requestOpenAI(configuration: configuration, prompt: worksheetPrompt(image.text), image: image.jpeg,
-                                             instructions: instructions, outputFormat: outputFormat)
+                                             instructions: instructions, structured: true)
         return try PracticeAnswer.decode(from: output)
     }
 
     private nonisolated static func requestOpenAI(
         configuration: PracticeProviderConfiguration, prompt: String, image: Data?, instructions: String,
-        outputFormat: [String: Any]? = nil
+        structured: Bool = false
     ) async throws -> String {
         let guidance = configuration.quickAnswers
             ? instructions + "\nKeep the explanation to one short sentence or just the essential calculation steps."
@@ -273,13 +276,13 @@ enum PracticeProvider {
             guard let plan = configuration.plan else { throw ChatGPTError.signIn }
             return try await plan.complete { model, token in
                 try makeOpenAIRequest(model: model, key: token, prompt: prompt, image: image,
-                                      instructions: guidance, outputFormat: outputFormat, usingPlan: true,
+                                      instructions: guidance, outputFormat: structured ? worksheetFormat : nil, usingPlan: true,
                                       quickAnswers: configuration.quickAnswers)
             }
         }
         guard configuration.kind == .openAI else { throw PracticeProviderError.rejectedRequest }
         let request = try makeOpenAIRequest(model: configuration.model, key: readAPIKey(), prompt: prompt, image: image,
-                                            instructions: guidance, outputFormat: outputFormat,
+                                            instructions: guidance, outputFormat: structured ? worksheetFormat : nil,
                                             quickAnswers: configuration.quickAnswers)
         let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }

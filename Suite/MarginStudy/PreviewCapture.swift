@@ -31,7 +31,7 @@ enum PreviewCaptureError: LocalizedError, CaseIterable {
     var errorDescription: String? {
         switch self {
         case .permissionRequired:
-            "Allow NotchIsland in System Settings → Privacy & Security → Screen & System Audio Recording, then try again."
+            "Allow Notcha in System Settings → Privacy & Security → Screen & System Audio Recording, then try again."
         case .documentNotActive:
             "Bring the app with the question to the front and try again."
         case .windowNotAvailable:

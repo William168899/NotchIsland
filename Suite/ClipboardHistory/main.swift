@@ -4,6 +4,24 @@ import Combine
 
 private struct PasteboardPiece: Equatable {
     var values: [String: Data]
+    var offersTIFF = false
+}
+
+// Duplicate TIFFs can be many times larger than the original screenshot.
+// Keep only PNG bytes in history and render TIFF if a receiver asks for it.
+private final class TIFFRepresentation: NSObject, NSPasteboardItemDataProvider {
+    private let png: Data
+    init(png: Data) { self.png = png }
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        guard type == .tiff, let source = CGImageSourceCreateWithData(png as CFData, nil),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int,
+              let height = info[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 64_000_000 / height,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let tiff = NSBitmapImageRep(cgImage: image).tiffRepresentation else { return }
+        item.setData(tiff, forType: type)
+    }
 }
 
 private struct HistoryItem: Identifiable {
@@ -27,7 +45,33 @@ private final class ClipboardStore: ObservableObject {
     @Published var confirmClear = false
     @Published var copiedID: UUID?
     private let board: NSPasteboard
-    private var lastChange: Int
+    private(set) var lastChange: Int
+    private(set) var hasRead = false
+    @Published private(set) var notice: String?
+    private var nextRead = Date.distantPast
+    private var readAttempts = 0
+    private var waitingChange: Int?
+    enum Access {
+        case standard, allowed, ask, denied
+
+        @MainActor static func current(_ board: NSPasteboard) -> Self {
+            if #available(macOS 15.4, *) {
+                switch board.accessBehavior {
+                case .alwaysDeny: return .denied
+                case .ask: return .ask
+                case .alwaysAllow: return .allowed
+                default: break
+                }
+            }
+            return .standard
+        }
+    }
+
+    private let policyForBoard: @MainActor (NSPasteboard) -> Access
+    private let readItems: @MainActor (NSPasteboard) -> [NSPasteboardItem]?
+    var access: Access { policyForBoard(board) }
+    private var lastPolicy: Access?
+    private var fastUntil = Date.distantPast
     private var poller: Timer?
     private let maximumItems = 50
     private let maximumEntryBytes = 8 * 1024 * 1024
@@ -47,22 +91,68 @@ private final class ClipboardStore: ObservableObject {
         "com.agilebits.onepassword", "com.agilebits.onepassword.item"
     ]
 
-    init(board: NSPasteboard = .general, startPolling: Bool = true) {
+    init(board: NSPasteboard = .general, startPolling: Bool = true,
+         policy: @escaping @MainActor (NSPasteboard) -> Access = { Access.current($0) },
+         read: @escaping @MainActor (NSPasteboard) -> [NSPasteboardItem]? = { $0.pasteboardItems }) {
         self.board = board
+        policyForBoard = policy
+        readItems = read
         // Do not import the clipboard that existed before the app was launched.
         lastChange = board.changeCount
-        if startPolling {
-            poller = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.checkClipboard() }
+        if startPolling { schedulePoll() }
+    }
+
+    // macOS only exposes the current item. Poll in common modes, briefly
+    // tightening the interval after a change, including during menu tracking.
+    private func schedulePoll() {
+        let delay = isPaused ? 0.4 : Date() < fastUntil ? 0.035 : 0.12
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.checkClipboard()
+                self?.schedulePoll()
             }
         }
+        timer.tolerance = delay * 0.12
+        poller = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func finishRead(_ change: Int) {
+        lastChange = change
+        waitingChange = nil
+        readAttempts = 0
     }
 
     func checkClipboard() {
         let change = board.changeCount
         guard change != lastChange else { return }
-        lastChange = change
-        guard !isPaused, let boardItems = board.pasteboardItems, !boardItems.isEmpty else { return }
+        guard !isPaused else { finishRead(change); return }
+        let policy = access
+        let allowRetry = policy != .ask
+        if waitingChange != change || lastPolicy != policy {
+            waitingChange = change
+            lastPolicy = policy
+            readAttempts = 0
+            nextRead = .distantPast
+            fastUntil = Date().addingTimeInterval(1.8)
+        }
+        guard policy != .denied else {
+            if notice == nil { notice = "Check clipboard access in Privacy & Security." }
+            return
+        }
+        guard nextRead <= Date() else { return }
+        guard let boardItems = readItems(board), !boardItems.isEmpty else {
+            // A provider can finish publishing late. Stop retrying after a
+            // bounded grace period until access changes or a new copy arrives.
+            readAttempts += 1
+            nextRead = allowRetry && readAttempts < 4 ? Date().addingTimeInterval(0.08 * Double(readAttempts)) : .distantFuture
+            return
+        }
+        guard board.changeCount == change else { return }
+        let previouslyRead = lastChange
+        let failures = readAttempts
+        finishRead(change)
+        if notice != nil { notice = nil }
         let allTypes = boardItems.flatMap { $0.types.map(\.rawValue) } + (board.types ?? []).map(\.rawValue)
         guard !allTypes.contains(where: { type in
             sensitiveTypes.contains(type) || type.lowercased().contains("onepassword")
@@ -72,17 +162,37 @@ private final class ClipboardStore: ObservableObject {
         var size = 0
         for source in boardItems {
             var values: [String: Data] = [:]
-            for type in source.types where allowedTypes.contains(type.rawValue) {
+            let hasPNG = source.types.contains(.png)
+            let ordered = hasPNG ? [.png] + source.types.filter { $0 != .png } : source.types
+            for type in ordered where allowedTypes.contains(type.rawValue) {
+                // A SnapPaste item advertises both flavors. Never materialize
+                // the much larger TIFF when PNG has already been captured.
+                if type == .tiff, values[NSPasteboard.PasteboardType.png.rawValue] != nil { continue }
                 guard let data = source.data(forType: type), !data.isEmpty else { continue }
                 size += data.count
                 // Avoid retaining large clipboard contents and unexpectedly using lots of memory.
-                guard size <= maximumEntryBytes else { return }
+                guard size <= maximumEntryBytes else {
+                    notice = "Over 8 MiB. Paste the current item directly with ⌘V."
+                    return
+                }
                 values[type.rawValue] = data
             }
-            if !values.isEmpty { pieces.append(PasteboardPiece(values: values)) }
+            if !values.isEmpty {
+                let deferred = hasPNG && source.types.contains(.tiff) && values[NSPasteboard.PasteboardType.tiff.rawValue] == nil
+                pieces.append(PasteboardPiece(values: values, offersTIFF: deferred))
+            }
         }
-        guard board.changeCount == change, !pieces.isEmpty,
+        guard board.changeCount == change else { return }
+        if pieces.isEmpty, allTypes.contains(where: allowedTypes.contains) {
+            lastChange = previouslyRead
+            waitingChange = change
+            readAttempts = failures + 1
+            nextRead = allowRetry && failures < 3 ? Date().addingTimeInterval(0.12) : .distantFuture
+            return
+        }
+        guard !pieces.isEmpty,
               let presentation = describe(boardItems) else { return }
+        hasRead = true
         if let previous = items.firstIndex(where: { $0.pieces == pieces }) {
             items.remove(at: previous)
         }
@@ -107,7 +217,7 @@ private final class ClipboardStore: ObservableObject {
         for item in source {
             if let value = item.string(forType: .string), !value.isEmpty {
                 let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !clean.isEmpty else { return nil }
+                guard !clean.isEmpty else { continue }
                 let firstLine = clean.components(separatedBy: .newlines).first ?? clean
                 let length = clean.count
                 return (firstLine, length > firstLine.count ? "\(length) characters · multiple lines" : "\(length) characters", clean, "text.alignleft", nil)
@@ -121,15 +231,29 @@ private final class ClipboardStore: ObservableObject {
                 }
             }
         }
-        return nil
+        // Keep document-only and styled data intact. Never render clipboard
+        // HTML, load its resources, or send it over the companion link.
+        let formats = [("com.adobe.pdf", "PDF document"), ("public.html", "HTML"),
+                       ("public.rtf", "Rich text"), ("com.apple.flat-rtfd", "Rich text with attachments"),
+                       ("public.url", "Link"), ("public.utf16-plain-text", "Text")]
+        for (type, label) in formats where source.contains(where: { $0.types.contains(.init(type)) }) {
+            return (label, "Original format", label, "doc.richtext", nil)
+        }
+        return ("Clipboard item", "Original format", "Clipboard item", "doc", nil)
     }
 
     @discardableResult func copy(_ item: HistoryItem) -> Bool {
+        let original = board.changeCount
+        guard original == lastChange else { checkClipboard(); return false }
         let pasteboardItems: [NSPasteboardItem] = item.pieces.map { piece in
             let result = NSPasteboardItem()
             for (type, data) in piece.values { result.setData(data, forType: NSPasteboard.PasteboardType(type)) }
+            if piece.offersTIFF, let png = piece.values[NSPasteboard.PasteboardType.png.rawValue] {
+                result.setDataProvider(TIFFRepresentation(png: png), forTypes: [.tiff])
+            }
             return result
         }
+        guard board.changeCount == original else { checkClipboard(); return false }
         board.clearContents()
         let success = board.writeObjects(pasteboardItems)
         // Restoring an entry should not be recorded as a new copy.
@@ -139,12 +263,14 @@ private final class ClipboardStore: ObservableObject {
 
     func remove(_ item: HistoryItem) { items.removeAll { $0.id == item.id } }
     func clear() {
-        lastChange = board.changeCount
+        finishRead(board.changeCount)
+        notice = nil
         items.removeAll()
     }
 
     func togglePause() {
-        lastChange = board.changeCount
+        finishRead(board.changeCount)
+        notice = nil
         isPaused.toggle()
     }
 }
@@ -156,7 +282,7 @@ private enum ClipKind: String, CaseIterable {
 private extension HistoryItem {
     var kind: ClipKind {
         if thumbnail != nil { return .images }
-        return pieces.contains { $0.values["public.file-url"] != nil } ? .files : .text
+        return pieces.contains { $0.values["public.file-url"] != nil || $0.values["com.adobe.pdf"] != nil } ? .files : .text
     }
 }
 
@@ -174,12 +300,16 @@ struct ClipListing: Codable {
     let total: Int
     let newest: UUID?
     let entries: [Entry]
+    var notice: String? = nil
 }
 
 @MainActor
 private final class IslandClipboard {
     private let link = NotchLink()
     private var watching = false
+    private var displayedSequence: Int?
+    private var filterJob: Task<Set<UUID>?, Never>?
+    private var generation = UUID()
     private var subscription: AnyCancellable?
     private var thumbnails: [UUID: Data] = [:]
 
@@ -189,8 +319,13 @@ private final class IslandClipboard {
             guard let store, let self else { return Data() }
             return self.request(action, argument, in: store)
         }
+        link.list = { [weak self, weak store] query, reply in
+            guard let self, let store else { reply(Data()); return }
+            self.list(query, in: store, reply: reply)
+        }
         subscription = store.$items.dropFirst().map { _ in () }
             .merge(with: store.$isPaused.dropFirst().map { _ in () })
+            .merge(with: store.$notice.dropFirst().map { _ in () })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 guard let self, self.watching else { return }
@@ -201,6 +336,10 @@ private final class IslandClipboard {
 
     private func stopWatching() {
         watching = false
+        displayedSequence = nil
+        filterJob?.cancel()
+        filterJob = nil
+        generation = UUID()
         thumbnails.removeAll()
     }
 
@@ -223,34 +362,70 @@ private final class IslandClipboard {
         return nil
     }
 
-    func request(_ action: String, _ argument: String, in store: ClipboardStore) -> Data {
+    // Only immutable display/search strings leave the main actor. The worker
+    // never touches pasteboards, XPC, AppKit images or the mutable store.
+    func list(_ query: String, in store: ClipboardStore, reply: @escaping @Sendable (Data) -> Void) {
+        filterJob?.cancel()
+        let ticket = UUID()
+        generation = ticket
+        watching = true
+        store.checkClipboard()
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { reply(request("list", "", in: store)); return }
+        let text = store.items.map { ($0.id, $0.searchText, $0.title) }
+        let worker = Task.detached(priority: .userInitiated) { () -> Set<UUID>? in
+            var found: Set<UUID> = []
+            for (id, value, title) in text {
+                guard !Task.isCancelled else { return nil }
+                if value.localizedCaseInsensitiveContains(term) ||
+                    (title != value && title.localizedCaseInsensitiveContains(term)) { found.insert(id) }
+            }
+            return found
+        }
+        filterJob = worker
+        Task { [weak self, weak store] in
+            guard let found = await worker.value, let self, self.generation == ticket,
+                  self.watching, let store else { reply(Data()); return }
+            self.filterJob = nil
+            store.checkClipboard()
+            // A new copy or clear can arrive while filtering a large entry.
+            // Never mark the new clipboard sequence displayed with stale IDs.
+            if store.items.map(\.id) != text.map({ $0.0 }) {
+                self.list(query, in: store, reply: reply)
+                return
+            }
+            reply(self.request("list", "", in: store, matching: found))
+        }
+    }
+
+    func request(_ action: String, _ argument: String, in store: ClipboardStore, matching: Set<UUID>? = nil) -> Data {
         if action == "setupStatus" {
             // Checking readiness must never inspect the contents or start a listing.
             if store.isPaused { return Data("paused".utf8) }
-            if #available(macOS 15.4, *) {
-                switch NSPasteboard.general.accessBehavior {
-                case .default: return Data("firstCopy".utf8)
-                case .alwaysDeny: return Data("denied".utf8)
-                case .ask: return Data("ask".utf8)
-                default: break
-                }
+            switch store.access {
+            case .denied: return Data("denied".utf8)
+            case .ask: return Data("ask".utf8)
+            case .standard, .allowed: break
             }
-            return Data("running".utf8)
+            return Data((store.hasRead ? "running" : "firstCopy").utf8)
         }
         if action == "close" { stopWatching(); return CompanionWire.ok }
         if action == "list" {
             watching = true
+            store.checkClipboard()
+            displayedSequence = store.lastChange
             let ids = Set(store.items.map(\.id))
             thumbnails = thumbnails.filter { ids.contains($0.key) }
             let term = argument.trimmingCharacters(in: .whitespacesAndNewlines)
             let rows: [ClipListing.Entry] = store.items.compactMap { item in
+                if let matching, !matching.contains(item.id) { return nil }
                 guard term.isEmpty || item.searchText.localizedCaseInsensitiveContains(term)
                     || item.title.localizedCaseInsensitiveContains(term) else { return nil }
                 return .init(id: item.id, kind: item.kind.rawValue, title: String(item.title.prefix(160)),
                              detail: String(item.detail.prefix(120)), preview: thumbnail(item))
             }
             let listing = ClipListing(paused: store.isPaused, total: store.items.count,
-                                      newest: store.items.first?.id, entries: rows)
+                                      newest: store.items.first?.id, entries: rows, notice: store.notice)
             return (try? PropertyListEncoder().encode(listing)) ?? Data()
         }
         guard watching else { return Data() }
@@ -260,10 +435,13 @@ private final class IslandClipboard {
         case "copy", "remove":
             guard let id = UUID(uuidString: argument), let item = store.items.first(where: { $0.id == id }) else { return Data() }
             if action == "copy" {
-                guard store.copy(item) else { return Data() }
+                store.checkClipboard()
+                guard displayedSequence == store.lastChange, store.copy(item) else { return Data() }
+                displayedSequence = store.lastChange
                 store.copiedID = id
             } else { store.remove(item) }
         case "clear":
+            store.checkClipboard()
             guard let first = store.items.first, argument == first.id.uuidString else { return Data() }
             store.clear()
         default: return Data()
@@ -528,6 +706,33 @@ private func runSelfTests() {
         precondition(item.setString(value, forType: .string))
         return item
     }
+    do {
+        final class DelayedRead {
+            var attempts = 0
+            var access: ClipboardStore.Access = .denied
+        }
+        let state = DelayedRead()
+        let delayed = ClipboardStore(board: board, startPolling: false, policy: { _ in state.access }, read: {
+            state.attempts += 1
+            return state.attempts < 3 ? nil : $0.pasteboardItems
+        })
+        write([text("pending permission")])
+        let pending = board.changeCount
+        delayed.checkClipboard()
+        precondition(!delayed.hasRead && state.attempts == 0 && delayed.lastChange != pending)
+        state.access = .ask
+        delayed.checkClipboard()
+        delayed.checkClipboard()
+        precondition(state.attempts == 1 && !delayed.hasRead)
+        state.access = .allowed
+        delayed.checkClipboard()
+        precondition(state.attempts == 2 && !delayed.hasRead)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.115))
+        delayed.checkClipboard()
+        precondition(delayed.hasRead && delayed.items.first?.title == "pending permission")
+        precondition(state.attempts == 3 && delayed.lastChange == pending && delayed.notice == nil)
+        print("PASS: denied and ask modes avoid extra reads, first available copy recovered after approval")
+    }
     write([text("before launch")])
     let store = ClipboardStore(board: board, startPolling: false)
     store.checkClipboard()
@@ -594,6 +799,72 @@ private func runSelfTests() {
     precondition(listing().entries.first?.preview != nil)
     precondition(command("clear", listing().newest!.uuidString) == CompanionWire.ok && store.items.isEmpty)
     precondition(command("close") == CompanionWire.ok && command("pause").isEmpty)
+    write([text("one")])
+    precondition(listing().entries.first?.title == "one")
+    let oldID = store.items.first!.id.uuidString
+    write([text("two")])
+    precondition(command("copy", oldID).isEmpty)
+    precondition(board.string(forType: .string) == "two" && listing().total == 2)
+    write([text("three")])
+    precondition(listing().entries.first?.title == "three")
+    let html = NSPasteboardItem()
+    html.setData(Data("<b>sample</b>".utf8), forType: .html)
+    write([html])
+    precondition(listing().entries.first?.title == "HTML")
+    let pdf = NSPasteboardItem()
+    pdf.setData(Data("%PDF-placeholder".utf8), forType: .pdf)
+    write([pdf])
+    precondition(listing().entries.first?.title == "PDF document")
+    write([text(String(repeating: "x", count: 9 * 1024 * 1024))])
+    precondition(listing().notice?.contains("8 MiB") == true)
+    store.clear()
+    #if CLIP_INTEGRATION
+    for (width, height) in [(480, 300), (3024, 1964), (3840, 2160)] {
+        let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0)!
+        memset(pixels.bitmapData!, 0x9f, pixels.bytesPerRow * height)
+        let png = pixels.representation(using: .png, properties: [:])!
+        let payload = ImagePayload.decode(png)!
+        precondition(payload.write(to: board) != nil)
+        let row = listing()
+        precondition(row.total == 1 && row.entries[0].preview != nil && row.notice == nil)
+        precondition(store.items[0].bytes == payload.png.count)
+        precondition(command("copy", row.newest!.uuidString) == CompanionWire.ok && board.data(forType: .png) == png)
+        precondition(NSImage(pasteboard: board) != nil)
+        let tiff = board.data(forType: .tiff).flatMap { NSBitmapImageRep(data: $0) }
+        precondition(tiff?.pixelsWide == width && tiff?.pixelsHigh == height)
+        precondition(store.items[0].bytes == png.count)
+        store.clear()
+    }
+    print("PASS: SnapPaste → private pasteboard → History → PNG and on-demand TIFF for small, Retina and 4K images")
+    @MainActor final class SearchResults {
+        var page: ClipListing?
+        var superseded = false
+    }
+    let results = SearchResults()
+    let block = String(repeating: "s", count: 1_000_000)
+    for index in 0..<28 {
+        autoreleasepool { write([text("fixture-\(index)\n" + block)]); store.checkClipboard() }
+    }
+    precondition(store.items.count == 28)
+    bridge.list("superseded", in: store) { data in
+        Task { @MainActor in results.superseded = data.isEmpty }
+    }
+    bridge.list("arrival", in: store) { data in
+        Task { @MainActor in results.page = try? PropertyListDecoder().decode(ClipListing.self, from: data) }
+    }
+    write([text("arrival")])
+    store.checkClipboard()
+    precondition(store.items.first?.title == "arrival")
+    let until = Date().addingTimeInterval(8)
+    repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    while (!results.superseded || results.page == nil) && Date() < until
+    precondition(results.superseded && results.page?.entries.map(\.title) == ["arrival"])
+    store.clear()
+    print("PASS: copy during 28 MB of asynchronous filtering, stale search canceled and latest results delivered")
+    #endif
+    print("PASS: immediate listing, stale copy protection, HTML, PDF and oversized-item notice")
     print("PASS: notch search, copy, pause, remove, stale clear rejection, thumbnails, clear and close")
     print("PASS: isolated pasteboard capture, restore, sensitive marker, pause, files, clear, size and history limits")
 }

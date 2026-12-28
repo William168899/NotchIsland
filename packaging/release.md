@@ -1,42 +1,30 @@
-## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/download/v2.0.1/NotchIsland-Setup.zip)
+## [Download Notcha for Mac ↓](https://github.com/William168899/NotchIsland/releases/download/v@VERSION@/Notcha-Setup.zip)
 
-For Apple silicon and Intel Macs running macOS 15 or later.
+**Notcha @VERSION@** · macOS 15 or later · Apple silicon and Intel
 
-NotchIsland brings music controls, timers, a file shelf and three built-in tools to the top of your Mac’s screen.
+<img src="https://raw.githubusercontent.com/William168899/NotchIsland/v@VERSION@/Notcha-Titanium.png" width="96" alt="Notcha Titanium icon">
 
-<img src="https://raw.githubusercontent.com/William168899/NotchIsland/v2.0.1/docs/player.png" width="460" alt="NotchIsland music controls with a sample track">
+**NotchIsland is now Notcha.** Hover at the top center of your Mac to control music, start timers and share files. The new Titanium icon appears in Setup and the app. Existing users can update in place.
+
+One installer includes Clipboard History, SnapPaste and Margin Study. This release improves screenshot copying, lyric timing, activity alerts and recovery after sleep. The setup guide remembers where you left off and checks capture and answer providers separately.
+
+@SIGNING@
 
 ## Install or update
 
-Save any temporary clipboard items, shelf entries or chat you need before restarting.
+1. Open **Notcha-Setup.zip** and double-click **Notcha Setup**.
+2. Choose **Install**. If you’re updating, save temporary clipboard entries, shelf items and chat first. Restarting also stops timers. Leave **Open setup guide after updating** checked and choose **Update and Restart**.
+3. In **Built-in tools**, choose the features you want. **Finish Later** saves the page. **Done** on the last page completes setup. You can reopen it from the capsule in the menu bar → **Set Up Features…**.
+4. Move your pointer to the very top center of the display and pause. The island opens even with music closed.
 
-1. Open **NotchIsland-Setup.zip** if your browser hasn’t already opened it.
-2. Double-click **NotchIsland Setup** and choose **Install** or **Update and Restart**.
-3. On a fresh install, follow **Set up NotchIsland** or choose **Finish Later**. To check permissions after an update, click the menu bar capsule → **Set Up Features…**.
-4. Move your pointer to the top center of the screen and pause briefly to open the island.
+<img src="https://raw.githubusercontent.com/William168899/NotchIsland/v@VERSION@/docs/setup.png" width="420" alt="Set up Notcha with three optional tools">
 
-<img src="https://raw.githubusercontent.com/William168899/NotchIsland/v2.0.1/docs/setup.png" width="420" alt="Guided setup for the built-in tools">
+## Check each tool
 
-[See the illustrated setup and controls guide](https://github.com/William168899/NotchIsland/blob/v2.0.1/README.md)
+- **Clipboard History** — Click **Enable**, copy a word with **⌘C** and approve clipboard access if asked. Open **Clipboard → History**, choose the word and press **⌘V** in Notes.
+- **SnapPaste** — Click **Enable**. Press **⇧⌘5**, choose **Options → Save to** and select a folder. Press Escape, take a small screenshot with **⇧⌘4** and wait for it to save. Press **⌘V** in Notes. The original stays in the folder. Control–V is optional.
+- **Margin Study** — Choose an answer provider under **Study answers**. For area selection, approve the requested screen recording permission. Press **⌃⌥R**, then drag around a practice question. Click the book to reread the answer.
 
-Once NotchIsland is running, you can move **NotchIsland Setup** to the Trash. Download Setup again when you want to update or uninstall. Restarting clears timers, temporary shelf entries, chat and the built-in clipboard list.
+[Read the illustrated setup guide and troubleshooting steps](https://github.com/William168899/NotchIsland#install)
 
-## What's new in 2.0.1
-
-- Improved built-in tool connections and setup readiness, including Clipboard History and SnapPaste.
-- Added in-app How to use guidance for Clipboard History, Margin Study and SnapPaste.
-- Improved startup and update handling.
-
-## What’s new in 2.0.0
-
-One **NotchIsland.app** contains Clipboard History, Margin Study and SnapPaste. Setup leaves previous standalone apps alone. You can choose which tools start with the island from the menu bar capsule.
-
-- **Guided setup** lets you pick tools, connect music apps, test beat lighting and set up weather, camera, calendar, downloads and chat. Each permission is optional.
-- **Menu bar** shows just the capsule. The three built-in tools never create separate menu icons. Click it and choose **Settings…** to hide it. Right-click the open island to restore the capsule in **Settings…** or use **NotchIsland Menu…**. SnapPaste’s controls are in **Clipboard → SnapPaste → Setup → Controls**.
-- **Margin Study** shows answers for 10–15 seconds. The book sits to the right of Play when idle and in the top left during playback. Hover to pause or click the book to read the latest explanation again. Use Control–Option–R to drag around a question. The shade closes on release, including for a single short line. Check Screen & System Audio Recording for NotchIsland if needed.
-- **Clipboard History** stays pinned as you switch apps and paste. Click the pin to turn that off.
-- **SnapPaste** shares the clipboard page. Open the screenshot toolbar, set up Control–V or browse saved clipboard images. The original screenshot files stay in place. Command–V works without extra access. Optional Control–V uses System & App Protection Override on macOS 27.3 and later, or Accessibility on earlier releases. [Apple’s guide to limiting access](https://support.apple.com/en-us/149699) explains the options.
-- **Music lighting** distinguishes quiet taps from heavier kicks.
-- **Battery alerts** still appear for changes in charge. The permanent battery icons have been removed.
-
-This community build is ad-hoc signed and has no Apple notarization. macOS may block it. Review [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445) before deciding whether to proceed. Only approve a copy you trust.
+If an installation is incomplete, **Back Up and Repair** saves a ZIP in `~/Library/Application Support/NotchIsland/Repairs`. An update checks that the island is visible and both built-in services answer. It restores the previous installation if startup fails.

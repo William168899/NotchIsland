@@ -3,16 +3,16 @@ import Foundation
 import SwiftUI
 
 extension MathNotation {
-    private static let numericPower = #/\^\(([+−-]?\d+(?:\/\d+|\.\d+))\)/#
+    @MainActor private static let numericPower = #/\^\(([+−-]?\d+(?:\/\d+|\.\d+))\)/#
 
-    static func richText(_ value: String, size: CGFloat) -> AttributedString {
+    @MainActor static func richText(_ value: String, size: CGFloat) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         var text = (try? AttributedString(markdown: value, options: options)) ?? AttributedString(value)
         guard value.contains("^(") else { return text }
         let plain = String(text.characters)
         for match in plain.matches(of: numericPower).reversed() {
             guard let range = Range(match.range, in: text),
-                  text[range].inlinePresentationIntent?.contains(.code) != true, text[range].link == nil else { continue }
+                  text[range][AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self]?.contains(.code) != true, text[range][AttributeScopes.FoundationAttributes.LinkAttribute.self] == nil else { continue }
             var exponent = AttributedString(String(match.1))
             exponent.swiftUI.font = Font.system(size: size * 0.68, weight: .medium)
             exponent.swiftUI.baselineOffset = size * 0.35
@@ -21,7 +21,7 @@ extension MathNotation {
         return text
     }
 
-    static func statusText(_ value: String, font: NSFont) -> NSAttributedString? {
+    @MainActor static func statusText(_ value: String, font: NSFont) -> NSAttributedString? {
         guard value.contains("^("), !value.contains("`"), !value.contains("://") else { return nil }
         let matches = value.matches(of: numericPower)
         guard !matches.isEmpty else { return nil }
@@ -131,7 +131,7 @@ enum StudyMenuState {
     case idle
     case working(String, selecting: Bool)
     case failure(String, permission: Bool, plan: ChatGPTError?)
-    case needsContext(String, ImportedQuestionImage)
+    case needsContext(String, ImportedQuestionImage?)
     case result(MenuAnswer, crop: ImportedQuestionImage?)
 
     func previewTitle(for id: UUID) -> String? {
@@ -169,7 +169,7 @@ struct MenuStatus: Equatable {
         return label + " · " + text.prefix(220) + (text.count > 220 ? "…" : "")
     }
 
-    func title(font: NSFont, width: CGFloat = 140) -> String {
+    @MainActor func title(font: NSFont, width: CGFloat = 140) -> String {
         guard !text.isEmpty else { return "" }
         func fits(_ value: String) -> Bool {
             let size = MathNotation.statusText(value, font: font)?.size()

@@ -15,6 +15,7 @@ struct ClipListing: Codable {
     let total: Int
     let newest: UUID?
     let entries: [Entry]
+    var notice: String? = nil
 }
 
 enum HistoryFilter: String, CaseIterable {
@@ -36,6 +37,7 @@ final class ClipboardBrowser: ObservableObject {
     @Published var search = ""
     @Published var filter = HistoryFilter.all
     @Published private(set) var message: String?
+    @Published private(set) var refreshing = false
     @Published private(set) var copied: UUID?
     @Published var clearing: UUID?
     private var refresh: Task<Void, Never>?
@@ -60,6 +62,7 @@ final class ClipboardBrowser: ObservableObject {
 
     func end() {
         active = false
+        refreshing = false
         copying = false
         session = UUID()
         generation &+= 1
@@ -77,6 +80,7 @@ final class ClipboardBrowser: ObservableObject {
     func reload(debounce: Bool = false) {
         guard active else { return }
         refresh?.cancel()
+        refreshing = true
         generation &+= 1
         let ticket = generation
         let query = search
@@ -87,6 +91,7 @@ final class ClipboardBrowser: ObservableObject {
             guard let self, self.active, self.generation == ticket, !Task.isCancelled else { return }
             self.send?("list", String(query.prefix(256))) { [weak self] data in
                 guard let self, self.generation == ticket, self.active, self.search == query else { return }
+                self.refreshing = false
                 guard let data, let page = try? PropertyListDecoder().decode(ClipListing.self, from: data) else {
                     self.message = "Couldn’t load history. Try again."
                     return
@@ -135,7 +140,7 @@ enum SnapPasteTool {
     private static let tool = IslandTool.snapPaste
     static var application: URL? { tool.runningURL ?? tool.installed }
     static var running: Bool { tool.runningURL != nil }
-    static func open(background: Bool, completion: @escaping (Bool) -> Void = { _ in }) {
+    static func open(background: Bool, completion: @escaping @MainActor @Sendable (Bool) -> Void = { _ in }) {
         guard let url = application else { completion(false); return }
         if background && running { completion(true); return }
         let config = NSWorkspace.OpenConfiguration()
@@ -167,11 +172,17 @@ struct SnapPastePresentation: Equatable {
         if !connected {
             status = starting ? "Connecting…" : failed ? "Offline" : "Off"
             instructions = starting ? "Waiting for the built-in screenshot tool." : failed
-                ? "Quit any separate SnapPaste app, then try again. If it stays offline, run NotchIsland Setup."
+                ? "Quit any separate SnapPaste app, then try again. If it stays offline, run Notcha Setup."
                 : "Choose Enable to copy new screenshots and keep the original files. SnapPaste will start with the island."
             return
         }
         switch tool.folder {
+        case .ready where tool.copyFailed:
+            status = "Copy failed"
+            instructions = "The folder is connected. Open Setup to retry the last copy, or take another screenshot."
+        case .ready where tool.shortcut == .conflict:
+            status = "Shortcut in use"
+            instructions = "Press ⇧⌘4 to capture. Paste with ⌘V and check Control–V in Setup."
         case .ready:
             status = "Ready"
             instructions = tool.shortcut == .allowed
@@ -190,8 +201,8 @@ struct SnapPastePresentation: Equatable {
             status = "Checking…"
             instructions = "Allow access to the screenshot folder if macOS asks."
         case nil:
-            status = "Checking…"
-            instructions = "Use Setup to check the screenshot folder and shortcut."
+            status = failed ? "No response" : "Checking…"
+            instructions = failed ? "Save temporary work, quit any older SnapPaste and reopen the built-in tool." : "Use Setup to check the screenshot folder and shortcut."
         }
     }
 }
@@ -207,7 +218,7 @@ private struct SnapPastePanel: View {
     private var connected: Bool { center.online.contains(.snapPaste) }
     private var starting: Bool { center.starting.contains(.snapPaste) }
     private var state: SnapPastePresentation {
-        SnapPastePresentation(connected: connected, starting: starting, failed: failed, tool: tool)
+        SnapPastePresentation(connected: connected, starting: starting, failed: failed || center.problems[.snapPaste] != nil, tool: tool)
     }
 
     private func refresh() {
@@ -218,6 +229,7 @@ private struct SnapPastePanel: View {
             guard id == token else { return }
             polling = false
             tool.update(.snapPaste, response: data)
+            failed = tool.folder == nil
         }
     }
 
@@ -249,7 +261,7 @@ private struct SnapPastePanel: View {
                 HStack(spacing: 7) {
                     Text("SnapPaste").font(.system(size: 17, weight: .semibold))
                     Text(state.status).font(.caption.bold())
-                        .foregroundStyle(state.canCapture ? Color.mint : .orange)
+                        .foregroundStyle(state.canCapture && !tool.copyFailed && tool.shortcut != .conflict ? Color.mint : .orange)
                 }
                 Text(state.instructions)
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(2)
@@ -385,7 +397,7 @@ struct ClipboardPage: View {
                         .textFieldStyle(.plain)
                         .focused($typing)
                         .onSubmit {
-                            if let first = browser.rows.first { browser.perform("copy", id: first.id, afterCopy: didCopy) }
+                            if !browser.refreshing, let first = browser.rows.first { browser.perform("copy", id: first.id, afterCopy: didCopy) }
                         }
                     if !browser.search.isEmpty {
                         Button { browser.search = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -399,6 +411,9 @@ struct ClipboardPage: View {
                 .background(IslandInset(shape: RoundedRectangle(cornerRadius: 11)))
                 .task { await Task.yield(); typing = true }
                 HistoryFilters(selection: $browser.filter)
+                if let notice = browser.listing?.notice {
+                    Text(notice).font(.caption).foregroundStyle(.orange).lineLimit(2)
+                }
                 if browser.listing == nil {
                     ProgressView().controlSize(.small).frame(maxHeight: .infinity)
                 } else {
@@ -408,6 +423,7 @@ struct ClipboardPage: View {
                                    copy: { browser.perform("copy", id: $0, afterCopy: didCopy) },
                                    remove: { browser.perform("remove", id: $0) })
                         .id(browser.filter)
+                        .disabled(browser.refreshing)
                 }
             }
         }
@@ -451,9 +467,9 @@ struct ClipboardPage: View {
             } else {
                 Image(systemName: "doc.on.clipboard").font(.system(size: 26))
                 Text(center.startsClipboard ? "Clipboard History is offline" : "Turn on Clipboard History").font(.headline)
-                Text(center.startsClipboard
-                     ? "Quit any separate Clipboard History app, then click Reconnect. If it stays offline, run NotchIsland Setup again."
-                     : "Remember your next 50 copies in memory. History clears when you quit and starts again with the island.")
+                Text(center.problems[.clipboard] ?? (center.startsClipboard
+                     ? "Quit any separate Clipboard History app, then click Reconnect. If it stays offline, run Notcha Setup again."
+                     : "Remember your next 50 copies in memory. History clears when you quit and starts again with the island."))
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 Button(center.startsClipboard ? "Reconnect" : "Enable", action: connect).bold().padding(.horizontal, 14).frame(height: 30)
                     .background(IslandInset(shape: Capsule(), highlighted: true))

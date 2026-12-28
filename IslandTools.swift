@@ -4,15 +4,18 @@ import CoreLocation
 import Network
 import UniformTypeIdentifiers
 
-enum IslandPage { case home, chat, weather, camera, clipboard }
+enum IslandPage {
+    case home, chat, weather, camera, clipboard
+    var isPrivate: Bool { self == .camera || self == .clipboard || self == .chat }
+}
 
 // Keep the cadence independent of SwiftUI updates and AppleScript sampling jitter.
-final class PlaybackClock: ObservableObject {
+@MainActor final class PlaybackClock: ObservableObject {
     @Published private(set) var remaining = 0
     private var end: Date?
     private var ticker: Timer?
 
-    deinit { ticker?.invalidate() }
+    isolated deinit { ticker?.invalidate() }
 
     func stop() {
         ticker?.invalidate()
@@ -39,9 +42,11 @@ final class PlaybackClock: ObservableObject {
         guard remaining > 0 else { stop(); return }
         let next = candidate.addingTimeInterval(1 - Double(remaining))
         let timer = Timer(fire: next, interval: 1, repeats: true) { [weak self] _ in
-            guard let self, let end = self.end else { return }
-            self.remaining = Int(ceil(max(0, end.timeIntervalSinceNow)))
-            if self.remaining == 0 { self.stop() }
+            MainActor.assumeIsolated {
+                guard let self, let end = self.end else { return }
+                self.remaining = Int(ceil(max(0, end.timeIntervalSinceNow)))
+                if self.remaining == 0 { self.stop() }
+            }
         }
         timer.tolerance = 0.02
         ticker = timer
@@ -214,7 +219,7 @@ final class IslandWeather: ObservableObject {
         let date: Date
         let conditions: Conditions
     }
-    private var lastReading: Date?
+    private(set) var lastReading: Date?
     private let shortcut: () async throws -> String
     private var failures = 0
     private var cacheKey: String { apple ? "weather.appleReading" : "weather.localReading" }
@@ -289,7 +294,7 @@ final class IslandWeather: ObservableObject {
         self.location.onEvent = { [weak self] event in self?.handle(event) }
     }
 
-    deinit {
+    isolated deinit {
         pathMonitor?.cancel()
         refreshTimer?.invalidate()
     }
@@ -302,7 +307,7 @@ final class IslandWeather: ObservableObject {
         case .asking: return "Allow location access in the macOS prompt."
         case .locating: return "Finding your location…"
         case .updating: return "Updating weather…"
-        case .blocked: return "Allow NotchIsland in Location Services or choose a city."
+        case .blocked: return "Allow Notcha in Location Services or choose a city."
         case .locationFailed, .networkFailed:
             if let lastReading {
                 return "Last reading at " + lastReading.formatted(date: .omitted, time: .shortened) + ". Retrying automatically."
@@ -418,15 +423,27 @@ final class IslandWeather: ObservableObject {
 
     func prepareForSleep() {
         sleeping = true
-        if phase != .asking { cancelRefresh() }
+        // Retire the timeout as well as the lookup. A permission callback
+        // received during sleep cannot start a location request.
+        let awaitingGrant = phase == .asking
+        cancelRefresh()
+        if awaitingGrant { phase = .needsPermission }
     }
 
     // A wake, screen wake and session activation often arrive together. One
     // timer replaces all pre-sleep work and gives Wi-Fi a moment to reconnect.
     func resume(after delay: TimeInterval = 2) {
         sleeping = false
-        guard automatic || city != nil, phase != .asking else { return }
+        guard automatic || city != nil else { return }
+        let awaitingGrant = phase == .asking || phase == .needsPermission
         cancelRefresh()
+        if automatic && !apple && awaitingGrant {
+            switch location.authorization {
+            case .authorizedAlways: phase = .idle
+            case .notDetermined: phase = .needsPermission; return
+            default: blocked(); return
+            }
+        }
         failures = 0
         nextUpdate = Date().addingTimeInterval(delay)
     }
@@ -793,37 +810,87 @@ struct AirDropGlyph: View {
 final class IslandFiles: NSObject, ObservableObject, NSSharingServiceDelegate {
     private var sharing: NSSharingService?
 
-    static func fileURL(_ data: Data) -> URL? {
+    nonisolated static func fileURL(_ data: Data) -> URL? {
         guard let value = URL(dataRepresentation: data, relativeTo: nil), value.isFileURL else { return nil }
         return value.standardizedFileURL
     }
 
-    func receive(_ providers: [NSItemProvider], completion: @escaping ([URL]) -> Void) -> Bool {
+    @MainActor final class Batch {
+        private var results: [URL?]
+        private var pending: Set<Int>
+        private var done: (([URL], Int) -> Void)?
+        private var deadline: Task<Void, Never>?
+        private var progress: [Int: Progress] = [:]
+
+        init(count: Int, timeout: Duration = .seconds(8), completion: @escaping ([URL], Int) -> Void) {
+            results = Array(repeating: nil, count: count)
+            pending = Set(0..<count)
+            done = completion
+            deadline = Task { [self] in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                finish()
+            }
+        }
+
+        func track(_ token: Progress, at i: Int) { if pending.contains(i) { progress[i] = token } }
+        func resolve(_ url: URL?, at i: Int) {
+            guard done != nil, pending.remove(i) != nil else { return }
+            progress[i] = nil
+            results[i] = url
+            if pending.isEmpty { finish() }
+        }
+        func finish() {
+            guard let completion = done else { return }
+            done = nil
+            deadline?.cancel()
+            deadline = nil
+            progress.values.forEach { $0.cancel() }
+            progress.removeAll()
+            var seen: Set<URL> = []
+            let valid = results.compactMap { $0 }.filter { seen.insert($0).inserted }
+            completion(valid, results.filter { $0 == nil }.count)
+        }
+    }
+
+    func receive(_ providers: [NSItemProvider], forSharing: Bool = false,
+                 completion: @escaping @MainActor ([URL]) -> Void) -> Bool {
         let type = UTType.fileURL.identifier
         let files = providers.filter { $0.hasItemConformingToTypeIdentifier(type) }
         guard !files.isEmpty else { return false }
-        var results = [URL?](repeating: nil, count: files.count)
-        var left = files.count
-        for (index, item) in files.enumerated() {
-            item.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
-                DispatchQueue.main.async {
-                    results[index] = data.flatMap(Self.fileURL)
-                    left -= 1
-                    if left == 0 {
-                        var seen = Set<URL>()
-                        let valid = results.compactMap { $0 }.filter { seen.insert($0).inserted }
-                        if results.contains(nil) { self.warn("Some files couldn’t be read. Drag them again from Finder.") }
-                        else { completion(valid) }
-                    }
-                }
+        let batch = Batch(count: files.count) { [weak self] urls, failures in
+            guard let self else { return }
+            if urls.isEmpty { self.warn("No file could be read. Drag the files again from Finder."); return }
+            if forSharing, failures > 0, !self.confirmPartial(urls.count, skipped: failures) { return }
+            completion(urls)
+            if !forSharing && failures > 0 {
+                self.warn("Added \(urls.count) to the shelf. Couldn’t read \(failures). Try dragging those files again.", title: "Some files were skipped")
             }
+        }
+        for (i, item) in files.enumerated() {
+            let job = item.loadDataRepresentation(forTypeIdentifier: type) { [weak batch] data, _ in
+                let url = data.flatMap(Self.fileURL)
+                let valid = url.flatMap { FileManager.default.isReadableFile(atPath: $0.path) ? $0 : nil }
+                Task { @MainActor [weak batch] in batch?.resolve(valid, at: i) }
+            }
+            batch.track(job, at: i)
         }
         return true
     }
 
-    func send(_ urls: [URL]) {
-        guard sharing == nil, !urls.isEmpty else { return }
-        guard urls.allSatisfy({ $0.isFileURL && FileManager.default.isReadableFile(atPath: $0.path) }),
+    private func confirmPartial(_ available: Int, skipped: Int) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Share only the available files?"
+        alert.informativeText = "AirDrop can share \(available). \(skipped) could not be read."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Continue to AirDrop")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    func send(_ candidates: [URL]) {
+        guard sharing == nil, !candidates.isEmpty else { return }
+        let urls = candidates.filter { $0.isFileURL && FileManager.default.isReadableFile(atPath: $0.path) }
+        if !urls.isEmpty && urls.count < candidates.count && !confirmPartial(urls.count, skipped: candidates.count - urls.count) { return }
+        guard !urls.isEmpty,
               let service = NSSharingService(named: .sendViaAirDrop), service.canPerform(withItems: urls) else {
             warn("AirDrop is unavailable. Check the files, Wi-Fi and Bluetooth.")
             return
@@ -839,9 +906,9 @@ final class IslandFiles: NSObject, ObservableObject, NSSharingServiceDelegate {
         sharing = nil
         if (error as NSError).code != NSUserCancelledError { warn(error.localizedDescription) }
     }
-    private func warn(_ message: String) {
+    private func warn(_ message: String, title: String = "Couldn’t read or share files") {
         let alert = NSAlert()
-        alert.messageText = "Couldn’t share files"
+        alert.messageText = title
         alert.informativeText = message
         alert.runModal()
     }

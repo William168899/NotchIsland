@@ -28,6 +28,26 @@ func checkCompanions() throws {
     for invalid: Any in ["", "—", "-1%", 101, 1.4, false, "1%1", "n/a"] {
         precondition(PodLevels.percent(invalid) == nil)
     }
+    var scans = 0
+    let monitor = HeadphoneMonitor(outputs: { scans += 1; return BluetoothOutputs() }, registerListeners: false)
+    let prefsID = "test.notchisland.pods." + UUID().uuidString
+    let settings = UserDefaults(suiteName: prefsID)!
+    defer { settings.removePersistentDomain(forName: prefsID) }
+    let activities = IslandActivities(prefs: settings, headphones: monitor)
+    settings.set(false, forKey: "activities.airPods")
+    activities.refreshHeadphones()
+    monitor.tick(.distantFuture)
+    precondition(scans == 0 && !monitor.monitoring)
+    settings.set(true, forKey: "activities.airPods")
+    activities.refreshHeadphones()
+    precondition(scans == 1 && monitor.monitoring)
+    settings.set(false, forKey: "activities.airPods")
+    activities.refreshHeadphones()
+    monitor.sleep()
+    monitor.wake()
+    monitor.tick(.distantFuture)
+    precondition(scans == 1 && !monitor.monitoring)
+    print("PASS disabled AirPods start, re-enable, stop, wake and tick without Bluetooth access")
     var session = HeadphoneSession()
     let attached = BluetoothOutputs(devices: [a], selected: a)
     precondition(session.update(attached) && !session.takeConnection())
@@ -47,6 +67,13 @@ func checkCompanions() throws {
     let prefs = UserDefaults(suiteName: domain)!
     defer { prefs.removePersistentDomain(forName: domain) }
     prefs.set(false, forKey: "activities.updates")
+    for key in ["startClipboard", "startSnapPaste", "studyInBackground"] {
+        precondition(!CompanionCenter.shouldStart(key, prefs: prefs))
+        prefs.set(true, forKey: key)
+        precondition(CompanionCenter.shouldStart(key, prefs: prefs))
+        prefs.set(false, forKey: key)
+        precondition(!CompanionCenter.shouldStart(key, prefs: prefs))
+    }
     let board = IslandActivities(prefs: prefs, installed: "1.3.0")
     let now = Date()
     let device = HeadphoneSnapshot(route: a, levels: levels)
@@ -200,6 +227,12 @@ func checkCompanions() throws {
     precondition(reader.latest?.detail == "18 + 18" && reader.preview == nil)
     reader.updateResult("answer", title: "48", detail: "12 × 4", announce: true)
     precondition(reader.preview?.title == "48" && reader.latest?.title == "48")
+    reader.updateResult("working", title: "Reading…", detail: "", announce: true)
+    precondition(reader.preview == nil && reader.latest?.title == "48")
+    reader.updateResult("restored", title: "48", detail: "12 × 4", announce: true)
+    precondition(reader.preview == nil && reader.latest?.title == "48" && !reader.working)
+    reader.updateResult("review", title: "Try again", detail: "Drag again", announce: true)
+    precondition(reader.lastNotice?.title == "Try again" && reader.latest?.title == "48")
     reader.updateResult("empty", title: "", detail: "", announce: true)
     precondition(reader.preview == nil && reader.latest == nil)
     reader.updateResult("review", title: "", detail: "", announce: true)

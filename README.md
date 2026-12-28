@@ -1,58 +1,89 @@
-# NotchIsland
+<p align="center"><img src="Notcha-Titanium.png" width="112" alt="Notcha Titanium icon"></p>
 
-## [Download NotchIsland for Mac ↓](https://github.com/William168899/NotchIsland/releases/latest/download/NotchIsland-Setup.zip)
+# Notcha
 
-macOS 15 or later · Apple silicon and Intel · [Releases](https://github.com/William168899/NotchIsland/releases)
+## [Download Notcha for Mac ↓](https://github.com/William168899/NotchIsland/releases/latest/download/Notcha-Setup.zip)
 
-**NotchIsland 2.0.0** puts music controls, timers, files and three built-in tools at the top of your Mac’s screen. Pause your pointer at the top center to open the island. Drag a file there to keep it handy or share it with AirDrop.
+**Version 2.0.2** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/NotchIsland/releases/tag/v2.0.2)
 
-| Now Playing | SnapPaste |
+Move your pointer to the top center of your screen and pause. Notcha opens a panel where you can change songs, start a timer, check the weather or grab something you copied. Drag a file to the panel to keep it handy or send it with AirDrop.
+
+| Music controls | Screenshot tools |
 | --- | --- |
-| <img src="docs/player.png" width="400" alt="Sample track with playback, seek and volume controls"> | <img src="docs/snappaste.png" width="400" alt="SnapPaste with screenshot, images and setup buttons"> |
+| <img src="docs/player.png" width="410" alt="Now Playing with a sample track and playback controls"> | <img src="docs/snappaste.png" width="410" alt="SnapPaste controls in the clipboard panel"> |
 
-## What’s new in 2.0.0
-
-- **Clipboard History** lets you search recent copies and pin the list while you paste across apps.
-- **SnapPaste** copies new screenshots to the clipboard and keeps the original files. Paste with Command–V.
-- **Margin Study** lets you select a question with Control–Option–R and reopen the explanation from the book icon.
-
-All three tools share one installer and one menu bar capsule. The setup guide lets you enable each feature separately.
+**Already using NotchIsland?** Notcha is its new name. Use **Update and Restart** to keep your settings. The GitHub address and installed filename stay the same so updates and existing shortcuts keep working.
 
 ## Install
 
-1. **[Download NotchIsland Setup](https://github.com/William168899/NotchIsland/releases/latest/download/NotchIsland-Setup.zip)** and double-click the ZIP if your browser hasn’t opened it.
-2. Double-click **NotchIsland Setup** and choose **Install**. If you’re updating, save anything you need from the clipboard list, shelf or chat before choosing **Update and Restart**. NotchIsland starts now and at login for your account.
-3. Follow **Set up NotchIsland**. Pick the features you want or choose **Finish Later**. Move the pointer to the very top center of your screen and pause briefly to open the island.
+1. **Download** the ZIP above. If it hasn’t opened automatically, double-click **Notcha-Setup.zip**.
+2. **Open Notcha Setup** and choose **Install**. For an update, save any temporary clipboard items, files from the shelf and chat messages first. Restarting clears the session and stops timers.
+3. **Choose your tools** in **Set up Notcha**. You can skip every permission and choose **Finish Later**. No separate apps, Terminal or Xcode are required.
+4. **Try it out.** Move your pointer to the very top center and pause. Click the timer icon or start a song in Apple Music or Spotify.
 
-Setup installs one **NotchIsland.app** in your home Applications folder, including all three tools. You can move **NotchIsland Setup** to the Trash afterward. Download Setup again to update or uninstall. No additional downloads, Terminal or Xcode are needed for the built-in tools.
+> **macOS may block this download.** Version 2.0.2 is ad hoc signed and has no Apple notarization. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before opening it. Stop if macOS reports malware or damage.
+
+<details>
+<summary>Where Notcha installs and which copies Setup moves to the Trash</summary>
+
+Setup installs the app in `~/Applications/NotchIsland.app` and starts it at login. Updates replace that same app after saving a rollback copy during installation. Once the new app is running, Setup moves recognized, signed copies of the same or older version to the Trash in your personal Applications folder. If you open Setup from Downloads, it also checks Downloads, including the installer itself. You can restore items from the Trash. Setup skips newer versions, other running copies, shared applications and subfolders. Download Setup again to update or uninstall.
+
+</details>
+
+## Choose your tools
+
+| Tool | What it does | First step |
+| --- | --- | --- |
+| [Clipboard History](#check-clipboard-history) | Find text and images you copied earlier in this session. | Enable it, then copy two words separately. |
+| [SnapPaste](#check-snappaste) | Copy new screenshots while keeping the files. | Enable it, take a screenshot and paste with ⌘V. |
+| [Margin Study](#check-margin-study) | Select a question on screen and read the explanation in the island. | Choose a provider, then press ⌃⌥R and drag. |
 
 ### Set up features
 
-The guide opens automatically on a fresh installation. To return anytime, click the capsule in the menu bar and choose **Set Up Features…**. If the capsule is hidden, right-click the open island and choose **Settings… → Set Up Features…**. Updates keep your choices.
+**Finish Later** or closing the window saves your current page for the next launch. **Done** on the last page completes setup. Click the menu bar capsule → **Set Up Features…** to return anytime. If the capsule is hidden, right-click the background of the open island and choose **Settings… → Set Up Features…**.
 
-| Page | What you can set up |
+| Setup controls | How to use each tool |
 | --- | --- |
-| **Built-in tools** | Enable Clipboard History and SnapPaste, choose your screenshot folder if needed, review optional Control–V, allow screen recording for area selection and choose your Margin Study answer provider. |
-| **Music** | Open Apple Music or Spotify and choose **Allow** to connect each player. Connect the Safari YouTube Music app separately. With a song playing, choose **Test** to check beat lighting. The short test stops automatically and saves no audio. |
-| **More features** | Choose local weather, camera preview, upcoming calendar events, a folder for download progress or ChatGPT sign-in. Weather sends rounded coordinates to Open-Meteo. |
+| <img src="docs/setup.png" width="410" alt="Built-in tools with Enable, Setup, Allow and Choose actions"> | <img src="docs/setup-help.png" width="410" alt="How to use view with numbered steps and Back to setup"> |
 
-<img src="docs/setup.png" width="500" alt="Sample setup window showing the built-in tools, permission buttons and Finish Later option">
+The examples show sample states. Your buttons depend on which tools are running and which permissions you’ve granted.
 
-Each permission comes from the app or tool that uses it. Review the Mac’s prompt and approve only what you need. If prompted, choose **Quit & Reopen**, then return to the guide. Some requests appear on first use, such as when you copy a new item. You can use the clock and timers without enabling any of these features.
+### Check Clipboard History
 
-If a standalone copy is already running, the island can finish that session with it. To switch, save anything you need from the old clipboard list, quit the standalone tools, and reopen NotchIsland. Setup leaves standalone apps alone. After you’ve checked the built-in tools, you can move the standalone copies to the Trash.
+1. In **Built-in tools**, click **Enable** next to **Clipboard History**. If you see **Open**, check that recording is running. Click ▶ to resume if paused. If you see **Settings**, review paste access for Clipboard History.
+2. In Notes, copy a harmless word with **⌘C**. Allow clipboard access if macOS asks. Wait a second and copy another word.
+3. Open the island → **Clipboard → History**. Wait until both words appear, with the newest at the top. Click the older word. Return to Notes and press **⌘V**. You should see the first word again.
+
+The blue pin keeps History open on the desktop. In full screen, moving away hides it. History starts with new copies and clears when its helper quits. If an item is missing, try [the clipboard checks](#troubleshooting).
+
+### Check SnapPaste
+
+1. In **Built-in tools**, click **Enable** beside **SnapPaste**. If it’s already on, use **Set Up** or **Setup** and check that copying is running.
+2. Press **⇧⌘5** (Shift–Command–5). In **Options → Save to**, choose **Desktop** or another folder and press **Escape**. If SnapPaste asks for folder access, click **Choose Folder…** and select that same folder.
+3. Press **⇧⌘4**, drag over a small sample area, and wait for the screenshot file to appear. Press **⌘V** in Notes. The image should paste, and the original file should remain in the folder.
+
+**Control–V is optional.** Command–V works without that extra permission. The **Images** filter relies on Clipboard History and has a size limit. To check SnapPaste itself, paste directly into Notes. [See shortcut settings](#snappaste).
+
+### Check Margin Study
+
+1. Click **Start** if shown. Open **Study answers** and choose a provider. **Check setup** checks availability without sending a question or screenshot. **Try sample** works offline. ChatGPT for study has its own sign-in. A cloud provider receives the selected area when you ask a question.
+2. For area selection, click **Allow** and review **Privacy & Security → Screen & System Audio Recording**. Use the app name shown by macOS. If prompted to quit and reopen, save any temporary work first.
+3. Type `18 + 6 =` in a visible document. Press **⌃⌥R** (Control–Option–R) and drag around the expression. Look for **24**, then click the book to read it again. This checks capture and local arithmetic. Check the selected provider separately with a practice question.
+
+### Music and other permissions
+
+- **Music** — Open Apple Music or Spotify, then allow Automation for that player. For YouTube Music, use the [Safari web app instructions](#youtube-music). Play a track before testing beat lighting.
+- **More features** — Choose whether to use local weather, camera, calendar events, download progress or ChatGPT. Location-based weather sends rounded coordinates to Open-Meteo. The clock and timers work independently.
+
+Approve only the features you use. After an update, return to the guide if a permission needs review. If you had standalone copies of the tools, save any temporary history before quitting those copies. Leave the helpers inside Notcha in place.
 
 ### Menu bar
 
-Only the NotchIsland capsule creates a menu bar item. The three built-in tools open from the island. On a Mac that ran older versions, System Settings may still list a former menu bar item. Choose **Settings…** from the capsule and turn off **Show NotchIsland in the menu bar** to hide it. The island and its tools keep running.
+Only the Notcha capsule creates a menu bar item. The three built-in tools open from the island. On a Mac that ran older versions, System Settings may still list a former menu bar item. Choose **Settings…** from the capsule and turn off **Show Notcha in the menu bar** to hide it. The island and its tools keep running.
 
-To bring the capsule back, open the island and right-click its background. Choose **Settings…** and turn the switch on. Choose **NotchIsland Menu…** from the same right-click menu to access all the controls while the capsule is hidden.
+To bring the capsule back, open the island and right-click its background. Choose **Settings…** and turn the switch on. Choose **Notcha Menu…** from the same right-click menu to access all the controls while the capsule is hidden.
 
-Clipboard History and SnapPaste wait for you to enable them on a fresh install. Use **Start with NotchIsland** in the capsule menu to choose whether Clipboard History and SnapPaste start with the island. Turning off automatic startup leaves the current session running.
-
-**If macOS can’t verify the developer**
-
-This build is ad-hoc signed and hasn’t been notarized by Apple. Only if you trust this download, follow [Apple’s instructions](https://support.apple.com/en-us/102445) for **System Settings → Privacy & Security → Open Anyway** after the first attempt. Stop if macOS reports malware or a damaged file.
+Clipboard History and SnapPaste wait for you to enable them on a fresh install. Use **Start with Notcha** in the capsule menu to choose whether Clipboard History and SnapPaste start with the island. Turning off automatic startup leaves the current session running.
 
 **Try it without a music player.** Scroll over the timer icon to change the minutes, then press play. Move away to see the countdown.
 
@@ -66,23 +97,23 @@ If multiple apps are playing, the island follows your default. If you pause it o
 
 The island measures the camera cutout in screen points and aligns the controls to the display’s pixel grid. It checks again after a resolution change or wake. On displays without a cutout, it uses a compact centered layout. No Mac model or screen size setting is needed.
 
-For Apple Music and Spotify, NotchIsland remembers the most recent track identifier and position in local preferences. It tries the player's queue first and restores a position only for a matching track. YouTube Music keeps its own queue and position.
+For Apple Music and Spotify, Notcha remembers the most recent track identifier and position in local preferences. It tries the player's queue first and restores a position only for a matching track. YouTube Music keeps its own queue and position.
 
 ### YouTube Music
 
 1. Open [YouTube Music](https://music.youtube.com) in Safari and choose **File → Add to Dock** if you don't already have the YT Music web app.
 2. Open the web app and select a song. If Now Playing shows **Connect YouTube Music**, click it once.
-3. Allow **NotchIsland** in **System Settings → Privacy & Security**. Look for **System & App Protection Override** on macOS 27.3 or later or **Accessibility** on earlier versions. If offered **Choose Apps**, select just the YouTube Music web app. This permission is separate from SnapPaste's. NotchIsland automatically reconnects as the web app opens, when your Mac wakes, and after you grant access. Reconnecting leaves playback alone.
+3. Allow **Notcha** in **System Settings → Privacy & Security**. Look for **System & App Protection Override** on macOS 27.3 or later or **Accessibility** on earlier versions. If offered **Choose Apps**, select just the YouTube Music web app. This permission is separate from SnapPaste's. Notcha automatically reconnects as the web app opens, when your Mac wakes, and after you grant access. Reconnecting leaves playback alone.
 
 [YouTubeMusic.swift](YouTubeMusic.swift) checks the Safari web app’s manifest and page address before reading its player bar. It uses the track name, artist, album, duration, elapsed time, playback state and available buttons. It sends player commands to that bar. Regular browser tabs are outside this integration.
 
 Click a synced lyric in the notch or in full-screen lyrics to jump to that part of the song. Dragging the progress bar works the same way. Leave the YT Music window open and unminimized. It can stay behind other apps. Plain lyrics have no timestamps to jump to.
 
-Click the lyric normally. NotchIsland verifies the song and the seek bar before sending a Command-click directly to the YT Music window. That lets the player stay behind another app. A small ring on the progress bar marks the requested time if the jump takes more than a moment.
+Click the lyric normally. Notcha verifies the song and the seek bar before sending a Command-click directly to the YT Music window. That lets the player stay behind another app. A small ring on the progress bar marks the requested time if the jump takes more than a moment.
 
 The highlight follows the time YT Music reports. The island allows up to 6.5 seconds for a long jump or buffering. It retries an ignored click once and can make a small correction if the player lands early or late. If the jump fails, the ring clears quietly. Longer tracks and narrow windows can make jumps less precise.
 
-When the player provides an album link, NotchIsland requests the public album page and its cover from YouTube and Google. A video link can supply a thumbnail when there’s no album link. These requests omit the web app’s cookies, credentials and queue. The last 24 covers can be reused in memory. If no artwork is available, the island uses the web app icon.
+When the player provides an album link, Notcha requests the public album page and its cover from YouTube and Google. A video link can supply a thumbnail when there’s no album link. These requests omit the web app’s cookies, credentials and queue. The last 24 covers can be reused in memory. If no artwork is available, the island uses the web app icon.
 
 During a skip, the last song stays visible while the next one loads. The island checks for the next song several times a second and stops holding the old song after seven seconds without fresh data. Closing the player or revoking access clears it on the next check.
 
@@ -109,7 +140,7 @@ The shelf holds references to the original files in memory. Removing an item lea
 
 ## Live Activities
 
-Click the menu bar capsule and choose **Live Activities**. Battery and timer alerts briefly expand on either side of the camera. File names and event titles appear below it. When the island is open, the same information appears beneath the controls. Alerts clear automatically. Full-screen apps keep the idle island hidden.
+Click the menu bar capsule and choose **Live Activities**. Battery and timer alerts briefly expand on either side of the camera. File names and event titles appear below it. When the island is open, the same information appears beneath the controls. Alerts clear automatically. In full screen, alerts stay hidden until you hover over the island.
 
 ![Sample charging, charge limit, file, timer, event, update and low battery cards](docs/activities.png)
 
@@ -117,7 +148,7 @@ Click the menu bar capsule and choose **Live Activities**. Battery and timer ale
 - **Charge Limit Alert → Automatic** uses macOS’s charged signal and watches for charging to settle near the top of the range while the Mac stays connected. For a specific target such as 80%, choose the matching percentage. This sets a reminder only. Your Mac still controls charging.
 - **Timer Highlights** show starts, resumes, the final ten seconds and completion. Click the countdown to open its timer. An orange ring counts down the last ten seconds. Choose **Dismiss** to remove the finished timer.
 - **Downloads…** lets you choose the folder your browser uses. The island watches that folder for common browser transfers, including Safari, Chrome and Firefox. It shows the byte count when the total is unknown. A finished download’s **Show** button reveals the file in Finder. Browsers that keep partial files elsewhere may only show completion or no activity.
-- **Upcoming Events…** asks once for calendar access. macOS requires full calendar access to read events. NotchIsland reads upcoming event titles and times locally, skips all-day, canceled and declined events, and never edits events. Look for a reminder ten minutes before, one minute before and at the start.
+- **Upcoming Events…** asks once for calendar access. macOS requires full calendar access to read events. Notcha reads upcoming event titles and times locally, skips all-day, canceled and declined events, and never edits events. Look for a reminder ten minutes before, one minute before and at the start.
 
 Downloads and calendar reminders start off. Toggle either off again in the same menu. Download names and calendar details stay on the Mac.
 
@@ -131,14 +162,15 @@ A brief connection animation shows the left and right earbuds and the case. You 
 
 ## Clipboard History
 
-Click the clipboard next to ChatGPT. **History** stays open while you paste in another app. Click an entry, paste with **⌘V**, then pick the next entry. **Back** or **Escape** leaves the page. Click the blue pin if you prefer to close after each copy. Use **Text**, **Images** or **Files** to filter results. You can pause collection, remove individual entries or choose **Clear** and confirm.
+<img src="docs/clipboard.png" width="504" alt="Pinned History in the island, with sample entries and category filters">
 
+Click the clipboard next to ChatGPT. On the desktop, pinned **History** stays open while you paste in another app. In full screen, it hides when you move away. Your pin setting stays saved. Click an entry, paste with **⌘V**, then pick the next entry. **Back** or **Escape** leaves the page. Click the blue pin if you prefer to close after each copy. Use **Text**, **Images** or **Files** to filter results. You can pause collection, remove individual entries or choose **Clear** and confirm.
 
-[IslandClipboard.swift](IslandClipboard.swift) asks for short previews and small thumbnails while the page is open. Clipboard History searches its own list and restores the original formats when you select a result. It holds up to 50 entries in memory, skips items marked concealed or transient and clears the list when you quit Clipboard History or its host. Closing the island drops its previews. [Companions.swift](Companions.swift) connects the tools locally and checks the current user and the running executables.
+[IslandClipboard.swift](IslandClipboard.swift) asks for short previews and small thumbnails while the page is open. Clipboard History searches in the background. It stores one lossless PNG for images that arrive with both PNG and TIFF. The Mac exposes only the current clipboard. Copies that replace each other between checks can be missed. If another copy arrives as you click an older result, review the refreshed list and select the result again. It holds up to 50 entries and 32 MiB in memory, skips entries over 8 MiB and items marked concealed or transient and clears the list when you quit Clipboard History or its host. Closing the island drops its previews. [Companions.swift](Companions.swift) connects the tools locally and checks the current user and the running executables.
 
 ### SnapPaste
 
-Open **Clipboard → SnapPaste**. Click **Screenshot…** to close the island and open the Mac screenshot toolbar. Choose a folder in **Options → Save to**. SnapPaste watches for newly saved screenshots and copies them while keeping your files in place. **Images** shows the images Clipboard History has recorded, including screenshots within its size limits.
+Open **Clipboard → SnapPaste**. Click **Screenshot…** to close the island and open the Mac screenshot toolbar. Choose a folder in **Options → Save to**. SnapPaste watches for newly saved screenshots and keeps your files in place. If you copy something else while an image is being saved, the newer copy takes priority. If the last copy failed, open **Setup → Retry Copy**. **Images** shows the images Clipboard History has recorded, including screenshots within its size limits.
 
 <img src="docs/snappaste.png" width="535" alt="SnapPaste tab with the system screenshot toolbar shortcut, image filter and setup">
 
@@ -150,28 +182,28 @@ If SnapPaste is missing, choose **Show App** in the setup guide after clicking *
 
 ## Update notifications
 
-Once a day, NotchIsland checks the public [latest GitHub release](https://github.com/William168899/NotchIsland/releases/latest). A newer stable version gets a brief island notice and a persistent link in the capsule menu. **Check for Updates…** checks immediately. Turn off **Automatically Check for Updates** to check only on demand. Downloading and installing remain manual.
+Once a day, Notcha checks the public [latest GitHub release](https://github.com/William168899/NotchIsland/releases/latest). A newer stable version gets a brief island notice and a persistent link in the capsule menu. **Check for Updates…** checks immediately. Turn off **Automatically Check for Updates** to check only on demand. Downloading and installing remain manual.
 
 ## Local weather
 
 **Apple Weather on your Mac** — In Shortcuts, create a shortcut named **NotchIsland Weather** with just the **Get Current Weather** action set to **Current Location**. Run it once and allow location access. Right-click the island’s weather icon and choose **Use Apple Weather via Shortcuts**. Only select this after checking the named shortcut, since it runs automatically about every 30 minutes. Choose **Open Weather** to see the full forecast.
 
-Apple mode uses the shortcut’s temperature and English condition text. Sun and moon icons use an approximate local daytime window from 6 AM to 6 PM. If the shortcut fails, NotchIsland retries after 15 seconds, then a minute, then every five minutes. A small clock marks an earlier reading during refresh or recovery. The app caches only the reading and its time for up to two hours. Turning off weather clears it. City searches and manually selected cities use Open-Meteo.
+Apple mode uses the shortcut’s temperature and English condition text. Sun and moon icons use an approximate local daytime window from 6 AM to 6 PM. If the shortcut fails, Notcha retries after 15 seconds, then a minute, then every five minutes. A small clock marks an earlier reading during refresh or recovery. The app caches only the reading and its time for up to two hours. Turning off weather clears it. City searches and manually selected cities use Open-Meteo.
 
 **Open-Meteo (default)**
 
 Right-click the weather icon and choose **Use Open-Meteo at My Location**. Allow location access when macOS asks. A crossed-out arrow opens Location Services settings. You can also right-click and choose **Weather Settings…** to enter a city.
 
-NotchIsland refreshes automatically after your Mac wakes. If Wi-Fi or location is still starting up, it retries after 8 seconds, then after 25 seconds, a minute, two minutes and every five minutes after that. Reconnecting to the network brings the next retry forward. A small clock marks a previous reading during recovery. The app keeps the conditions and their timestamp for up to two hours.
+Notcha refreshes automatically after your Mac wakes. If Wi-Fi or location is still starting up, it retries after 8 seconds, then after 25 seconds, a minute, two minutes and every five minutes after that. Reconnecting to the network brings the next retry forward. A small clock marks a previous reading during recovery. The app keeps the conditions and their timestamp for up to two hours.
 
 [IslandTools.swift](IslandTools.swift) requests a one-time location fix roughly every 30 minutes and rounds coordinates to the nearest tenth of a degree before requesting the current conditions in Fahrenheit from [Open-Meteo](https://open-meteo.com/). The island does not save your device coordinates. Manual search sends the city or postal code to Open-Meteo and saves the selected place on this Mac. Right-click the temperature and choose **Turn Off Weather** to stop updates and forget the selection.
 
 ## ChatGPT in the island
 
 1. Click the ChatGPT logo in the expanded island and choose **Continue with ChatGPT**. Finish sign-in in your browser and allow ChatGPT plan usage if available on your account. Return to the island and click the logo again if the panel closed.
-2. Press Return or click the arrow to send a question. Replies appear here as they arrive. Use the stop button to cancel a reply. **Back** preserves this chat while NotchIsland runs.
+2. Press Return or click the arrow to send a question. Replies appear here as they arrive. Use the stop button to cancel a reply. **Back** preserves this chat while Notcha runs.
 3. Drag across part of a reply and press **⌘C** to copy the selection. For the entire answer, click **Copy reply**. **Copied** confirms success.
-4. Click the model name beneath the message box or **…** to choose a model inside the island. NotchIsland remembers your choice while that model is available.
+4. Click the model name beneath the message box or **…** to choose a model inside the island. Notcha remembers your choice while that model is available.
 5. Click the pencil for a new chat. Use **…** to manage plan usage or sign out.
 
 [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) uses an eligible ChatGPT plan and its usage limits. You don’t need an API key. This conversation is separate from your existing ChatGPT history. [ChatLogin.swift](ChatLogin.swift) uses browser sign-in, a temporary callback on this Mac and macOS Keychain for the sign-in credentials. To disconnect, choose **Sign Out** before uninstalling.
@@ -180,9 +212,11 @@ NotchIsland refreshes automatically after your Mac wakes. If Wi-Fi or location i
 
 ## Full screen
 
-In full-screen apps, the cover and countdown disappear. New Margin Study answers can still appear briefly. Hover at the very top center to open the island. Move away to hide it again. Timers continue running.
+In full screen, the island stays hidden until you rest the pointer at the very top center of the display for a moment (0.175 seconds). Move away to hide it again. This includes album art, time, timers, alerts, study answers and pinned pages. Music and timers keep running. You can still drag a file onto the notch to open the shelf.
 
-Click the cover to open full-screen lyrics. While music plays, the album colors brighten gently near the edges and a faint wave moves across the center. Pausing the song or turning on Reduce Motion stops the effect. Use the center Play or Pause symbol to control the song, or press **Space**. Click the inward arrows in the top right or press **Escape** to return.
+The island follows its own display. A video in full screen on a different monitor leaves the island available on your desktop.
+
+Click the cover to open full-screen lyrics. The blurred cover and its colors stay still as the song plays. The area behind the lyrics stays darker for readability. Use the center Play or Pause symbol to control the song, or press **Space**. Click the inward arrows in the top right or press **Escape** to return.
 
 ![Full-screen lyrics with a sample track and the inward arrows at the top right](docs/fullscreen.png)
 
@@ -192,25 +226,25 @@ Click the cover to open full-screen lyrics. While music plays, the album colors 
 
 - **Panel and pointer.** [main.swift](main.swift) hosts SwiftUI in a transparent AppKit panel. In the collapsed music view, clicks pass through everywhere except the album cover. Mouse movement and drag tracking tell the panel when to expand. The trigger gets wider while you drag a file.
 - **Now playing.** The app asks Spotify and Apple Music for playback state through AppleScript and uses the YouTube Music web app’s player controls through Accessibility. It prefers a playing track and reads the artwork when the track changes. Allow Automation access for the player if macOS asks. A separate countdown clock follows the track’s end time and updates the collapsed display at second boundaries between player samples.
-- **Music lighting.** During playback, the expanded player and full-screen lyrics share a single local audio connection to the selected player. For YouTube Music, it looks for the Safari web app’s own media process and checks again if that process restarts. If it can’t identify the source, the lighting stays quiet. The detector compares each bass attack with the preceding sound and the strongest recent accents. Light taps barely lift the wave. Strong kicks lift it farther and brighten the rim. Higher frequencies shape the fine ripples, and sustained sound deepens the album colors. The wave clears when you adjust the timer or volume. Reduce Motion turns off audio analysis and keeps the lighting still.
-- **Synced lyrics.** On track changes, NotchIsland reads the lyrics field Music exposes locally. It uses timestamped lyrics directly and displays plain text in a scrollable view when available. If local timing is unavailable, the app sends the artist and title to [LRCLIB](https://lrclib.net/) and compares duration, title, artist, album and word cues. For recordings without word timestamps it estimates the vocal pace from denser lines. Manual corrections save only timing values under a local identifier for the track and lyric version. It uses word timestamps when available and estimates timing for lyrics with only line timestamps. Spotify artwork also loads from the URL supplied by Spotify. Some songs have no matching lyrics. If the usual lookup misses, a broader title search accepts only a strong match. When no synced match is found, matching plain LRCLIB lyrics can be shown without timing.
+- **Music lighting.** During playback, the expanded island uses a local audio connection to the selected player. Full-screen lyrics don’t need audio analysis. For YouTube Music, it looks for the Safari web app’s own media process and checks again if that process restarts. If it can’t identify the source, the lighting stays quiet. The detector compares each bass attack with the preceding sound and the strongest recent accents. Light taps barely lift the wave. Strong kicks lift it farther and brighten the island rim. Higher frequencies shape the fine ripples, and sustained sound deepens the album colors. The wave clears when you adjust the timer or volume. Reduce Motion turns off audio analysis and keeps the lighting still.
+- **Synced lyrics.** On track changes, Notcha reads the lyrics field Music exposes locally. It uses timestamped lyrics directly and displays plain text in a scrollable view when available. If local timing is unavailable, the app sends the artist and title to [LRCLIB](https://lrclib.net/) and compares duration, title, artist, album and word cues. For recordings without word timestamps it estimates the vocal pace from denser lines. Manual corrections save only timing values under a local identifier for the track and lyric version. It uses word timestamps when available and estimates timing for lyrics with only line timestamps. Spotify artwork also loads from the URL supplied by Spotify. Some songs have no matching lyrics. If the usual lookup misses, a broader title search accepts only a strong match. When no synced match is found, matching plain LRCLIB lyrics can be shown without timing.
 - **Timers and audio.** Each countdown has its own deadline. When one finishes, the island shows **Done** and plays the system alert sound. Core Audio controls the selected output device. A Bluetooth battery percentage appears only when macOS supplies a matching reading.
 
 ## Connect Margin Study
 
-The built-in Margin Study runs in the background without a separate menu bar icon. In the NotchIsland capsule, choose **Margin Study → Show Controls…** to open its controls. **Settings…** lets you check permissions, choose an answer provider or **Try sample**. **Start with NotchIsland** controls whether it starts automatically next time.
+The built-in Margin Study runs in the background without a separate menu bar icon. In the Notcha capsule, choose **Margin Study → Show Controls…** to open its controls. **Settings…** lets you check permissions, choose an answer provider or **Try sample**. **Start with Notcha** controls whether it starts automatically next time.
 
 Press **Control–Option–R**, drag around the question and release. You can drag in any direction and keep Control held as you start. Press **Escape** to cancel. If you enabled Shift in Settings, use **Control–Option–Shift–R**. Only the area you select is captured. A click on its own captures nothing.
 
 For a question you’ve already copied, open the study editor and choose **Practice → Explain Copied Question**.
 
-To use the area shortcut, choose **Margin Study → Review Screen Recording Permission…** in the capsule menu. Under **Privacy & Security → Screen & System Audio Recording**, macOS can list **NotchIsland** for the built-in version or **Margin Study** for a standalone copy. Enable the app macOS requests, then choose **Quit & Reopen** if prompted. The capsule menu displays the active shortcut once ready. **Settings… → Try sample** works without screen access.
+To use the area shortcut, choose **Margin Study → Review Screen Recording Permission…** in the capsule menu. Under **Privacy & Security → Screen & System Audio Recording**, macOS can list **Notcha** for the built-in version or **Margin Study** for a standalone copy. Enable the app macOS requests, then choose **Quit & Reopen** if prompted. The capsule menu displays the active shortcut once ready. **Settings… → Try sample** works without screen access.
 
-With **Show Answer Previews** enabled, new answers appear below the notch, even over a regular full-screen app. The preview adjusts to the answer’s length. With the island open, the answer appears beneath the controls. The clock disappears while you read. Click the answer to open a larger view and scroll through longer explanations.
+With **Show Answer Previews** enabled, new answers appear below the notch on the desktop. In full screen, hover over the notch to see the answer. The preview adjusts to the answer’s length. With the island open, the answer appears beneath the controls. The clock disappears while you read. Click the answer to open a larger view and scroll through longer explanations.
 
-**Automatic** gives you 10–15 seconds depending on length. **Quick** gives you 10 seconds and **Extended** gives you 15. Hover to pause the countdown or use **×** to dismiss. If you're using another island page, full-screen lyrics or a file drop, the answer waits for the home view.
+**Automatic** gives you 10–15 seconds depending on length. **Quick** gives you 10 seconds and **Extended** gives you 15. Hover to pause the countdown or use **×** to dismiss. If the island is hidden in full screen, another page is open or you’re dropping a file, the preview waits until the home view is visible.
 
-Click the **book** to read the latest answer again. When idle, the weekday, date and time appear to the left of Play. The book icon sits on the right and fills with color when an answer is ready. During playback, the book sits beside Clipboard History at the top left. Battery alerts still appear briefly when needed. The next answer replaces it. If a capture fails, the notice explains the issue. Click it or reopen the book for details.
+Click the **book** to read the latest answer again. When idle, the weekday, date and time appear to the left of Play. The book icon sits on the right and fills with color when an answer is ready. During playback, the book sits beside Clipboard History at the top left. Battery alerts still appear briefly when needed. The next successful answer replaces it. Canceling a selection keeps the previous answer. Click a failure notice for details or open the book to reread the last answer.
 
 For an area selection in Chrome, keep the question in front and select inside one window. Margin Study requests only the rectangle in the selected window. The shade closes on release, including when a trackpad release event arrives late. The app briefly retries an empty capture or a window that is still settling. These retries stay inside the original selection and happen before requesting an answer. An overlapping window, a moved window, lost permission and blocked sharing give separate messages. A change of application cancels the capture.
 
@@ -220,19 +254,27 @@ For an area selection in Chrome, keep the question in front and select inside on
 
 <img src="docs/answer.png" width="535" alt="Latest answer with the original explanation, copy and close controls">
 
-[StudyReader.swift](StudyReader.swift) uses a verified local connection for answer updates. With previews on, NotchIsland keeps only the current result and explanation in memory. The connection carries no screen images or account credentials. Clearing the result in Margin Study clears the island too. The island clears its copy at sleep, session changes and disconnect. Reconnecting can restore the current result from Margin Study without replaying its popup. Study features pause in supported restricted exam browsers.
+[StudyReader.swift](StudyReader.swift) uses a verified local connection for answer updates. With previews on, Notcha keeps only the current result and explanation in memory. The connection carries no screen images or account credentials. Clearing the result in Margin Study clears the island too. The island clears its copy at sleep, session changes and disconnect. The helper releases captured image data after processing and clears questions and answers on lock, sleep or a user switch by default. In **Margin Study → Settings → Privacy**, turn off automatic clearing only if you want to keep the result in memory across those events. Explicitly clearing the session or signing out removes it. Study features pause in supported restricted exam browsers.
 
 Margin Study uses the answer provider you choose. A cloud provider can receive the question and selected area when you request help. The built-in examples and basic arithmetic work offline.
 
+### Reading chat replies
+
+**Stop** keeps the partial answer under **Interrupted**. You can copy it or choose **Retry** without losing a newer draft. Scroll up to pause automatic scrolling, then click **Latest** to catch up. Chat closes on sleep, lock or user switching. The draft stays in memory. The session retains up to 32 exchanges or 384 KiB of text, whichever fills first. Only the last four completed exchanges are used for follow-ups. **New Chat** and sign-out clear chat history.
+
 ## Update or uninstall
 
+Setup shows both versions. Opening an older installer requires a separate downgrade confirmation. A damaged app or missing login item can offer **Back Up and Repair**. The backup is in `~/Library/Application Support/NotchIsland/Repairs`. If Setup reports an unrecognized file, use **Show Applications**, back up that file and move it aside. The installer leaves it unchanged.
+
+Keep a display connected while updating. Setup checks the visible island and both local services. If they don’t respond, it restores the previous installation. A restart still clears temporary session data.
+
 - **Update** by downloading the latest Setup and selecting **Update and Restart**. Restarting clears timers, temporary shelf entries, chat and the built-in clipboard list.
-- **Quit NotchIsland** in the capsule menu stops this session and its built-in tools. Reopen the app in Applications or wait until your next login.
+- **Quit Notcha** in the capsule menu stops this session and its built-in tools. Reopen the app in Applications or wait until your next login.
 - **Uninstall** by opening Setup again, choosing **Uninstall…** and confirming. This removes the app, its built-in tools, compatibility link and login item. Preferences, original files, saved sign-ins and separate installations stay on the Mac.
 
 ## Build from source
 
-Developers can build the app and its three helpers with Xcode and the macOS 26 SDK or later. The helper sources are in [Suite](Suite). Both build paths sign the helpers inside `NotchIsland.app/Contents/Helpers` before signing the outer app.
+Developers can build the app and its three helpers with Xcode and the macOS 26 SDK or later. The helper sources are in [Suite](Suite). Both build paths sign the helpers inside `Notcha.app/Contents/Helpers` before signing the outer app.
 
 ```sh
 git clone https://github.com/William168899/NotchIsland.git
@@ -244,27 +286,37 @@ Both installation methods install `~/Applications/NotchIsland.app` so macOS can 
 
 For an optional check with the Safari YT Music app open, run `bash Tests/run.sh --beat-route`. It checks which audio processes the island would use without starting audio capture.
 
-To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover AirPods readings, clipboard filtering, screenshot detection and Control–V dispatch, preview timing, light and heavy beat responses, scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/`.
+To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover AirPods readings, clipboard filtering, screenshot detection and Control–V dispatch, preview timing, light and heavy beat responses, scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/local/2.0.2/`. Check both bundle versions with the packaging tests before sharing a build.
 
-For an Apple-verified download, see [Signing and notarizing the Mac installer](packaging/NOTARIZATION.md). The default installer build and GitHub tag workflow use ad-hoc signatures.
+For an Apple-verified download, see [Signing and notarizing the Mac installer](packaging/NOTARIZATION.md). The default installer uses ad hoc signing. The tag workflow tests the build locally. Publishing a notarized draft is a separate step.
 
 ### Keeping permissions across local rebuilds
 
-When you frequently rebuild from source on your own Mac, you can opt into a consistent local signing identity. Run `bash packaging/local-signing.sh --create` once before building. This creates a code-signing certificate called **NotchIsland Local Development** with a non-exportable private key in your login Keychain. The script leaves trust settings unchanged. The key stays on your Mac.
+When you frequently rebuild from source on your own Mac, you can opt into a consistent local signing identity. Run `bash packaging/local-signing.sh --create` once before building. This creates a code-signing certificate called **Notcha Local Development** with a non-exportable private key in your login Keychain. The script leaves trust settings unchanged. The key stays on your Mac.
 
-Subsequent `bash install.sh` source builds use that identity for the player and its three helpers. For a personal installer, run `bash packaging/build.sh 2.0.0 --personal` and `bash packaging/test.sh Release/personal`. Keep the resulting `Release/personal/` archive for your Mac. Prebuilt installers preserve their original signatures. Switching signing identities can require fresh approvals in Privacy & Security. See [how macOS identifies an app across updates](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
+Subsequent `bash install.sh` source builds use that identity for the player and its three helpers. For a personal installer, run `bash packaging/build.sh 2.0.2 --personal` and `bash packaging/test.sh Release/personal/2.0.2`. Keep the resulting `Release/personal/` archive for your Mac. Prebuilt installers preserve their original signatures. Switching signing identities can require fresh approvals in Privacy & Security. See [how macOS identifies an app across updates](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
 
 ### Running the tests
+
+See [the 2.0.2 fixes and test results](docs/NotchIsland-2.0.2-fixes.md) and [the release checklist](docs/Release-testing.md) for coverage and the clean Mac checks.
 
 To check compilation and run the feature tests without installing or changing login items, run these commands from the repository folder.
 
 ```sh
-swiftc -typecheck main.swift StudyReader.swift IslandTools.swift IslandCamera.swift IslandChat.swift ChatLogin.swift IslandActivities.swift ActivitySources.swift LiveActivityView.swift Companions.swift IslandClipboard.swift AirPods.swift YouTubeMusic.swift IslandStartup.swift FeatureSetup.swift
+bash packaging/check-swift.sh
 bash Tests/run.sh
+# Run the logged-in desktop checks together
+bash Tests/desktop.sh --required
+# Optional performance comparison with generated covers and paused readings
+bash Tests/run.sh --player-performance
+# Test full-screen hover, pinned pages and hidden previews separately
+bash Tests/run.sh --fullscreen-window
 # Optional menu bar switch and relaunch test
 bash Tests/run.sh --menu-bar
 # Check all three setup pages with sample data and no real permission requests
 bash Tests/run.sh --guide-window
+# Selection gestures, OCR and local arithmetic on test-owned views
+bash Tests/run.sh --study-view
 # Optional macOS capture tests using only the test program's generated windows
 bash Tests/run.sh --study-window
 # Optional timeline test using a local web page and synthetic clicks
@@ -275,7 +327,17 @@ bash Tests/run.sh --loopback
 
 ## Troubleshooting
 
-- **Panel seems missing?** With no player open the idle target is narrow. Move to the very top center. Check the login job with `launchctl print "gui/$(id -u)/com.local.notchisland"`.
-- **No music or lyrics?** Start playback in a supported app. Check Automation for Apple Music and Spotify, or Accessibility for the YouTube Music web app. Lyrics also need a network connection and a timed match.
-- **Testing Chrome capture?** Open [the sample page](Tests/StudySample.html) locally in Chrome and use **Control + Option + R** to select just the equation. The expected result is **24**. Click the book to read the explanation or see the specific reason a selection failed.
-- **No study preview?** Launch NotchIsland from your home Applications folder. Check **Margin Study** in the capsule menu for area selection and permission status. Return to the home controls and check **Show Answer Previews**. Use the book to check the current answer. For a failed request, open **Margin Study → Show Controls…**.
+| What you see | What to try |
+| --- | --- |
+| **The island won’t open** | Move to the top edge, centered over the notch, and hold still. In Finder press **⇧⌘G** and enter `~/Applications/NotchIsland.app` to reopen the installed copy. Check **System Settings → General → Login Items & Extensions** if the background service is disabled. |
+| **History says Offline** | Save any old clipboard list you need. Quit any separate Clipboard History app, then choose **Clipboard → History → Reconnect**. If you see **Enable**, click it. |
+| **History opens but stays empty** | Select **All**, clear the search and resume recording if paused. Copy a new word after enabling the tool and allow pasting if asked. Wait a second between copies. Sensitive items marked by their source app and entries over 8 MiB are skipped. |
+| **A screenshot pastes but isn’t in Images** | SnapPaste worked. Check that History is enabled. An image over 8 MiB can still be pasted directly. Look for the size notice, or try a smaller crop. |
+| **A screenshot doesn’t paste** | Check **⇧⌘5 → Options → Save to**. Choose a folder, then open **Clipboard → SnapPaste → Setup**. Resume if paused and approve the same folder if requested. Try a new small capture, wait for the file to save and use **⌘V** in Notes before copying anything else. |
+| **Command–V works but Control–V doesn’t** | Check **Setup → Controls → Control-V** and [SnapPaste’s optional permission](#snappaste). In **Screenshots Only** mode, the shortcut is active only while the screenshot is still the current clipboard item. |
+| **Both tools stay offline** | Save temporary work, choose **Quit Notcha** from the capsule, then reopen the installed app. If needed, use the latest **Notcha Setup → Update and Restart**. Avoid opening a helper directly. |
+| **No study answer** | Check **Margin Study → Show Controls…** and **Study answers → Check setup**. Confirm **Show Answer Previews** is on. Select a visible, uncovered question. The book shows the latest result or a reason the request failed. |
+| **Weather stays on Waiting after wake** | Check Location Services. Right-click the badge, select **Weather Settings…** and try a city. To retry automatic location, choose **Use Open-Meteo at My Location**. |
+| **No music or lyrics** | Start playback in a supported app and review **Set Up Features… → Music**. Online timed lyrics require a matching recording. You can also load an LRC file for the current song. |
+
+To check area selection in Chrome, open [the sample page](Tests/StudySample.html) locally. Press **⌃⌥R** and select only the equation. The expected answer is **24**.

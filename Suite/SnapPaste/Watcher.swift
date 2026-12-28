@@ -3,10 +3,14 @@ import Darwin
 
 /// The UI owns one watcher per save directory. Directory I/O, retry state,
 /// and decoding live off the main thread. Events are delivered in order.
-final class ScreenshotWatcher {
+// All scheduling state is isolated to work. The decoder receives value snapshots.
+// The callback is installed, consumed and cleared exclusively on the main actor.
+final class ScreenshotWatcher: @unchecked Sendable {
     enum Event {
         case watching
         case unavailable(Int32)
+        case discovered(Capture)
+        case expired(CaptureID)
         case began(Capture)
         case finished(Capture, ImagePayload?)
     }
@@ -15,17 +19,19 @@ final class ScreenshotWatcher {
     private let since: Int64
     private let work = DispatchQueue(label: "local.snappaste.watch", qos: .userInitiated)
     private let decoder = DispatchQueue(label: "local.snappaste.decode", qos: .userInitiated)
-    private var notify: ((Event) -> Void)?       // main thread only
+    @MainActor private var notify: (@MainActor (Event) -> Void)?
     private var source: DispatchSourceFileSystemObject?
     private var watchID = 0
     private var stopped = false
     private var known = Set<CaptureID>()
+    private var pending: [CaptureID: Capture] = [:]
+    private var decoding = false
     private var latest: Capture?
     private var lastFailure: Int32?
     private var lastModification: timespec?
     private static let delays = [0.035, 0.080, 0.16, 0.32, 0.65, 1.3, 2.6]
 
-    init(directory: URL, since: Date = Date(), notify: @escaping (Event) -> Void) {
+    @MainActor init(directory: URL, since: Date = Date(), notify: @escaping @MainActor (Event) -> Void) {
         self.directory = directory
         self.since = Int64(since.timeIntervalSince1970 * 1_000_000_000)
         self.notify = notify
@@ -33,7 +39,7 @@ final class ScreenshotWatcher {
 
     func start() { work.async { self.attach() } }
 
-    func stop() {
+    @MainActor func stop() {
         notify = nil
         work.async {
             self.stopped = true
@@ -119,25 +125,54 @@ final class ScreenshotWatcher {
         for url in files {
             guard let shot = Capture(url: url) else { continue }
             present.insert(shot.id)
-            if !known.contains(shot.id), shot.id.created >= limit { added.append(shot) }
+            if let previous = pending[shot.id], previous.url != shot.url {
+                // Follow an in-flight save by file identity, keeping its original clipboard checkpoint.
+                pending[shot.id] = shot
+                if decoding && latest?.id == shot.id {
+                    latest = shot
+                    decode(shot)
+                } else { added.append(shot) }
+            } else if !known.contains(shot.id), shot.id.created >= limit,
+                      latest.map({ shot.id > $0.id }) ?? true {
+                pending[shot.id] = shot
+                emit(.discovered(shot))
+                added.append(shot)
+            }
+        }
+        for id in pending.keys.filter({ !present.contains($0) }) {
+            pending[id] = nil
+            emit(.expired(id))
         }
         known = present
         for item in added.sorted(by: { $0.id > $1.id }) { inspect(item) }
     }
 
     private func inspect(_ shot: Capture, attempt: Int = 0) {
-        guard !stopped, known.contains(shot.id), Capture(url: shot.url) == shot,
-              latest == nil || shot.id > latest!.id else { return }
+        guard !stopped, pending[shot.id] == shot else { return }
+        guard latest.map({ shot.id > $0.id }) ?? true else {
+            pending[shot.id] = nil
+            emit(.expired(shot.id))
+            return
+        }
+        guard Capture(url: shot.url) == shot else { scan(); return }
         // macOS can add the metadata a few milliseconds after file creation.
         guard shot.isScreenshot else {
             if attempt < Self.delays.count {
                 work.asyncAfter(deadline: .now() + Self.delays[attempt]) { [weak self] in
                     self?.inspect(shot, attempt: attempt + 1)
                 }
+            } else {
+                pending[shot.id] = nil
+                emit(.expired(shot.id))
             }
             return
         }
+        if let old = latest, decoding {
+            pending[old.id] = nil
+            emit(.expired(old.id))
+        }
         latest = shot
+        decoding = true
         emit(.began(shot))
         decode(shot)
     }
@@ -149,11 +184,17 @@ final class ScreenshotWatcher {
             guard let self else { return }
             self.work.async { [self] in
                 guard !self.stopped, self.latest == shot else { return }
+                if Capture(url: shot.url) != shot {
+                    self.scan()
+                    guard self.latest == shot else { return }
+                }
                 if payload == nil, attempt < Self.delays.count, Capture(url: shot.url) == shot {
                     self.work.asyncAfter(deadline: .now() + Self.delays[attempt]) { [weak self] in
                         self?.decode(shot, attempt: attempt + 1)
                     }
                 } else {
+                    self.decoding = false
+                    self.pending[shot.id] = nil
                     self.emit(.finished(shot, payload))
                 }
             }

@@ -6,7 +6,7 @@ import Security
 // OpenAI's native public-client flow. No API key, developer account or relay server.
 // https://developers.openai.com/siwc/token-sharing-open-source/sign-in
 enum ChatIssue: Error {
-    case unavailable, invalidLogin, noPlan, expired, disconnected, keychain, limit, badResponse, noModels, busy
+    case unavailable, invalidLogin, noPlan, expired, disconnected, keychain, limit, badResponse, noModels, busy, tooLong
     var message: String {
         switch self {
         case .unavailable: return "Couldn’t start sign-in. Try again."
@@ -18,6 +18,7 @@ enum ChatIssue: Error {
         case .limit: return "Usage limit reached. Check your ChatGPT usage."
         case .badResponse: return "ChatGPT couldn’t finish this reply. Try again."
         case .noModels: return "No supported models available for this account."
+        case .tooLong: return "This message is too long. Try a shorter question or reply."
         case .busy: return "ChatGPT is busy. Try again in a moment."
         }
     }
@@ -187,7 +188,7 @@ final class LoginListener {
         listener = try NWListener(using: parameters)
     }
 
-    func authorize(openBrowser: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) async throws -> LoginAttempt.Return {
+    func authorize(openBrowser: @escaping @MainActor @Sendable (URL) -> Bool = { NSWorkspace.shared.open($0) }) async throws -> LoginAttempt.Return {
         listener.stateUpdateHandler = { [weak self] state in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -250,8 +251,8 @@ final class LoginListener {
                 let result = Result { try self.attempt.parse(request, port: port) }
                 let accepted: Bool
                 switch result { case .success(.some): accepted = true; default: accepted = false }
-                let text = accepted ? "Return to NotchIsland to finish signing in. You can close this tab." :
-                    "No sign-in completed. Return to NotchIsland."
+                let text = accepted ? "Return to Notcha to finish signing in. You can close this tab." :
+                    "No sign-in completed. Return to Notcha."
                 let header = "HTTP/1.1 \(accepted ? "200 OK" : "400 Bad Request")\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
                 self.sockets.removeValue(forKey: key)
                 socket.send(content: Data((header + text).utf8), completion: .contentProcessed { _ in socket.cancel() })
@@ -268,7 +269,7 @@ final class LoginListener {
 enum ChatLogin {
     static let issuer = "https://auth.openai.com"
     static let settings = URL(string: "https://chatgpt.com/settings/usage")!
-    private static let defaults = MusicPlayer.preferences
+    private static var defaults: UserDefaults { MusicPlayer.preferences }
     static var client: String? { defaults.string(forKey: "chat.client") }
 
     static func form(_ values: [String: String]) -> String {

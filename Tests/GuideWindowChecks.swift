@@ -7,8 +7,10 @@ import SwiftUI
     _ = NSApplication.shared
     NSApp.setActivationPolicy(.accessory)
     precondition(Bundle.main.bundleIdentifier != "com.local.notchisland")
+    NSApp.applicationIconImage = NSImage(contentsOfFile: "Notcha-Titanium.png")!
     var tools = ToolSetupStatus()
     tools.update(.snapPaste, response: Data("ready|permission".utf8))
+    tools.update(.study, response: Data(StudyAnswerStatus.unavailable.rawValue.utf8))
     let first = tools.rows(online: [.study, .snapPaste], study: .screenPermission, guidance: "Screen Recording")
     let music = GuideRow.musicRows(players: [.music: .closed, .spotify: .denied], requesting: nil,
                                    youtubeInstalled: true, hasAccess: false, canSeek: false,

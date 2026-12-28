@@ -1,6 +1,6 @@
 import AppKit
 
-// Render the capsule and equalizer at each native icon resolution.
+let logo = NSImage(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Notcha-Titanium.png"))!
 func iconPNG(_ pixels: Int) -> Data {
     let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -8,24 +8,8 @@ func iconPNG(_ pixels: Int) -> Data {
     NSGraphicsContext.saveGraphicsState()
     let context = NSGraphicsContext(bitmapImageRep: image)!
     NSGraphicsContext.current = context
-    let scale = CGFloat(pixels) / 1024
-    context.cgContext.scaleBy(x: scale, y: scale)
-    let tile = NSBezierPath(roundedRect: NSRect(x: 100, y: 100, width: 824, height: 824),
-                            xRadius: 192, yRadius: 192)
-    let ocean = NSColor(srgbRed: 0.08, green: 0.86, blue: 0.92, alpha: 1)
-    let iris = NSColor(srgbRed: 0.37, green: 0.24, blue: 0.91, alpha: 1)
-    NSGradient(colors: [iris, .systemBlue, ocean])!.draw(in: tile, angle: 55)
-    NSColor.white.withAlphaComponent(0.45).setStroke()
-    tile.lineWidth = 5
-    tile.stroke()
-    let pill = NSBezierPath(roundedRect: NSRect(x: 183, y: 338, width: 658, height: 348),
-                            xRadius: 174, yRadius: 174)
-    NSGradient(colors: [.black, NSColor(white: 0.14, alpha: 1)])!.draw(in: pill, angle: 90)
-    for (i, height) in [72, 144, 224, 114, 168, 74].enumerated() {
-        let bar = NSBezierPath(roundedRect: NSRect(x: 329 + 66*i, y: 512 - height/2, width: 36, height: height),
-                               xRadius: 18, yRadius: 18)
-        NSGradient(colors: [ocean, .white])!.draw(in: bar, angle: 90)
-    }
+    context.imageInterpolation = .high
+    logo.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels))
     NSGraphicsContext.restoreGraphicsState()
     return image.representation(using: .png, properties: [:])!
 }

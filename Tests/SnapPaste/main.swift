@@ -84,7 +84,7 @@ func hotkeyTest() throws {
     print("PASS  Control-V registered and released, Carbon dispatch, repeat suppression, Command-V key pair, three modes")
 }
 
-func runTests() throws {
+@MainActor func runTests() throws {
     let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("SnapPaste-Tests-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -134,6 +134,8 @@ func runTests() throws {
         switch event {
         case .watching: isWatching = true
         case .unavailable(let code): errors.append(code)
+        case .discovered(let shot): session.discovered(shot)
+        case .expired(let id): session.expire(id)
         case .began(let shot): session.begin(shot); began.append(shot)
         case .finished(let shot, let data):
             outcomes.append(session.finish(shot, data))
@@ -212,6 +214,30 @@ func runTests() throws {
     try expect(session.finish(synthetic, ImagePayload.decode(sample)) == .superseded, "Cancel pending work")
     print("PASS  Delayed metadata and partial writes retried, no duplicates, newer copies and cancellation respected")
 
+    let pending = folder.appendingPathComponent("Awaiting metadata.png")
+    try sample.write(to: pending)
+    let pendingID = Capture(url: pending)!.id
+    spin(0.14)
+    board.clearContents()
+    board.setString("after capture", forType: .string)
+    try mark(pending)
+    try waitFor("late marker") { received.last?.id == pendingID }
+    try expect(outcomes.last == .superseded && board.string(forType: .string) == "after capture",
+               "A delayed marker cannot replace a newer copy")
+    let before = folder.appendingPathComponent("In flight.png")
+    let after = folder.appendingPathComponent("Saved.png")
+    try sample.write(to: before)
+    spin(0.12)
+    try FileManager.default.moveItem(at: before, to: after)
+    try mark(after)
+    try waitFor("renamed pending image") { received.last?.url.lastPathComponent == after.lastPathComponent }
+    try expect(outcomes.last == .copied, "Follow the renamed screenshot")
+    let pdf = NSMutableData()
+    var rect = CGRect(x: 0, y: 0, width: 120, height: 90)
+    let pdfContext = CGContext(consumer: CGDataConsumer(data: pdf)!, mediaBox: &rect, nil)!
+    pdfContext.beginPDFPage(nil); pdfContext.fill(rect); pdfContext.endPDFPage(); pdfContext.closePDF()
+    try expect(ImagePayload.decode(pdf as Data)?.width == 120, "Rasterize a single-page PDF")
+    print("PASS  Newer text before a late marker, in-flight rename and PDF rasterization")
     let burst = try fixture(212, 100)
     for i in 0..<5 {
         let quick = folder.appendingPathComponent("burst\(i).PNG")
@@ -252,7 +278,7 @@ func runTests() throws {
 
 _ = NSApplication.shared
 do {
-    try runTests()
+    try MainActor.assumeIsolated { try runTests() }
     print("PASS  All SnapPaste tests passed. General clipboard untouched.")
 } catch {
     fputs("FAIL  \(error)\n", stderr)

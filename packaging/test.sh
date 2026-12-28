@@ -2,7 +2,8 @@
 # Exercise the packaged installer in an isolated home. No real jobs are loaded.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-release="${1:-Release}"
+version=$(plutil -extract CFBundleShortVersionString raw -o - packaging/Player.plist)
+release="${1:-Release/local/$version}"
 if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarized ]]; then
     echo "Usage: bash packaging/test.sh [release-directory] [--notarized]" >&2
     exit 2
@@ -21,6 +22,9 @@ verify_distribution() {
 }
 bash Tests/run.sh
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchTest.XXXXXXXX")"
+# AppKit needs the resolved path when launching a nested helper directly
+# from a temporary test folder. On macOS /var can point to /private/var.
+work="$(cd "$work" && pwd -P)"
 trap 'rm -rf -- "$work"' EXIT
 export HOME="$work/Space & Test"
 export PATH="$work:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -33,25 +37,44 @@ if [[ "$1" == print ]]; then
     if [[ -e "$HOME/crash" ]]; then rm "$HOME/crash"; exit 1; fi
     if [[ -e "$HOME/slow" ]]; then rm "$HOME/slow"; echo 'state = starting'; exit 0; fi
     if [[ -e "$HOME/changed" ]]; then rm "$HOME/changed"; echo 'pid = 1233'; exit 0; fi
+    if [[ -e "$HOME/wrong-job" ]]; then
+        echo "program = $HOME/Applications/NotchIsland.app/Contents/MacOS/NotchIsland-Other"
+    else
+        echo "   program = $HOME/Applications/NotchIsland.app/Contents/MacOS/NotchIsland"
+    fi
     echo "pid = 1234"
     exit 0
 fi
+if [[ "$1" == bootout && "$2" == "gui/$(id -u)/com.local.notchisland" ]]; then rm -f "$HOME/active"; exit 0; fi
 [[ "$2" == "gui/$(id -u)" && "$3" == "$HOME/Library/LaunchAgents/com.local.notchisland.plist" ]] || exit 2
 case "$1" in
     bootstrap)
         if [[ -f "$HOME/fail-next" ]]; then rm "$HOME/fail-next"; exit 1; fi
         [[ -x "$HOME/Applications/NotchIsland" ]]
-        touch "$HOME/active" ;;
+        touch "$HOME/active"
+        if token=$(plutil -extract EnvironmentVariables.NOTCHISLAND_READY_ID raw -o - "$3" 2>/dev/null); then
+            [[ "$token" =~ ^[A-F0-9-]{36}$ ]]
+            if [[ -f "$HOME/no-reply" ]]; then rm "$HOME/no-reply"
+            else echo 1234 > "$HOME/Applications/.notchisland.$token/ready"; fi
+        fi ;;
     bootout) rm -f "$HOME/active" ;;
     *) exit 3 ;;
 esac
 MOCK
-chmod +x "$work/launchctl"
+# A test install never inspects or stops processes in the live session.
+printf '#!/bin/bash\nexit 0\n' > "$work/ps"
+chmod +x "$work/launchctl" "$work/ps"
+[[ "$(command -v ps)" == "$work/ps" ]]
 [[ "$(command -v launchctl)" == "$work/launchctl" ]]
-(cd "$release" && shasum -a 256 -c NotchIsland-Setup.zip.sha256)
-ditto -x -k "$release/NotchIsland-Setup.zip" "$work"
-app="$work/NotchIsland Setup.app"
-codesign --verify --deep --strict "$app"
+(cd "$release" && shasum -a 256 -c Notcha-Setup.zip.sha256)
+ditto -x -k "$release/Notcha-Setup.zip" "$work"
+app="$work/Notcha Setup.app"
+codesign --verify --all-architectures --deep --strict "$app"
+expected="$version"
+if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then expected="$GITHUB_REF_NAME"; fi
+bash packaging/check-version.sh "$app" "$expected"
+if bash packaging/check-version.sh "$app" "v$version.1" 2>/dev/null; then exit 1; fi
+if bash packaging/check-version.sh "$app" "v${version}0" 2>/dev/null; then exit 1; fi
 contents="$app/Contents"
 script="$contents/Resources/install.sh"
 payload="$contents/Helpers/NotchIsland.app"
@@ -93,10 +116,17 @@ for name in "${companions[@]}"; do
 done
 echo "PASS all three embedded tools have no status bar dependency on either architecture."
 "$payload/Contents/Helpers/Clipboard History.app/Contents/MacOS/ClipboardHistory" --self-test
-mkdir -p "$HOME/Applications"
+mkdir -p "$HOME/Applications" "$HOME/Library/Caches"
+lock="$HOME/Library/Caches/com.local.notchisland.setup.lock"
+/usr/bin/shlock -f "$lock" -p "$$"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+grep -q 'already running' "$work/expected"
+[[ -e "$lock" && ! -e "$installed" && ! -e "$job" ]]
+rm "$lock"
+echo "PASS simultaneous Setup refused before any changes."
 touch "$HOME/fail-next"
 if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
-[[ ! -e "$HOME/fail-next" && ! -e "$installed" ]]
+[[ ! -e "$HOME/fail-next" && ! -e "$installed" && ! -e "$HOME/Library/Caches/com.local.notchisland.setup.lock" ]]
 for name in "${companions[@]}"; do [[ ! -e "$HOME/Applications/$name.app" ]]; done
 # A damaged or incomplete embedded tool must never displace a working install.
 ditto "$payload" "$work/Incomplete.app"
@@ -146,6 +176,64 @@ if plutil -extract EnvironmentVariables.NOTCHISLAND_SETUP_ID raw -o - "$job" >/d
     exit 1
 fi
 echo "PASS first install opens the guide, upgrades preserve preferences."
+(
+    APP="$installed"
+    BIN="$bin"
+    source "$contents/Resources/processes.sh"
+    temp="$work/AppTranslocation/$(uuidgen)/d"
+    mkdir -p "$temp"
+    ditto "$payload" "$temp/NotchIsland.app"
+    island_process_path "$temp/NotchIsland.app/Contents/MacOS/NotchIsland"
+    for name in "${companions[@]}"; do
+        source_app="$payload/Contents/Helpers/$name.app"
+        exe="$(plutil -extract CFBundleExecutable raw -o - "$source_app/Contents/Info.plist")"
+        relative="$name.app/Contents/MacOS/$exe"
+        ditto "$source_app" "$temp/$name.app"
+        island_process_path "$temp/$relative"
+        island_process_path "$temp/NotchIsland.app/Contents/Helpers/$relative"
+        island_process_path "$APP/Contents/Helpers/$relative"
+        if island_process_path "$HOME/Applications/$relative"; then exit 1; fi
+        printf 'changed' >> "$temp/$relative"
+        if island_process_path "$temp/$relative"; then exit 1; fi
+    done
+)
+echo "PASS both macOS temporary paths for every helper, mismatches and standalone exclusions."
+# A failed upgrade must leave the prior bundle, job and link together.
+touch "$HOME/no-reply"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+grep -q 'did not become ready' "$work/expected"
+[[ -e "$HOME/active" && -L "$legacy" && -x "$bin" && ! -e "$HOME/Library/Caches/com.local.notchisland.setup.lock" ]]
+cmp "$player" "$bin"
+echo "PASS a stable PID without confirmation rolls back."
+plutil -replace CFBundleShortVersionString -string 99.0.10 "$installed/Contents/Info.plist"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+grep -q 'is newer' "$work/expected"
+[[ "$(plutil -extract CFBundleShortVersionString raw -o - "$installed/Contents/Info.plist")" == 99.0.10 ]]
+NOTCHISLAND_DOWNGRADE_FROM=99.0.10 bash "$script" --prebuilt "$payload"
+check_standalone
+echo "PASS downgrade refused until explicitly confirmed for the installed version."
+mv "$job" "$work/lost.plist"
+touch "$HOME/wrong-job"
+if NOTCHISLAND_REPAIR=1 bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+grep -q 'Quit the current Notcha session' "$work/expected"
+[[ -e "$HOME/active" && ! -e "$job" && -x "$bin" ]]
+rm "$HOME/wrong-job"
+echo "PASS orphan recovery refuses a different job with a similar program path."
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+grep -q 'needs repair' "$work/expected"
+NOTCHISLAND_REPAIR=1 bash "$script" --prebuilt "$payload"
+[[ -f "$job" && -x "$bin" && -e "$HOME/active" ]]
+mv "$bin" "$work/lost-executable"
+touch "$HOME/fail-next"
+if NOTCHISLAND_REPAIR=1 bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+[[ ! -e "$bin" && -f "$job" && -L "$legacy" ]]
+NOTCHISLAND_REPAIR=1 bash "$script" --prebuilt "$payload"
+cmp "$player" "$bin"
+backups=("$HOME/Library/Application Support/NotchIsland/Repairs/"*.zip)
+[[ "${#backups[@]}" -eq 4 ]]
+for backup in "${backups[@]}"; do unzip -tqq "$backup"; done
+check_standalone
+echo "PASS lost job and missing executable repairs, backups and failed repair rollback."
 touch "$HOME/slow" "$HOME/changed"
 NOTCHISLAND_REVIEW_AFTER_UPDATE=1 bash "$script" --prebuilt "$payload"
 [[ ! -e "$HOME/slow" && ! -e "$HOME/changed" ]]
@@ -188,10 +276,28 @@ codesign --verify --deep --strict "$installed"
 bash "$script" remove
 [[ ! -e "$installed" && ! -L "$legacy" && ! -e "$job" ]]
 
+if [[ "${NOTCHISLAND_TEST_SOURCE:-0}" == 1 ]]; then
+    # Run the exact source installer in this temporary home. There is no
+    # login keychain in it and both service commands must still be mocks.
+    [[ "$HOME" == "$work/Space & Test" && ! -e "$HOME/Library/Keychains/login.keychain-db" ]]
+    [[ "$(command -v ps)" == "$work/ps" && "$(command -v launchctl)" == "$work/launchctl" ]]
+    bash install.sh
+    codesign --verify --strict --deep "$installed"
+    [[ -L "$legacy" && -x "$bin" && -f "$job" && -e "$HOME/active" ]]
+    [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$installed/Contents/Info.plist")" == "$version" ]]
+    for name in "${companions[@]}"; do
+        codesign --verify --strict --deep "$installed/Contents/Helpers/$name.app"
+    done
+    bash install.sh remove
+    [[ ! -e "$installed" && ! -L "$legacy" && ! -e "$job" && ! -e "$HOME/active" ]]
+    check_standalone
+    echo "PASS source installation and removal with the same manifest and three helpers."
+fi
 echo 'user file' > "$legacy"
 if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
 [[ "$(cat "$legacy")" == 'user file' ]]
 mv "$legacy" "$installed"
 if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+if NOTCHISLAND_REPAIR=1 bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
 [[ "$(cat "$installed")" == 'user file' ]]
 echo "Passed setup, migration, update, failed-start recovery, removal and collision checks."

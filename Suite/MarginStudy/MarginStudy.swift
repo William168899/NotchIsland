@@ -45,6 +45,12 @@ final class MarginStudyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Recheck when leaving Settings, even if the helper never gets focus.
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(settingsClosed(_:)),
             name: NSWorkspace.didDeactivateApplicationNotification, object: nil)
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screenHidden), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenHidden),
+            name: .init("com.apple.screenIsLocked"), object: nil)
+        practice.plan.onSignOut = { [weak self] in self?.resetSession() }
         menuBar.configure(session: session, practice: practice,
                           openStudyWindow: { [weak self] in self?.openStudyWindow() },
                           openSettings: { [weak self] in self?.openSettings() })
@@ -86,6 +92,19 @@ final class MarginStudyApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openStudyWindow()
         return false
+    }
+
+    private func resetSession() {
+        practice.clear()
+        session.clear()
+    }
+
+    @objc private func screenHidden() {
+        practice.screenHidden()
+        if practice.clearOnLock { session.clear() } else { session.cancel() }
+        studyWindow?.orderOut(nil)
+        settingsWindow?.orderOut(nil)
+        menuBar.conceal()
     }
 
     @objc private func settingsClosed(_ notification: Notification) {
@@ -291,8 +310,9 @@ private final class StudyMenuBar: NSObject, ObservableObject, NSPopoverDelegate 
                 guard StudyLink.allowed, let practice = self.practice else { return Data() }
                 DispatchQueue.main.async { practice.requestPermission() }
             case "setupStatus":
-                self.practice?.refreshPermission()
-                return Data(self.readiness.utf8)
+                guard let practice = self.practice else { return Data() }
+                practice.refreshPermission()
+                return Data(practice.answerStatus.rawValue.utf8)
             case "answers":
                 self.practice?.settingsSection = .answers
                 openSettings()
@@ -334,6 +354,8 @@ private final class StudyMenuBar: NSObject, ObservableObject, NSPopoverDelegate 
                 #endif
             }
     }
+
+    func conceal() { dismissControls() }
 
     private var readiness: String {
         guard let practice else { return "Not connected" }
@@ -439,11 +461,9 @@ private extension StudySession {
             if let issue = practice.issue {
                 return .failure(issue, permission: practice.permissionRequired, plan: practice.planIssue)
             }
+            if let detail = practice.needsContext { return .needsContext(detail, nil) }
             guard let result = practice.latest else { return .idle }
-            if result.answer.status == .needsContext {
-                return .needsContext(result.menu.explanation, result.image)
-            }
-            return .result(result.menu, crop: result.image)
+            return .result(result.menu, crop: nil)
         }
         if let activity { return .working(activity.label, selecting: false) }
         if let issue { return .failure(issue, permission: false, plan: planIssue) }
@@ -792,7 +812,7 @@ private struct StudyWindow: View {
             }
 
             ZStack(alignment: .topLeading) {
-                TextEditor(text: Binding(get: { session.question }, set: session.edit))
+                TextEditor(text: Binding(get: { session.question }, set: { session.edit($0) }))
                     .font(.system(size: 15))
                     .lineSpacing(4)
                     .scrollContentBackground(.hidden)
@@ -888,7 +908,7 @@ private struct StudyWindow: View {
             }
             Spacer()
             if practice.configuration.canUseEditorImages {
-                Toggle("Include image", isOn: Binding(get: { session.includeImage }, set: session.setIncludeImage))
+                Toggle("Include image", isOn: Binding(get: { session.includeImage }, set: { session.setIncludeImage($0) }))
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
                     .fixedSize()

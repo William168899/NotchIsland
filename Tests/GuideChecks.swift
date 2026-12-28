@@ -46,14 +46,21 @@ import EventKit
     precondition(row(.study).action == .capture && !row(.study).ready)
     precondition(row(.study, .ready).ready && row(.study, .shortcutConflict).action == .study)
     precondition(row(.study, .shortcutsOff).action == .study && row(.answers).action == .answers)
+    for state in [StudyAnswerStatus.unavailable, .addKey, .planPaused, .checkPlan, .appleText, .planReady, .signIn, .keySaved] {
+        tools.update(.study, response: Data(state.rawValue.utf8))
+        precondition(row(.study, .ready).ready && row(.answers).detail == state.explanation)
+        precondition(row(.answers).action == .answers && !row(.answers).ready)
+    }
+    tools.update(.study, response: Data("anything else".utf8))
+    precondition(tools.answers == nil)
     for raw in ["denied", "ask", "firstCopy", "running", "paused"] {
         tools.update(.clipboard, response: Data(raw.utf8))
-        precondition(row(.clipboard).ready == (raw == "running" || raw == "firstCopy"))
+        precondition(row(.clipboard).ready == (raw == "running"))
         if raw == "paused" { precondition(row(.clipboard).action == .manageClipboard) }
         if raw == "denied" || raw == "ask" { precondition(row(.clipboard).action == .privacy("")) }
     }
     for folder in ["ready", "destination", "folder", "paused", "starting"] {
-        for shortcut in ["allowed", "off", "conflict", "permission"] {
+        for shortcut in ["allowed", "off", "conflict", "permission", "waiting"] {
             tools.update(.snapPaste, response: Data("\(folder)|\(shortcut)".utf8))
             precondition(row(.screenshots).ready == (folder == "ready"))
             precondition(row(.paste).ready == (shortcut == "allowed" && folder == "ready"))
@@ -65,6 +72,9 @@ import EventKit
             precondition(!disconnected.canCapture)
         }
     }
+    tools.update(.snapPaste, response: Data("ready|waiting|failed".utf8))
+    precondition(tools.copyFailed && !row(.screenshots).ready && !row(.paste).ready)
+    precondition(SnapPastePresentation(connected: true, starting: false, failed: false, tool: tools).status == "Copy failed")
     for raw in ["ready|allowed|extra", "ready", "ready|", "hidden data", String(repeating: "a", count: 1000)] {
         tools.update(.snapPaste, response: Data(raw.utf8))
         tools.update(.clipboard, response: Data(raw.utf8))
@@ -98,10 +108,16 @@ import EventKit
     }
     let allowed = GuideRow.extras(location: .authorizedAlways, local: true, askingLocation: false,
                                   camera: .authorized, checkingCamera: false, events: .fullAccess,
-                                  enabled: true, waiting: false, downloads: true)
+                                  enabled: true, waiting: false, downloads: true, reading: Date())
     precondition(allowed.map(\.id) == [.weather, .camera, .events, .downloads, .chat])
     precondition(allowed.dropLast().allSatisfy { $0.action == .none && $0.ready })
     precondition(allowed.last?.action == .chat)
+    for date in [nil, Date().addingTimeInterval(-4000)] as [Date?] {
+        let missing = GuideRow.extras(location: .authorizedAlways, local: true, askingLocation: false,
+                                      camera: .authorized, checkingCamera: false, events: .fullAccess,
+                                      enabled: true, waiting: false, downloads: false, reading: date)
+        precondition(!missing[0].ready && missing[0].action == .weather && missing[0].button == "Retry")
+    }
     let denied = GuideRow.extras(location: .denied, local: false, askingLocation: false,
                                  camera: .restricted, checkingCamera: false, events: .denied,
                                  enabled: false, waiting: false, downloads: false)

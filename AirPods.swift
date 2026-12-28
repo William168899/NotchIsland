@@ -204,8 +204,24 @@ struct HeadphoneSession {
     }
 }
 
-private enum HeadphoneReadings {
-    static func read(_ route: BluetoothRoute) -> PodLevels {
+// Launch happens off the UI thread. Cancellation can race with launch, so
+// check it both before and immediately after starting the report.
+private final class HeadphoneReadings: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var running: Process?
+
+    func cancel() {
+        let task = lock.withLock { () -> Process? in
+            cancelled = true
+            return running
+        }
+        if let task, task.isRunning { task.terminate() }
+    }
+
+    func read(_ route: BluetoothRoute) -> PodLevels {
+        guard !lock.withLock({ cancelled }) else { return PodLevels() }
+        defer { lock.withLock { running = nil } }
         var levels = PodLevels()
         let task = Process()
         let pipe = Pipe()
@@ -214,8 +230,11 @@ private enum HeadphoneReadings {
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
         if (try? task.run()) != nil {
+            let stop = lock.withLock { running = task; return cancelled }
+            if stop && task.isRunning { task.terminate() }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
+            guard !lock.withLock({ cancelled }) else { return PodLevels() }
             if task.terminationStatus == 0 { levels = route.levels(in: data) }
         }
         // Fall back to the power service for devices with one combined battery.
@@ -249,10 +268,21 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
     private var lastRead = Date.distantPast
     private var nextScan = Date.distantPast
     private let queue = DispatchQueue(label: "notchisland.headphones", qos: .utility)
+    private var report: HeadphoneReadings?
+    private let readOutputs: () -> BluetoothOutputs
+    private let registerListeners: Bool
+    var monitoring: Bool { deliver != nil }
+
+    init(outputs: @escaping () -> BluetoothOutputs = BluetoothOutputs.read, registerListeners: Bool = true) {
+        self.readOutputs = outputs
+        self.registerListeners = registerListeners
+        super.init()
+    }
 
     func start(_ callback: @escaping (HeadphoneSnapshot?, Bool) -> Void) {
         guard deliver == nil else { return }
         deliver = callback
+        if !registerListeners { scan(); return }
         for key in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice] {
             var address = AudioObjectPropertyAddress(mSelector: key, mScope: kAudioObjectPropertyScopeGlobal,
                                                      mElement: kAudioObjectPropertyElementMain)
@@ -266,13 +296,27 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
         scan()
     }
 
-    deinit {
+    func stop() {
+        deliver = nil
+        debounce?.cancel()
+        cancelReport()
+        for (var address, listener) in observers {
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        }
+        observers.removeAll()
+        session = HeadphoneSession()
+        if current != nil { current = nil }
+    }
+
+    isolated deinit {
+        report?.cancel()
         for (var address, listener) in observers {
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
         }
     }
 
     private func schedule() {
+        guard monitoring, awake else { return }
         debounce?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.scan() }
         debounce = work
@@ -282,6 +326,12 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
     func sleep() {
         awake = false
         debounce?.cancel()
+        cancelReport()
+    }
+
+    private func cancelReport() {
+        report?.cancel()
+        report = nil
         retry?.cancel()
         serial = UUID()
         reading = false
@@ -294,17 +344,14 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
     }
 
     func tick(_ now: Date) {
-        if awake && now >= nextScan { scan() }
+        if monitoring && awake && now >= nextScan { scan() }
     }
 
     private func scan() {
-        guard awake else { return }
+        guard monitoring, awake else { return }
         nextScan = Date().addingTimeInterval(observers.count == 2 ? 60 : 4)
-        if session.update(.read()) {
-            serial = UUID()
-            retry?.cancel()
-            reading = false
-            lastRead = .distantPast
+        if session.update(readOutputs()) {
+            cancelReport()
             publish()
         }
         if lastRead == .distantPast { readLevels(onConnect: true) }
@@ -317,14 +364,17 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
     }
 
     private func readLevels(onConnect: Bool = false) {
-        guard awake, !reading, let route = current?.route else { return }
+        guard monitoring, awake, !reading, let route = current?.route, route.family != nil else { return }
         lastRead = Date()
         reading = true
         let ticket = serial
+        let job = HeadphoneReadings()
+        report = job
         queue.async { [weak self] in
-            let levels = HeadphoneReadings.read(route)
-            DispatchQueue.main.async {
-                guard let self, self.serial == ticket, self.awake else { return }
+            let levels = job.read(route)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.serial == ticket, self.awake, self.monitoring else { return }
+                self.report = nil
                 self.reading = false
                 self.session.apply(levels, to: route.uid)
                 self.publish()
