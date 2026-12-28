@@ -102,15 +102,30 @@ import Foundation
         let mismatch = SetupCleanup(home: root, installer: installer, version: "2.0.2")
         _ = mismatch.run(running: active) { _ in preconditionFailure("Uncommitted install") }
         let external = SetupCleanup(home: root, installer: root.appendingPathComponent("Setup.app"), version: "2.0.1")
-        let failed = external.run(running: active) { item in
-            precondition(item.lastPathComponent == old.lastPathComponent)
+        let shared = root.appendingPathComponent("Shared Applications")
+        let extra = try fixture(shared, "Notcha", "2.0.0")
+        let busy = try fixture(shared, "Notcha 2", "2.0.1")
+        let future = try fixture(shared, "Notcha 3", "2.0.5")
+        var proposed = Set<URL>()
+        _ = external.run(running: [busy.path], sharedOnly: shared) { proposed.insert($0) }
+        precondition(proposed.count == 1 && proposed.first?.resolvingSymlinksInPath().path == extra.resolvingSymlinksInPath().path && fm.fileExists(atPath: extra.path))
+        let failed = external.run(running: [busy.path], sharedOnly: shared) { _ in
             throw CocoaError(.fileWriteNoPermission)
         }
         precondition(failed == 1)
-        let count = cleanup.run(running: active) {
+        _ = external.run(running: [busy.path, extra.path], sharedOnly: shared) { _ in
+            preconditionFailure("Shared app started after review")
+        }
+        let count = external.run(running: [running.path]) {
             try fm.moveItem(at: $0, to: trash.appendingPathComponent($0.lastPathComponent))
         }
-        precondition(count == 0)
+        precondition(count == 0 && fm.fileExists(atPath: extra.path))
+        _ = external.run(running: [busy.path], sharedOnly: shared) { item in
+            precondition(proposed.contains(item))
+            try fm.moveItem(at: item, to: trash.appendingPathComponent(item.lastPathComponent))
+        }
+        precondition(!fm.fileExists(atPath: extra.path) && fm.fileExists(atPath: busy.path) && fm.fileExists(atPath: future.path))
+        print("PASS shared copy review, active and newer exclusions, and Downloads cleanup from outside Downloads")
         for item in [old, duplicate, installer] {
             precondition(fm.fileExists(atPath: trash.appendingPathComponent(item.lastPathComponent).path))
         }

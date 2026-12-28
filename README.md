@@ -4,7 +4,7 @@
 
 ## [Download Notcha for Mac ↓](https://github.com/William168899/Notcha/releases/latest/download/Notcha-Setup.zip)
 
-**Version 2.0.4** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/Notcha/releases/tag/v2.0.4)
+**Version 2.0.5** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/Notcha/releases/tag/v2.0.5)
 
 Move your pointer to the top center of your screen and pause. Notcha opens a panel where you can change songs, start a timer, check the weather or grab something you copied. Drag a file to the panel to keep it handy or send it with AirDrop.
 
@@ -21,18 +21,18 @@ Move your pointer to the top center of your screen and pause. Notcha opens a pan
 3. **Choose your tools** in **Set up Notcha**. You can skip every permission and choose **Finish Later**. No separate apps, Terminal or Xcode are required.
 4. **Try it out.** Move your pointer to the very top center and pause. Click the timer icon or start a song in Apple Music or Spotify.
 
-> **macOS may block this download.** Version 2.0.4 is ad hoc signed and has no Apple notarization. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before opening it. Stop if macOS reports malware or damage.
+> **macOS may block this download.** Version 2.0.5 is ad hoc signed and has no Apple notarization. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before opening it. Stop if macOS reports malware or damage.
 
 <details>
 <summary>Where Notcha installs and which copies Setup moves to the Trash</summary>
 
-Setup installs `~/Applications/Notcha.app` and starts it at login. When you update from `NotchIsland.app`, Setup moves your installation to the new name and keeps your menu bar preference. If startup fails, Setup restores the previous app, login item and compatibility link. Once the new app is running, Setup moves recognized, signed copies of the same or older version to the Trash in your personal Applications folder. If you open Setup from Downloads, it also checks Downloads, including the installer itself. You can restore items from the Trash. Setup skips newer versions, other running copies, shared applications and subfolders. Download Setup again to update or uninstall.
+Setup installs `~/Applications/Notcha.app` and starts it at login. When you update from `NotchIsland.app`, Setup moves your installation to the new name and keeps your menu bar preference. If startup fails, Setup restores the previous app, login item and compatibility link. Once the new app is running, Setup moves recognized, signed copies of the same or older version to the Trash in your personal Applications folder. Setup also checks Downloads, even when opened from another folder. If it finds eligible copies in the shared `/Applications` folder, it lists their paths and asks before moving them. Choose **Keep Shared Copies** if other users need them. Setup skips newer versions, other running copies, items owned by another user, symlinks and subfolders. You can restore items from the Trash. Download Setup again to update or uninstall.
 
 </details>
 
-## What’s new in 2.0.4
+## What’s new in 2.0.5
 
-Timers now handle sleep and wake more reliably. Music controls distinguish tracks with the same title and artist. Chat keeps your draft if reconnecting fails, and Clipboard History shows when a copy fails. Setup also checks for conflicting login items before making changes.
+Setup now finds leftover installers in Downloads and offers to move older shared copies to the Trash after the new app starts. If you already have one working copy of 2.0.4, you can skip this installer-only update.
 
 ## Choose your tools
 
@@ -288,7 +288,7 @@ Both installation methods install `~/Applications/Notcha.app` so macOS can assoc
 
 For an optional check with the Safari YT Music app open, run `bash Tests/run.sh --beat-route`. It checks which audio processes the island would use without starting audio capture.
 
-To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover AirPods readings, clipboard filtering, screenshot detection and pasting into a native editor, preview timing, light and heavy beat responses, scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/local/2.0.4/`. Check both bundle versions with the packaging tests before sharing a build.
+To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover AirPods readings, clipboard filtering, screenshot detection and pasting into a native editor, preview timing, light and heavy beat responses, scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/local/2.0.5/`. Check both bundle versions with the packaging tests before sharing a build.
 
 For an Apple-verified download, see [Signing and notarizing the Mac installer](packaging/NOTARIZATION.md). The default installer uses ad hoc signing. The tag workflow tests the build locally. Publishing a notarized draft is a separate step.
 
@@ -296,7 +296,7 @@ For an Apple-verified download, see [Signing and notarizing the Mac installer](p
 
 When you frequently rebuild from source on your own Mac, you can opt into a consistent local signing identity. Run `bash packaging/local-signing.sh --create` once before building. This creates a code-signing certificate called **Notcha Local Development** with a non-exportable private key in your login Keychain. The script leaves trust settings unchanged. The key stays on your Mac.
 
-Subsequent `bash install.sh` source builds use that identity for the player and its three helpers. For a personal installer, run `bash packaging/build.sh 2.0.4 --personal` and `bash packaging/test.sh Release/personal/2.0.4`. Keep the resulting `Release/personal/` archive for your Mac. Prebuilt installers preserve their original signatures. Switching signing identities can require fresh approvals in Privacy & Security. See [how macOS identifies an app across updates](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
+Subsequent `bash install.sh` source builds use that identity for the player and its three helpers. For a personal installer, run `bash packaging/build.sh 2.0.5 --personal` and `bash packaging/test.sh Release/personal/2.0.5`. Keep the resulting `Release/personal/` archive for your Mac. Prebuilt installers preserve their original signatures. Switching signing identities can require fresh approvals in Privacy & Security. See [how macOS identifies an app across updates](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
 
 ### Running the tests
 

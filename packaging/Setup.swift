@@ -58,14 +58,14 @@ struct SetupPlan: Sendable {
     }
 }
 
-// Only inspect standard Finder/browser copy names in per-user locations.
+// Only inspect standard Finder/browser copy names in the selected locations.
 // Run after install.sh has committed the new bundle and verified its live services.
 struct SetupCleanup {
     let home: URL
     let installer: URL
     let version: String
 
-    func run(running: Set<String>, move: (URL) throws -> Void) -> Int {
+    func run(running: Set<String>, sharedOnly: URL? = nil, move: (URL) throws -> Void) -> Int {
         let fm = FileManager.default
         let applications = home.appendingPathComponent("Applications")
         let downloads = home.appendingPathComponent("Downloads")
@@ -85,10 +85,7 @@ struct SetupCleanup {
         // FileManager may return /private/var paths for apps launched via /var.
         let active = Set(running.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
         let source = installer.resolvingSymlinksInPath()
-        var folders = [applications]
-        if source.deletingLastPathComponent().path == downloads.resolvingSymlinksInPath().path {
-            folders.append(downloads)
-        }
+        let folders = sharedOnly.map { [$0] } ?? [applications, downloads]
         var failed = 0
         for folder in folders {
             guard (try? fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType) == .typeDirectory,
@@ -98,7 +95,7 @@ struct SetupCleanup {
                 let name = entry.lastPathComponent
                 guard name.range(of: #"^(?:NotchIsland|Notcha)( Setup)?( [0-9]+| \([0-9]+\)| copy( [0-9]+)?)?\.app$"#,
                                  options: .regularExpression) != nil,
-                      !(folder == applications && name == installed.lastPathComponent),
+                      entry.resolvingSymlinksInPath().path != installed.resolvingSymlinksInPath().path,
                       let attrs = try? fm.attributesOfItem(atPath: entry.path),
                       attrs[.type] as? FileAttributeType == .typeDirectory,
                       attrs[.ownerAccountID] as? UInt32 == getuid(),
@@ -220,7 +217,7 @@ final class Setup: NSObject, NSApplicationDelegate {
             ? "Save temporary clipboard entries, shelf items and chat first. A restart also stops timers. macOS may ask for permissions again."
             : "Includes Clipboard History, SnapPaste and Margin Study. The island opens now and at login. Its guide lets you choose which tools to enable.")
         if !plan.downgrade {
-            notes.append("After the app starts, Setup moves duplicate and older copies from your Applications folder to the Trash. If opened from Downloads, it also cleans up Notcha copies there, including this installer.")
+            notes.append("After the app starts, Setup moves duplicate and older copies from your Applications folder to the Trash. It also checks Downloads for old copies and installers, including this one. You can review shared copies separately.")
         }
         prompt.informativeText = notes.joined(separator: "\n\n")
         if plan.updating && !plan.repair {
@@ -255,9 +252,34 @@ final class Setup: NSObject, NSApplicationDelegate {
             if case .success = result, !removing, !plan.downgrade {
                 let cleanup = SetupCleanup(home: home, installer: Bundle.main.bundleURL, version: version)
                 let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
-                cleanupFailures = await Task.detached {
-                    cleanup.run(running: running) { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+                let shared = URL(fileURLWithPath: "/Applications", isDirectory: true)
+                let candidates = await Task.detached {
+                    var found = Set<URL>()
+                    _ = cleanup.run(running: running, sharedOnly: shared) { found.insert($0) }
+                    return found
                 }.value
+                var approved = Set<URL>()
+                if !candidates.isEmpty {
+                    self.progress?.orderOut(nil)
+                    let alert = NSAlert()
+                    alert.messageText = "Move extra shared copies to the Trash?"
+                    alert.informativeText = "Notcha is running from your personal Applications folder. Keep the following copies if another account needs them.\n\n" + candidates.map(\.path).sorted().joined(separator: "\n")
+                    alert.addButton(withTitle: "Keep Shared Copies")
+                    alert.addButton(withTitle: "Move to Trash").hasDestructiveAction = true
+                    if alert.runModal() == .alertSecondButtonReturn { approved = candidates }
+                }
+                let selected = approved
+                let live = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
+                cleanupFailures = await Task.detached {
+                    var failures = 0
+                    if !selected.isEmpty {
+                        failures += cleanup.run(running: live, sharedOnly: shared) { url in
+                            if selected.contains(url) { try FileManager.default.trashItem(at: url, resultingItemURL: nil) }
+                        }
+                    }
+                    return failures + cleanup.run(running: live) { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+                }.value
+
             }
             self.busy = false
             self.progress?.orderOut(nil)

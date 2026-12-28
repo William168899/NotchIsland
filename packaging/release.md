@@ -4,13 +4,11 @@
 
 <img src="https://raw.githubusercontent.com/William168899/Notcha/v@VERSION@/Notcha-Titanium.png" width="96" alt="Notcha Titanium icon">
 
-## What’s new in 2.0.4
+## What’s new in @VERSION@
 
-- **Music** keeps the right lyrics and playback position when two tracks have the same title and artist.
-- **Timers and calendar** handle sleep, wake and permission changes more reliably.
-- **Chat** keeps your draft when a reconnect fails or is canceled.
-- **Clipboard History** keeps copy errors visible. SnapPaste stops retrying if you delete a screenshot while it’s loading.
-- **Setup** checks for conflicting login items before replacing or removing the app.
+Setup now checks Downloads for leftover installers regardless of where you opened it. After Notcha starts successfully, Setup lists eligible duplicates in the shared Applications folder. Choose **Move to Trash** to keep just your personal installation, or **Keep Shared Copies** if another account needs them.
+
+Setup keeps the active installation at `~/Applications/Notcha.app`. It skips newer versions, other running copies and apps owned by another user. If you already have one working copy of 2.0.4, you can skip this installer-only update.
 
 @SIGNING@
 
