@@ -4,12 +4,13 @@
 
 <img src="https://raw.githubusercontent.com/William168899/Notcha/v@VERSION@/Notcha-Titanium.png" width="96" alt="Notcha Titanium icon">
 
-## What’s new
+## What’s new in 2.0.4
 
-- **Finder and the menu bar.** Setup moves the previous NotchIsland installation to `~/Applications/Notcha.app`. Click the **N** in the menu bar for settings and tools.
-- **Guided setup.** Green checks show which tools are enabled, which permissions macOS has granted and which credentials are saved.
-- **SnapPaste.** Paste screenshots with **⌘V**. The optional Control–V shortcut has been removed. Your screenshot files stay in their original folder.
-- **Camera.** The mirror preview has a smoother opening transition.
+- **Music** keeps the right lyrics and playback position when two tracks have the same title and artist.
+- **Timers and calendar** handle sleep, wake and permission changes more reliably.
+- **Chat** keeps your draft when a reconnect fails or is canceled.
+- **Clipboard History** keeps copy errors visible. SnapPaste stops retrying if you delete a screenshot while it’s loading.
+- **Setup** checks for conflicting login items before replacing or removing the app.
 
 @SIGNING@
 
