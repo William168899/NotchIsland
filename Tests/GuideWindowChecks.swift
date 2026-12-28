@@ -18,7 +18,7 @@ import SwiftUI
     let extra = GuideRow.extras(location: .notDetermined, local: false, askingLocation: false,
                                 camera: .notDetermined, checkingCamera: false, events: .notDetermined,
                                 enabled: false, waiting: false, downloads: false)
-    precondition(first.count == 5 && music.count == 4 && extra.count == 5)
+    precondition(first.count == 4 && music.count == 4 && extra.count == 5)
     func settle() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.13)) }
     func exercise(_ page: GuidePage, _ rows: [GuideRow], _ variant: String,
                   message: String? = nil, action: GuideRow.Action = .none, height: CGFloat = 600) {
@@ -85,8 +85,14 @@ import SwiftUI
         check(page == .extras ? closed : selection == GuidePage(rawValue: page.rawValue + 1), "continue/done")
         print("PASS \(variant) buttons and navigation")
     }
+    tools.update(.snapPaste, response: Data("ready|off".utf8))
+    tools.update(.clipboard, response: Data("firstCopy".utf8))
+    tools.update(.study, response: Data("planReady".utf8))
+    let ready = tools.rows(online: Set(Companion.allCases), study: .ready,
+                           guidance: "Press ⌃⌥R, then drag around a question.")
+    exercise(.tools, ready, "ready")
     exercise(.tools, first, "features")
     exercise(.music, music, "music", message: "No music detected. Play a song and check Screen & System Audio Recording, then test again.", action: .privacy("ScreenCapture"))
     exercise(.extras, extra, "extras")
-    exercise(.tools, first, "small-display", message: "If SnapPaste is missing, click Show App and drag SnapPaste into the permission list.", action: .revealSnap, height: 455)
+    exercise(.tools, first, "small-display", message: "Allow screen recording for Margin Study, then return to setup.", action: .privacy("ScreenCapture"), height: 455)
 }

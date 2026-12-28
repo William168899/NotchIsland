@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 declared=$(plutil -extract CFBundleShortVersionString raw -o - packaging/Player.plist)
 VERSION="${1:-$declared}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.0.2" >&2; exit 1; }
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.0.3" >&2; exit 1; }
 if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize && "${2:-}" != --personal ]]; then
     echo "Usage: bash packaging/build.sh [version] [--personal | --notarize]" >&2
     exit 2
@@ -49,7 +49,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/NotchIsland.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 app="$work/Notcha Setup.app"
 contents="$app/Contents"
-player="$contents/Helpers/NotchIsland.app"
+player="$contents/Helpers/Notcha.app"
 binary="$player/Contents/MacOS/NotchIsland"
 mkdir -p "$contents"/{MacOS,Resources,Helpers} "$player/Contents"/{MacOS,Resources} Release
 export COPYFILE_DISABLE=1
@@ -66,8 +66,9 @@ for arch in arm64 x86_64; do
         -o "$work/NotchIsland-$arch"
     swiftc -O "${strict_flags[@]}" -parse-as-library -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"
 done
-swift packaging/Icon.swift "$contents/Resources/NotchIsland.icns"
-cp "$contents/Resources/NotchIsland.icns" "$player/Contents/Resources/"
+swift packaging/Icon.swift "$work/Notcha.iconset"
+iconutil -c icns "$work/Notcha.iconset" -o "$contents/Resources/Notcha.icns"
+cp "$contents/Resources/Notcha.icns" "$player/Contents/Resources/"
 lipo -create "$work"/NotchIsland-* -output "$binary"
 lipo -create "$work"/Setup-* -output "$contents/MacOS/Setup"
 (

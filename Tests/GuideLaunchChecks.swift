@@ -3,7 +3,9 @@ import CoreLocation
 
 // This executable links the actual guide to inert stand-ins for the app and
 // permission owners. Any action that could open another app fails the test.
-enum IslandPage { case chat, clipboard }
+enum IslandPage { case chat, clipboard, weather }
+enum ChatVault { static func savedState() -> GuideRow.ChatState { .saved } }
+final class IslandChat { var setupState: GuideRow.ChatState? = .connected }
 enum MusicPlayer: CaseIterable {
     case music, spotify, youtube
     var label: String { String(describing: self) }
@@ -11,6 +13,8 @@ enum MusicPlayer: CaseIterable {
     var applicationURL: URL? { nil }
 }
 final class Model {
+    let chat = IslandChat()
+    var lastAudioSignal = Date.distantPast
     var settingUp = InstallGuide.pending()
     var defaultPlayer = MusicPlayer.music
     var resumed = 0
@@ -25,7 +29,7 @@ final class CompanionCenter {
     var online: Set<Companion> = [.study]
     var studyReadiness = StudyReadiness.screenPermission
     var studyGuidance = "Sample"
-    var paste = "ready|permission"
+    var paste = "ready|off"
     var requests = [String]()
     var starting = Set<Companion>()
     var problems: [Companion: String] = [:]
@@ -43,9 +47,6 @@ final class CompanionCenter {
             done(CompanionWire.ok)
         }
     }
-}
-enum IslandTool { case snapPaste
-    var installed: URL? { nil }
 }
 enum SnapPasteTool { static func open(background: Bool) { fatalError() } }
 enum YouTubeMusicApp {
@@ -69,6 +70,8 @@ final class IslandWeather {
     enum Phase { case asking, idle, locationFailed, networkFailed
         var busy: Bool { false }
     }
+    let city: String? = nil
+    let label = "Test location"
     let lastReading: Date? = nil
     let status = ""
     func refresh(force: Bool) { fatalError() }
@@ -104,7 +107,7 @@ final class IslandActivities {
             windows().first!.setFrameOrigin(NSPoint(x: -6000, y: -6000))
             guide.open()
             precondition(windows().count == 1)
-            precondition(guide.page == .tools && guide.rows.count == 5)
+            precondition(guide.page == .tools && guide.rows.count == 4)
         }
         open()
         guide.finish()
@@ -119,16 +122,17 @@ final class IslandActivities {
         guide.perform(row(.clipboard).action)
         precondition(guide.message == nil)
         guide.perform(row(.screenshots).action)
-        precondition(row(.clipboard).ready && row(.screenshots).ready && row(.paste).action == .paste)
-        guide.perform(row(.paste).action)
-        precondition(guide.noticeAction == .revealSnap)
-        helpers.paste = "ready|allowed"
+        precondition(row(.clipboard).ready && row(.screenshots).ready)
+        precondition(row(.screenshots).action == .snap && helpers.requests.isEmpty)
+        guide.perform(row(.screenshots).action)
+        precondition(helpers.requests == ["setup"] && guide.message == nil)
+        helpers.paste = "ready|permission"
         guide.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
-        precondition(row(.paste).ready && guide.message == nil)
+        precondition(guide.rows.count == 4 && row(.screenshots).ready && guide.message == nil)
         guide.perform(row(.study).action)
         precondition(row(.study).ready && row(.answers).button == "Sign In")
         guide.perform(row(.answers).action)
-        precondition(helpers.requests == ["allowPaste", "answers"])
+        precondition(helpers.requests == ["setup", "answers"])
         guide.select(.music)
         precondition(guide.rows.count == 4)
         guide.finish()
@@ -137,7 +141,10 @@ final class IslandActivities {
         windows().first!.setFrameOrigin(NSPoint(x: -6000, y: -6000))
         precondition(guide.page == .music && guide.rows.count == 4)
         guide.select(.extras)
-        precondition(guide.rows.count == 5)
+        precondition(guide.rows.count == 5 && row(.chat).status == .connected)
+        model.chat.setupState = .signedOut
+        guide.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification))
+        precondition(!row(.chat).ready)
         guide.perform(row(.chat).action)
         precondition(opened == [.chat])
         guide.finish()

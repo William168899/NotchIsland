@@ -40,7 +40,9 @@ struct SetupPlan: Sendable {
             throw NSError(domain: "NotchIslandSetup", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Setup and the included island have different versions. Download a fresh copy."])
         }
-        let app = home.appendingPathComponent("Applications/NotchIsland.app")
+        let destination = home.appendingPathComponent("Applications/Notcha.app")
+        let old = home.appendingPathComponent("Applications/NotchIsland.app")
+        let app = fm.fileExists(atPath: destination.path) ? destination : old
         let job = home.appendingPathComponent("Library/LaunchAgents/com.local.notchisland.plist")
         let hasJob = fm.fileExists(atPath: job.path)
         let hasApp = fm.fileExists(atPath: app.path)
@@ -67,7 +69,7 @@ struct SetupCleanup {
         let fm = FileManager.default
         let applications = home.appendingPathComponent("Applications")
         let downloads = home.appendingPathComponent("Downloads")
-        let installed = applications.appendingPathComponent("NotchIsland.app")
+        let installed = applications.appendingPathComponent("Notcha.app")
         func metadata(_ url: URL) -> [String: String]? {
             let plist = url.appendingPathComponent("Contents/Info.plist")
             guard let data = try? Data(contentsOf: plist),
@@ -96,7 +98,7 @@ struct SetupCleanup {
                 let name = entry.lastPathComponent
                 guard name.range(of: #"^(?:NotchIsland|Notcha)( Setup)?( [0-9]+| \([0-9]+\)| copy( [0-9]+)?)?\.app$"#,
                                  options: .regularExpression) != nil,
-                      !(folder == applications && name == "NotchIsland.app"),
+                      !(folder == applications && name == installed.lastPathComponent),
                       let attrs = try? fm.attributesOfItem(atPath: entry.path),
                       attrs[.type] as? FileAttributeType == .typeDirectory,
                       attrs[.ownerAccountID] as? UInt32 == getuid(),
@@ -198,7 +200,7 @@ final class Setup: NSObject, NSApplicationDelegate {
     private func presentSetup() {
         guard !busy else { return }
         NSApp.activate(ignoringOtherApps: true)
-        let player = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/NotchIsland.app")
+        let player = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Notcha.app")
         guard let script = Bundle.main.url(forResource: "install", withExtension: "sh"),
               let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
             showError(CocoaError(.fileNoSuchFile))
@@ -265,9 +267,9 @@ final class Setup: NSObject, NSApplicationDelegate {
                 let done = NSAlert()
                 done.messageText = removing ? "Notcha removed" : "Notcha \(version) is running"
                 done.informativeText = removing ? "Your original files and preferences are unchanged." :
-                    "Choose Set Up Features from the capsule. If the capsule is hidden, right-click the open island and choose Settings."
+                    "Choose Set Up Features from the N in the menu bar. If the icon is hidden, right-click the open island and choose Settings."
                 if cleanupFailures > 0 {
-                    done.informativeText += "\n\nSome extra copies couldn’t be moved to the Trash. Keep ~/Applications/NotchIsland.app and review the others in Finder."
+                    done.informativeText += "\n\nSome extra copies couldn’t be moved to the Trash. Keep ~/Applications/Notcha.app and review the others in Finder."
                 }
                 done.addButton(withTitle: "Done")
                 done.runModal()

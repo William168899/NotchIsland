@@ -26,7 +26,8 @@ window.setFrameOrigin(CGPoint(x: -4900, y: -4900))
 let background = window.contentView!
 let controls = background.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Controls" }!
 var done = false
-setup.configure(title: "Ready for screenshots", body: "Press ⇧⌘4 to select an area or ⇧⌘3 for the full screen. After the screenshot saves, paste it with Control-V or Command-V in an app that accepts images.", detail: "Watching for screenshots", color: .systemGreen, main: "Done", secondary: nil) { done = true }
+precondition(SetupWindow.readyInstructions.contains("⌘V") && !SetupWindow.readyInstructions.contains("⌃V"))
+setup.configure(title: "Ready for screenshots", body: SetupWindow.readyInstructions, detail: "Watching for screenshots", color: .systemGreen, main: "Done", secondary: nil) { done = true }
 window.orderBack(nil)
 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.22))
 precondition(background.bounds.contains(controls.frame))

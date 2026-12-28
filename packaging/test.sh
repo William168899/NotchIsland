@@ -38,9 +38,9 @@ if [[ "$1" == print ]]; then
     if [[ -e "$HOME/slow" ]]; then rm "$HOME/slow"; echo 'state = starting'; exit 0; fi
     if [[ -e "$HOME/changed" ]]; then rm "$HOME/changed"; echo 'pid = 1233'; exit 0; fi
     if [[ -e "$HOME/wrong-job" ]]; then
-        echo "program = $HOME/Applications/NotchIsland.app/Contents/MacOS/NotchIsland-Other"
+        echo "program = $HOME/Applications/Notcha.app/Contents/MacOS/NotchIsland-Other"
     else
-        echo "   program = $HOME/Applications/NotchIsland.app/Contents/MacOS/NotchIsland"
+        echo "   program = $HOME/Applications/Notcha.app/Contents/MacOS/NotchIsland"
     fi
     echo "pid = 1234"
     exit 0
@@ -77,19 +77,28 @@ if bash packaging/check-version.sh "$app" "v$version.1" 2>/dev/null; then exit 1
 if bash packaging/check-version.sh "$app" "v${version}0" 2>/dev/null; then exit 1; fi
 contents="$app/Contents"
 script="$contents/Resources/install.sh"
-payload="$contents/Helpers/NotchIsland.app"
+payload="$contents/Helpers/Notcha.app"
 if [[ "${2:-}" == --notarized ]]; then
     verify_distribution "$app"
     verify_distribution "$payload"
 fi
 player="$payload/Contents/MacOS/NotchIsland"
-installed="$HOME/Applications/NotchIsland.app"
+installed="$HOME/Applications/Notcha.app"
 bin="$installed/Contents/MacOS/NotchIsland"
 legacy="$HOME/Applications/NotchIsland"
 job="$HOME/Library/LaunchAgents/com.local.notchisland.plist"
 test -x "$contents/MacOS/Setup"
 plutil -lint "$contents/Info.plist"
 plutil -lint "$payload/Contents/Info.plist"
+for bundle in "$app" "$payload"; do
+    icon=$(plutil -extract CFBundleIconFile raw -o - "$bundle/Contents/Info.plist")
+    [[ "$icon" == Notcha.icns && -s "$bundle/Contents/Resources/$icon" ]]
+    [[ ! -e "$bundle/Contents/Resources/NotchIsland.icns" ]]
+done
+cmp "$contents/Resources/Notcha.icns" "$payload/Contents/Resources/Notcha.icns"
+iconutil -c iconset "$payload/Contents/Resources/Notcha.icns" -o "$work/Notcha.iconset"
+swift -O Tests/AppIconChecks.swift "$work/Notcha.iconset"
+echo "PASS Notcha Setup and Notcha use the same branded icon."
 for key in NSLocationUsageDescription NSLocationWhenInUseUsageDescription NSAppleEventsUsageDescription NSAccessibilityUsageDescription NSCameraUsageDescription NSAudioCaptureUsageDescription NSCalendarsFullAccessUsageDescription NSDownloadsFolderUsageDescription; do
     test -n "$(plutil -extract "$key" raw -o - "$payload/Contents/Info.plist")"
 done
@@ -107,6 +116,14 @@ for name in "${companions[@]}"; do
     for arch in arm64 x86_64; do
         lipo "$tool/Contents/MacOS/$exe" -verify_arch "$arch"
         nm -arch "$arch" -u "$tool/Contents/MacOS/$exe" > "$work/helper-imports"
+        if [[ "$name" == SnapPaste ]]; then
+            if plutil -extract NSAccessibilityUsageDescription raw -o - "$tool/Contents/Info.plist" >/dev/null 2>&1 ||
+               grep -Eq '_(RegisterEventHotKey|CG(Preflight|Request)PostEventAccess|CGEvent(Post|CreateKeyboardEvent)|AXIsProcessTrusted)' "$work/helper-imports"; then
+                echo "SnapPaste should only copy files to the clipboard, never register or send keystrokes ($arch)." >&2
+                exit 1
+            fi
+            echo "PASS SnapPaste uses native paste without keyboard access ($arch)."
+        fi
         if grep -Fq '_OBJC_CLASS_$_NSStatusBar' "$work/helper-imports"; then
             echo "Unexpected menu bar icon in embedded $name ($arch)" >&2
             exit 1
@@ -176,21 +193,48 @@ if plutil -extract EnvironmentVariables.NOTCHISLAND_SETUP_ID raw -o - "$job" >/d
     exit 1
 fi
 echo "PASS first install opens the guide, upgrades preserve preferences."
+# Restore the exact path layout of a signed pre-rename installation and
+# exercise both rollback and successful migration under the mocked job.
+earlier="$HOME/Applications/NotchIsland.app"
+former="$earlier/Contents/MacOS/NotchIsland"
+mv "$installed" "$earlier"
+rm "$legacy"
+ln -s "NotchIsland.app/Contents/MacOS/NotchIsland" "$legacy"
+# Rebuild the array. On some macOS versions replacing index zero inserts a second argument.
+plutil -replace ProgramArguments -json '[]' "$job"
+plutil -insert ProgramArguments.0 -string "$former" "$job"
+if plutil -extract ProgramArguments.1 raw -o - "$job" >/dev/null 2>&1; then exit 1; fi
+echo keep > "$installed"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+[[ -e "$HOME/active" && "$(cat "$installed")" == keep && "$legacy" -ef "$former" ]]
+rm "$installed"
+touch "$HOME/fail-next"
+if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+[[ ! -e "$HOME/fail-next" && -e "$HOME/active" && -x "$former" && ! -e "$installed" && "$legacy" -ef "$former" ]]
+[[ "$(plutil -extract ProgramArguments.0 raw -o - "$job")" == "$former" ]]
+bash "$script" --prebuilt "$payload"
+[[ ! -e "$earlier" && -x "$bin" && "$legacy" -ef "$bin" ]]
+[[ "$(plutil -extract ProgramArguments.0 raw -o - "$job")" == "$bin" ]]
+[[ "$(plutil -extract CFBundleName raw -o - "$installed/Contents/Info.plist")" == Notcha ]]
+[[ "$(plutil -extract CFBundleDisplayName raw -o - "$installed/Contents/Info.plist")" == Notcha ]]
+if plutil -extract EnvironmentVariables.NOTCHISLAND_SETUP_ID raw -o - "$job" >/dev/null 2>&1; then exit 1; fi
+check_standalone
+echo "PASS NotchIsland to Notcha rename, collision protection, rollback and login link."
 (
     APP="$installed"
     BIN="$bin"
     source "$contents/Resources/processes.sh"
     temp="$work/AppTranslocation/$(uuidgen)/d"
     mkdir -p "$temp"
-    ditto "$payload" "$temp/NotchIsland.app"
-    island_process_path "$temp/NotchIsland.app/Contents/MacOS/NotchIsland"
+    ditto "$payload" "$temp/Notcha.app"
+    island_process_path "$temp/Notcha.app/Contents/MacOS/NotchIsland"
     for name in "${companions[@]}"; do
         source_app="$payload/Contents/Helpers/$name.app"
         exe="$(plutil -extract CFBundleExecutable raw -o - "$source_app/Contents/Info.plist")"
         relative="$name.app/Contents/MacOS/$exe"
         ditto "$source_app" "$temp/$name.app"
         island_process_path "$temp/$relative"
-        island_process_path "$temp/NotchIsland.app/Contents/Helpers/$relative"
+        island_process_path "$temp/Notcha.app/Contents/Helpers/$relative"
         island_process_path "$APP/Contents/Helpers/$relative"
         if island_process_path "$HOME/Applications/$relative"; then exit 1; fi
         printf 'changed' >> "$temp/$relative"
@@ -283,6 +327,8 @@ if [[ "${NOTCHISLAND_TEST_SOURCE:-0}" == 1 ]]; then
     [[ "$(command -v ps)" == "$work/ps" && "$(command -v launchctl)" == "$work/launchctl" ]]
     bash install.sh
     codesign --verify --strict --deep "$installed"
+    iconutil -c iconset "$installed/Contents/Resources/Notcha.icns" -o "$work/Source.iconset"
+    swift -O Tests/AppIconChecks.swift "$work/Source.iconset"
     [[ -L "$legacy" && -x "$bin" && -f "$job" && -e "$HOME/active" ]]
     [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$installed/Contents/Info.plist")" == "$version" ]]
     for name in "${companions[@]}"; do

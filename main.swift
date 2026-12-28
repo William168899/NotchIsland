@@ -416,6 +416,8 @@ struct Track {
     let clock = PlaybackClock()
     // Only the expanded island player needs live audio for its background.
     fileprivate let beatMeter = BeatMeter()
+    var lastAudioSignal: Date { beatMeter.lastSignal }
+    let chat = IslandChat()
     func beatSource(studyOpen: Bool, reduceMotion: Bool) -> MusicPlayer? {
         guard playing, hasTrack, !reduceMotion,
               expanded && showsNowPlaying && page == .home && !studyOpen
@@ -1813,6 +1815,8 @@ struct IslandCountdown: Identifiable, Equatable {
     var completed = false
     var pausedDuration: TimeInterval? = nil
     var running: Bool { deadline != nil }
+    var previewTime: String { completed ? "Done" : fmt(remaining) }
+    var previewLabel: String { completed ? "Done" : running ? "\(previewTime) left" : "Paused at \(previewTime)" }
 }
 
 @MainActor final class IslandTimer: ObservableObject {
@@ -1821,7 +1825,7 @@ struct IslandCountdown: Identifiable, Equatable {
     @Published var hovered = false
     @Published var pinned = false
     @Published var adding = true
-    @Published var customMinutes = 1
+    @Published var customMinutes = 0
     @Published var customSeconds = 0
     private var ticker: Timer?
 
@@ -1839,6 +1843,8 @@ struct IslandCountdown: Identifiable, Equatable {
         RunLoop.main.add(timer, forMode: .common)
         ticker = timer
     }
+
+    isolated deinit { ticker?.invalidate() }
 
     func start(seconds: Int, label: String = "Timer") {
         guard seconds > 0 else { return }
@@ -1863,8 +1869,13 @@ struct IslandCountdown: Identifiable, Equatable {
         else { timers[selected].pausedDuration = adjusted }
     }
 
+    func dismissEditor() {
+        resetDuration()
+        adding = timers.isEmpty
+    }
+
     func resetDuration() {
-        customMinutes = 1
+        customMinutes = 0
         customSeconds = 0
     }
 
@@ -1950,7 +1961,7 @@ struct ControlScroll {
 }
 
 // A passive marker gives the exact button bounds without taking its clicks.
-private struct ControlScrollInput: NSViewRepresentable {
+struct ControlScrollInput: NSViewRepresentable {
     var wheelStep = 2
     let onChange: (Int) -> Void
 
@@ -2434,6 +2445,7 @@ struct BeatRoute: Equatable {
     private var generation = 0
     private var latest = BeatLevels()
     private var sampledAt = Date.distantPast
+    private(set) var lastSignal = Date.distantPast
     func levels(at date: Date) -> BeatLevels { latest.fading(after: date.timeIntervalSince(sampledAt)) }
 
     func configure(_ next: MusicPlayer?) {
@@ -2446,6 +2458,7 @@ struct BeatRoute: Equatable {
             guard let self, self.generation == token else { return }
             self.latest = levels
             self.sampledAt = Date()
+            if levels.glow > 0.002 { self.lastSignal = self.sampledAt }
         }
     }
     func retryPermission() {
@@ -2814,14 +2827,13 @@ struct IslandView: View {
     var g: Geo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var ns
-    @StateObject private var timer = IslandTimer()
+    @ObservedObject var timer: IslandTimer
     @StateObject private var sound = IslandSoundPanel()
     @ObservedObject var shelf: IslandShelfPanel
     let camera: IslandCamera
 
     @ObservedObject var weather: IslandWeather
     @StateObject private var files = IslandFiles()
-    @StateObject private var chat = IslandChat()
     @LyricState private var faceChange: UUID?
 
     private var shelfVisible: Bool { shelf.isVisible(in: m) && study.page == nil && m.page == .home }
@@ -3029,7 +3041,7 @@ struct IslandView: View {
             if page != .home {
                 timer.hovered = false
                 sound.hovered = false
-                if !timer.pinned { timer.resetDuration() }
+                if !timer.pinned { timer.dismissEditor() }
             }
             m.onPageChange?(page)
         }
@@ -3070,7 +3082,7 @@ struct IslandView: View {
                 camera.stop()
                 timer.hovered = false
                 timer.pinned = false
-                timer.resetDuration()
+                timer.dismissEditor()
                 sound.hovered = false
                 sound.pinned = false
                 shelf.hoverOpen = false
@@ -3338,7 +3350,7 @@ struct IslandView: View {
                 statusStrip
             }
             if m.page == .chat {
-                ChatPage(chat: chat) { m.page = .home }
+                ChatPage(chat: m.chat) { m.page = .home }
             } else if m.page == .clipboard {
                 ClipboardPage(center: companions, pinned: $m.clipboardPinned, back: { m.page = .home }, capture: { m.onScreenshot?() }, copied: {
                     if m.page == .clipboard { m.onClipboardCopy?() }
@@ -3478,6 +3490,35 @@ struct IslandView: View {
         return .asymmetric(insertion: .opacity.combined(with: .offset(x: offset)), removal: .opacity)
     }
 
+    // Keep the hit area fixed when the pointer opens the timer wheels.
+    private var timerBadge: some View {
+        let item = timer.hovered || timer.pinned ? nil : timer.displayTimer
+        return VStack(spacing: 1) {
+            Image(systemName: timer.completed ? "timer.circle.fill" : item?.running == false ? "pause.fill" : "timer")
+                .symbolEffect(.pulse, options: .repeating, isActive: timer.completed && !reduceMotion)
+                .font(.system(size: item == nil ? 14 : 12, weight: .medium))
+            if let item {
+                Text(item.previewTime)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                    .lineLimit(1).minimumScaleFactor(0.80)
+            }
+        }
+        .foregroundStyle(item != nil || timer.completed ? Color.orange : Color.white.opacity(timer.hovered || timer.pinned ? 1 : 0.8))
+        .frame(width: 40, height: 32)
+        .background {
+            if item != nil {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(.orange.opacity(0.11))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.orange.opacity(0.20), lineWidth: 0.6))
+            }
+        }
+        .frame(width: 30, height: 30)
+        .background {
+            if item == nil { ControlBezel(active: timer.pinned || timer.hovered).padding(0.75) }
+        }
+        .contentShape(Rectangle())
+    }
+
     var utilityRow: some View {
         HStack(spacing: 8) {
             Button {
@@ -3485,13 +3526,7 @@ struct IslandView: View {
                 sound.pinned = false
                 sound.hovered = false
             } label: {
-                Image(systemName: timer.completed ? "timer.circle.fill" : "timer")
-                    .symbolEffect(.pulse, options: .repeating, isActive: timer.completed && !reduceMotion)
-                    .foregroundColor(timer.completed ? .orange : .white.opacity(timer.timers.isEmpty && !timer.hovered && !timer.pinned ? 0.8 : 1))
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 30, height: 30)
-                    .background { ControlBezel(active: timer.pinned || timer.hovered).padding(0.75) }
-                    .contentShape(Rectangle())
+                timerBadge
             }
             .background {
                 ControlScrollInput(wheelStep: 1) { minutes in
@@ -3502,7 +3537,7 @@ struct IslandView: View {
             }
             .help("Scroll to adjust minutes · Click to pin timer controls")
             .accessibilityLabel("Timer controls")
-            .accessibilityValue(timer.adding ? "\(timer.customMinutes) minutes" : fmt(timer.current?.remaining ?? 0))
+            .accessibilityValue(timer.adding && (timer.hovered || timer.pinned) ? "\(timer.customMinutes) minutes, \(timer.customSeconds) seconds" : timer.displayTimer?.previewLabel ?? "No timer")
             .accessibilityAdjustableAction { direction in
                 showTimerControls()
                 switch direction {
@@ -3572,7 +3607,7 @@ struct IslandView: View {
             }
         }
         .onChange(of: timer.hovered || timer.pinned) { _, isOpen in
-            if !isOpen { timer.resetDuration() }
+            if !isOpen { timer.dismissEditor() }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: timer.hovered || timer.pinned)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: sound.hovered || sound.pinned)
@@ -4096,7 +4131,7 @@ private struct FullPlayer: View {
 }
 
 // MARK: - Panel + App
-// The capsule is optional. Keep the same menu and all its live state available
+// The menu bar icon is optional. Keep the same menu and all its live state available
 // from the open island even when the status item has been removed.
 @MainActor
 final class IslandMenuBar: NSObject {
@@ -4108,15 +4143,74 @@ final class IslandMenuBar: NSObject {
     override init() {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
-        item.behavior = [.removalAllowed]
+        // macOS 26+ has its own per-app control. A second hide switch would
+        // leave the icon missing even when the user allows it in Settings.
+        item.behavior = Self.usesSystemMenuControls ? [] : [.removalAllowed]
         // AppKit saves visibility and position together, including manual removal.
-        item.autosaveName = "NotchIsland"
-        item.button?.image = NSImage(systemSymbolName: "capsule.fill", accessibilityDescription: "Notcha")
+        Self.migrateStatusPreferences(.standard)
+        item.autosaveName = "Notcha"
+        item.button?.image = Self.menuIcon()
+        item.button?.setAccessibilityLabel("Notcha")
         item.button?.toolTip = "Notcha"
         item.menu = menu
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "Set Up Features…", action: #selector(showGuide), keyEquivalent: "").target = self
         menu.addItem(.separator())
+    }
+
+    // A template of the titanium mark stays legible on both menu bar styles.
+    static func menuIcon() -> NSImage {
+        let icon = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            let mark = NSBezierPath()
+            mark.move(to: NSPoint(x: 0.5, y: 15.5))
+            mark.line(to: NSPoint(x: 3.8, y: 2.5))
+            mark.line(to: NSPoint(x: 5, y: 2.5))
+            mark.line(to: NSPoint(x: 5.25, y: 3.2))
+            mark.line(to: NSPoint(x: 6.4, y: 3.2))
+            mark.line(to: NSPoint(x: 6.8, y: 2.5))
+            mark.line(to: NSPoint(x: 7.5, y: 2.5))
+            mark.line(to: NSPoint(x: 12.15, y: 10.4))
+            mark.line(to: NSPoint(x: 14.05, y: 2.5))
+            mark.line(to: NSPoint(x: 17.5, y: 2.5))
+            mark.line(to: NSPoint(x: 14.3, y: 15.5))
+            mark.line(to: NSPoint(x: 10.95, y: 15.5))
+            mark.line(to: NSPoint(x: 5.95, y: 7.4))
+            mark.line(to: NSPoint(x: 3.95, y: 15.5))
+            mark.close()
+            NSColor.black.setFill()
+            mark.fill()
+            return true
+        }
+        icon.isTemplate = true
+        icon.accessibilityDescription = "Notcha"
+        return icon
+    }
+
+    static var usesSystemMenuControls: Bool {
+        if #available(macOS 26, *) { return true }
+        return false
+    }
+
+    static func openSystemMenuControls() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // AppKit keys the user's hidden state and position by autosave name.
+    // Keep that choice across the rename, without changing Control Center
+    // or registering a second item. A later user choice must always win.
+    static func migrateStatusPreferences(_ defaults: UserDefaults) {
+        let marker = "menuBar.migratedToNotcha"
+        guard !defaults.bool(forKey: marker) else { return }
+        for key in ["Visible", "VisibleCC", "Preferred Position", "Preferred PositionCC"] {
+            let prefix = "NSStatusItem " + key + " "
+            if let previous = defaults.object(forKey: prefix + "NotchIsland"),
+               defaults.object(forKey: prefix + "Notcha") == nil {
+                defaults.set(previous, forKey: prefix + "Notcha")
+            }
+        }
+        defaults.set(true, forKey: marker)
     }
 
     @objc func showGuide() {
@@ -4159,22 +4253,54 @@ struct MenuBarSettings: View {
     @LyricState private var visible = true
 
     var body: some View {
+        MenuBarControls(visible: Binding(get: { visible }, set: { item.isVisible = $0 }),
+                        systemManaged: IslandMenuBar.usesSystemMenuControls,
+                        openSystemSettings: IslandMenuBar.openSystemMenuControls,
+                        setup: setup, close: close)
+            .onReceive(item.publisher(for: \.isVisible, options: [.initial, .new])) { visible = $0 }
+    }
+}
+
+struct MenuBarControls: View {
+    @Binding var visible: Bool
+    let systemManaged: Bool
+    let openSystemSettings: () -> Void
+    let setup: (() -> Void)?
+    let close: () -> Void
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Image(systemName: "capsule.fill")
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(Color.accentColor.gradient, in: RoundedRectangle(cornerRadius: 8))
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable().interpolation(.high)
+                    .frame(width: 36, height: 36)
                     .accessibilityHidden(true)
-                Toggle("Show Notcha in the menu bar", isOn: Binding(
-                    get: { visible }, set: { item.isVisible = $0 }
-                ))
-                .toggleStyle(.switch)
-                .accessibilityIdentifier("notchisland.menuBar")
+                if systemManaged {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Menu bar icon").font(.headline)
+                        Text(visible ? "Managed by macOS" : "Hidden in Notcha")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    if visible {
+                        Button("Open Menu Bar…", action: openSystemSettings)
+                            .accessibilityIdentifier("notcha.menuBar.open")
+                    } else {
+                        Button("Restore Icon") { visible = true }
+                            .accessibilityIdentifier("notcha.menuBar.restore")
+                    }
+                } else {
+                    Toggle("Show Notcha in the menu bar", isOn: $visible)
+                        .toggleStyle(.switch)
+                        .accessibilityIdentifier("notchisland.menuBar")
+                }
             }
             .padding(14)
             .background(.background, in: RoundedRectangle(cornerRadius: 12))
-            Text("Right-click the open island to get back to Settings or use the full menu.")
+            Text(systemManaged
+                 ? (visible ? "Open Menu Bar Controls and switch Notcha on or off. Right-click the open island to return here."
+                            : "Restore the icon hidden by a previous version. Then use Menu Bar Controls in System Settings to show or hide Notcha.")
+                 : "Right-click the open island to get back to Settings or use the full menu.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 4)
             HStack {
@@ -4185,7 +4311,6 @@ struct MenuBarSettings: View {
         }
         .padding(20)
         .frame(width: 400)
-        .onReceive(item.publisher(for: \.isVisible, options: [.initial, .new])) { visible = $0 }
     }
 }
 
@@ -4286,6 +4411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let companions = CompanionCenter()
     let shelf = IslandShelfPanel()
     let camera = IslandCamera()
+    let countdown = IslandTimer()
     var panel: NotchPanel!
     private let readiness = IslandReadiness()
     private var launched = false
@@ -4385,7 +4511,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configureStudy()
         study.start()
         panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, activities: activities, companions: companions,
-                                                              g: g, shelf: shelf, camera: camera, weather: weather))
+                                                              g: g, timer: countdown, shelf: shelf, camera: camera, weather: weather))
         panel.orderFrontRegardless()
         observeFullScreen()
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,

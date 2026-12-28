@@ -155,6 +155,15 @@ final class IslandChat: ObservableObject {
         self.preferences = preferences
     }
 
+    var setupState: GuideRow.ChatState? {
+        if activity == .authorizing || activity == .loading || activity == .signingOut { return .checking }
+        if issue == .keychain { return .verify }
+        if issue == .expired || issue == .invalidLogin || issue == .noPlan || issue == .noModels { return .reconnect }
+        guard loaded else { return nil }
+        guard connected else { return .signedOut }
+        if issue == .limit { return .limit }
+        return ready ? .connected : .verify
+    }
     var connected: Bool { session != nil }
     var ready: Bool { connected && !models.isEmpty && issue != .expired && issue != .noPlan && issue != .invalidLogin }
     var busy: Bool { activity != .idle }

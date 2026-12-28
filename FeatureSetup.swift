@@ -21,14 +21,14 @@ enum GuidePage: Int, CaseIterable, Identifiable {
 
 struct GuideRow: Identifiable, Equatable {
     enum Feature: String {
-        case clipboard, screenshots, paste, study, answers
+        case clipboard, screenshots, study, answers
         case music, spotify, youtube, lighting
         case weather, camera, events, downloads, chat
     }
     enum Action: Equatable {
-        case none, start(Companion), manageClipboard, snap, paste, capture, study, answers
-        case player(MusicPlayer), youtube, seek, testAudio, weather, camera, calendar, downloads, chat
-        case privacy(String), revealSnap
+        case none, start(Companion), manageClipboard, snap, capture, study, answers
+        case player(MusicPlayer), youtube, seek, testAudio, weather, weatherPage, camera, calendar, downloads, chat
+        case privacy(String)
     }
     let id: Feature
     let symbol: String
@@ -36,17 +36,39 @@ struct GuideRow: Identifiable, Equatable {
     let detail: String
     let button: String
     let action: Action
-    let ready: Bool
+    enum Status: String {
+        case ready = "Ready", enabled = "Enabled", allowed = "Allowed", saved = "Saved"
+        case connected = "Connected", verified = "Tested"
+        case checking = "Checking…", waiting = "Waiting", off = "Off", paused = "Paused"
+        case setup = "Not set up", review = "Needs attention", permission = "Needs access"
+        case blocked = "Blocked", closed = "App closed", missing = "Not installed"
+        case test = "Not tested", partial = "Playback only", unavailable = "Unavailable"
+        case verify = "Check setup", limit = "Usage limit"
+        var confirmed: Bool {
+            switch self {
+            case .ready, .enabled, .allowed, .saved, .connected, .verified: true
+            default: false
+            }
+        }
+        var attention: Bool {
+            switch self {
+            case .paused, .review, .blocked, .permission, .limit, .unavailable, .partial: true
+            default: false
+            }
+        }
+    }
+    let status: Status
+    var ready: Bool { status.confirmed }
 
     init(_ id: Feature, _ symbol: String, _ title: String, _ detail: String,
-         _ button: String, _ action: Action = .none, ready: Bool = false) {
+         _ button: String, _ action: Action = .none, status: Status = .setup) {
         self.id = id
         self.symbol = symbol
         self.title = title
         self.detail = detail
         self.button = button
         self.action = action
-        self.ready = ready
+        self.status = status
     }
 }
 
@@ -55,12 +77,10 @@ struct GuideRow: Identifiable, Equatable {
 struct ToolSetupStatus {
     enum Clipboard: String { case running, paused, firstCopy, ask, denied }
     enum Folder: String { case ready, folder, destination, starting, paused }
-    enum Shortcut: String { case allowed, off, conflict, permission, waiting }
     var answers: StudyAnswerStatus?
     var copyFailed = false
     var clipboard: Clipboard?
     var folder: Folder?
-    var shortcut: Shortcut?
 
     mutating func update(_ app: Companion, response: Data?) {
         let label = response.flatMap { $0.count <= 64 ? String(data: $0, encoding: .utf8) : nil } ?? ""
@@ -69,12 +89,14 @@ struct ToolSetupStatus {
         if app == .snapPaste {
             let parts = label.components(separatedBy: "|")
             folder = nil
-            shortcut = nil
-            copyFailed = parts.count == 3 && parts[2] == "failed"
-            if parts.count == 2 || copyFailed, let f = Folder(rawValue: parts[0]), let s = Shortcut(rawValue: parts[1]) {
-                folder = f
-                shortcut = s
-            }
+            copyFailed = false
+            // Older v2 helpers can report a shortcut status in field 2. Validate
+            // its format, but only folder access and copy results affect setup.
+            guard parts.count == 2 || (parts.count == 3 && parts[2] == "failed"),
+                  ["off", "allowed", "conflict", "permission", "waiting"].contains(parts[1]),
+                  let state = Folder(rawValue: parts[0]) else { return }
+            folder = state
+            copyFailed = parts.count == 3
         }
     }
 
@@ -89,17 +111,17 @@ struct ToolSetupStatus {
         } else {
             switch clipboard {
             case .running:
-                rows.append(.init(.clipboard, clip, history, "Copy text with ⌘C, then open History and pick the new entry.", "Open", .manageClipboard, ready: true))
+                rows.append(.init(.clipboard, clip, history, "Copy text with ⌘C, then open History and pick the new entry.", "Open", .manageClipboard, status: .ready))
             case .firstCopy:
-                rows.append(.init(.clipboard, clip, history, "Copy a word and allow pasting if asked. Check History for the new word.", "Open", .manageClipboard))
+                rows.append(.init(.clipboard, clip, history, "Copy a word and allow pasting if asked. Check History for the new word.", "Open", .manageClipboard, status: .enabled))
             case .paused:
-                rows.append(.init(.clipboard, clip, history, "Click Open, then click ▶ in History to resume copying.", "Open", .manageClipboard))
+                rows.append(.init(.clipboard, clip, history, "Click Open, then click ▶ in History to resume copying.", "Open", .manageClipboard, status: .paused))
             case .ask:
-                rows.append(.init(.clipboard, clip, history, "macOS may ask about pasting when you copy. Review access for Clipboard History in Settings.", "Settings", .privacy("")))
+                rows.append(.init(.clipboard, clip, history, "macOS may ask about pasting when you copy. Review access for Clipboard History in Settings.", "Settings", .privacy(""), status: .permission))
             case .denied:
-                rows.append(.init(.clipboard, clip, history, "Paste access is off. Check Clipboard History in Privacy & Security.", "Settings", .privacy("")))
+                rows.append(.init(.clipboard, clip, history, "Paste access is off. Check Clipboard History in Privacy & Security.", "Settings", .privacy(""), status: .blocked))
             case nil:
-                rows.append(.init(.clipboard, clip, history, "Checking the connection. Open History to see your list.", "Open", .manageClipboard))
+                rows.append(.init(.clipboard, clip, history, "Checking the connection. Open History to see your list.", "Open", .manageClipboard, status: .checking))
             }
         }
         let snap = "camera.viewfinder"
@@ -110,65 +132,52 @@ struct ToolSetupStatus {
         } else {
             switch folder {
             case .ready where copyFailed:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Last copy failed. Click Setup to retry or take another screenshot.", "Setup", .snap))
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Last copy failed. Click Setup to retry or take another screenshot.", "Setup", .snap, status: .review))
             case .ready:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Press ⇧⌘4 and drag. When the screenshot saves, paste with ⌘V.", "Setup", .snap, ready: true))
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Press ⇧⌘4 and drag. Paste with ⌘V once it saves.", "Manage", .snap, status: .ready))
             case .folder:
                 rows.append(.init(.screenshots, snap, "SnapPaste", "Click Set Up → Choose Folder. Select the folder where screenshots are saved.", "Set Up", .snap))
             case .destination:
                 rows.append(.init(.screenshots, snap, "SnapPaste", "Press ⇧⌘5. Choose Options → Save to → Desktop or another folder, then press Escape.", "Set Up", .snap))
             case .paused:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Click Set Up → Resume to copy new screenshots again.", "Set Up", .snap))
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Click Set Up → Resume to copy new screenshots again.", "Set Up", .snap, status: .paused))
             case .starting:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Allow access to the screenshot folder if macOS asks.", "Checking…"))
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Allow access to the screenshot folder if macOS asks.", "Checking…", status: .checking))
             case nil:
-                rows.append(.init(.screenshots, snap, "SnapPaste", "Check the screenshot folder and shortcut in SnapPaste.", "Set Up", .snap))
+                rows.append(.init(.screenshots, snap, "SnapPaste", "Check the screenshot folder in SnapPaste.", "Set Up", .snap, status: .checking))
             }
-        }
-        let paste = "Control–V  ·  Optional"
-        if !active || folder != .ready {
-            rows.append(.init(.paste, "keyboard", paste, "Set up SnapPaste first. You can paste with ⌘V without enabling this shortcut.", "Optional"))
-        } else if shortcut == .allowed {
-            rows.append(.init(.paste, "keyboard", paste, "SnapPaste can send the paste command to the active app.", "Allowed", ready: true))
-        } else if shortcut == .waiting {
-            rows.append(.init(.paste, "keyboard", paste, "Permission granted. Take a screenshot to activate Control–V.", "Waiting"))
-        } else if shortcut == .conflict {
-            rows.append(.init(.paste, "keyboard", paste, "Control–V is in use. Check other shortcuts or paste with ⌘V.", "Setup", .snap))
-        } else if shortcut == .permission {
-            let pane: String
-            if #available(macOS 27.3, *) { pane = "System & App Protection Override" }
-            else { pane = "Accessibility" }
-            rows.append(.init(.paste, "keyboard", paste, "In \(pane), allow SnapPaste for the apps where you paste.", "Allow", .paste))
-        } else {
-            rows.append(.init(.paste, "keyboard", paste, "To change the shortcut, use Setup → Controls → Control-V in SnapPaste.", "Set Up", .snap))
         }
         let book = "book.closed"
         let studyName = "Margin Study"
         if !online.contains(.study) {
             rows.append(.init(.study, book, studyName, "Select a question with ⌃⌥R and see the answer in the island.", "Start", .start(.study)))
         } else if study == .ready {
-            rows.append(.init(.study, book, "Study capture", guidance, "Ready", ready: true))
+            rows.append(.init(.study, book, "Study capture", guidance, "Ready", status: .ready))
         } else if study == .screenPermission {
-            rows.append(.init(.study, book, studyName, "Allow Screen Recording so Margin Study can read the area you select.", "Allow", .capture))
+            rows.append(.init(.study, book, studyName, guidance, "Allow", .capture, status: .permission))
         } else {
-            rows.append(.init(.study, book, studyName, guidance, "Set Up", .study))
+            rows.append(.init(.study, book, studyName, guidance, "Set Up", .study, status: .review))
         }
         if online.contains(.study) {
             let button: String
+            let status: GuideRow.Status
             switch answers {
-            case .signIn: button = "Sign In"
-            case .addKey: button = "Add Key"
-            case .appleText, .appleVision, .planReady, .keySaved: button = "Review"
-            case .unavailable: button = "Choose"
-            default: button = "Check"
+            case .signIn: (button, status) = ("Sign In", .setup)
+            case .addKey: (button, status) = ("Add Key", .setup)
+            case .appleText, .appleVision, .planReady: (button, status) = ("Review", .ready)
+            case .keySaved: (button, status) = ("Review", .saved)
+            case .planPaused: (button, status) = ("Review", .paused)
+            case .unavailable: (button, status) = ("Choose", .unavailable)
+            case .checkPlan, .checkKey: (button, status) = ("Check", .verify)
+            case nil: (button, status) = ("Check", .checking)
             }
             rows.append(.init(.answers, "text.bubble", "Study answers",
                 answers?.explanation ?? "Check your provider or try an offline sample. No screen content is needed.",
-                button, .answers))
+                button, .answers, status: status))
         }
         return rows.map { row in
             guard case .start(let app) = row.action, starting.contains(app) else { return row }
-            return .init(row.id, row.symbol, row.title, "Waiting for a reply from the built-in tool.", "Connecting…")
+            return .init(row.id, row.symbol, row.title, "Waiting for a reply from the built-in tool.", "Connecting…", status: .checking)
         }
     }
 }
@@ -195,11 +204,12 @@ enum MusicAuthorization: Equatable {
         let id: GuideRow.Feature = player == .music ? .music : .spotify
         let icon = player == .music ? "music.note" : "waveform"
         switch self {
-        case .missing: return .init(id, icon, player.label, "Install the desktop app if you use this player.", "Optional")
-        case .closed: return .init(id, icon, player.label, "Click Open. Once the app launches, return here and click Allow.", "Open", .player(player))
-        case .granted: return .init(id, icon, player.label, "Play a song and hover at the top center to see the controls.", "Allowed", ready: true)
-        case .denied: return .init(id, icon, player.label, "In Automation, allow Notcha to control \(player.label).", "Settings", .privacy("Automation"))
-        case .ask, .unavailable: return .init(id, icon, player.label, "Allow Automation for track info and playback controls.", "Allow", .player(player))
+        case .missing: return .init(id, icon, player.label, "Install the desktop app if you use this player.", "Optional", status: .missing)
+        case .closed: return .init(id, icon, player.label, "Open the player so Notcha can check its Automation permission.", "Open", .player(player), status: .closed)
+        case .granted: return .init(id, icon, player.label, "Play a song and hover at the top center to see the controls.", "Allowed", status: .allowed)
+        case .denied: return .init(id, icon, player.label, "In Automation, allow Notcha to control \(player.label).", "Settings", .privacy("Automation"), status: .blocked)
+        case .unavailable: return .init(id, icon, player.label, "Wait for the player to open, then check access again.", "Retry", .player(player), status: .verify)
+        case .ask: return .init(id, icon, player.label, "Allow Automation for track info and playback controls.", "Allow", .player(player), status: .permission)
         }
     }
 }
@@ -207,39 +217,60 @@ enum MusicAuthorization: Equatable {
 extension GuideRow {
     static func musicRows(players: [MusicPlayer: MusicAuthorization], requesting: MusicPlayer?,
                           youtubeInstalled: Bool, hasAccess: Bool, canSeek: Bool,
-                          testing: Bool, audioWorked: Bool) -> [GuideRow] {
+                          testing: Bool, audioWorked: Bool, audioFailed: Bool = false) -> [GuideRow] {
         var result = [MusicPlayer.music, .spotify].map { player -> GuideRow in
             if requesting == player || players[player] == nil {
                 return .init(player == .music ? .music : .spotify, "music.note", player.label,
-                             requesting == player ? "Respond to the macOS prompt." : "Checking Automation access…", "Checking")
+                             requesting == player ? "Respond to the macOS prompt." : "Checking Automation access…", "Checking", status: .checking)
             }
             return (players[player] ?? .unavailable).row(player)
         }
         let youtube = "YouTube Music"
         if !youtubeInstalled {
-            result.append(.init(.youtube, "play.rectangle", youtube, "In Safari, open music.youtube.com and choose File → Add to Dock.", "Optional"))
+            result.append(.init(.youtube, "play.rectangle", youtube, "In Safari, open music.youtube.com and choose File → Add to Dock.", "Optional", status: .missing))
         } else if !hasAccess {
-            result.append(.init(.youtube, "play.rectangle", youtube, "Allow Notcha to read and control the Safari web app. Choose just YouTube Music if prompted.", "Allow", .youtube))
+            result.append(.init(.youtube, "play.rectangle", youtube, "Allow Notcha to read and control the Safari web app. Choose just YouTube Music if prompted.", "Allow", .youtube, status: .permission))
         } else if !canSeek {
-            result.append(.init(.youtube, "play.rectangle", youtube, "To jump to lyrics, allow Notcha to click the YouTube Music timeline.", "Allow", .seek))
+            result.append(.init(.youtube, "play.rectangle", youtube, "To jump to lyrics, allow Notcha to click the YouTube Music timeline.", "Allow", .seek, status: .partial))
         } else {
-            result.append(.init(.youtube, "play.rectangle", youtube, "The Safari web app can connect automatically.", "Allowed", ready: true))
+            result.append(.init(.youtube, "play.rectangle", youtube, "The Safari web app can connect automatically.", "Allowed", status: .allowed))
         }
         let audio = "Beat lighting"
         if testing {
-            result.append(.init(.lighting, "waveform.path", audio, "Allow system audio if prompted. Keep your music playing.", "Listening"))
+            result.append(.init(.lighting, "waveform.path", audio, "Allow system audio if prompted. Keep your music playing.", "Listening", status: .checking))
         } else if audioWorked {
-            result.append(.init(.lighting, "waveform.path", audio, "Detected audio from your player. The test has stopped.", "Ready", ready: true))
+            result.append(.init(.lighting, "waveform.path", audio, "Notcha detected music from a player in this session.", "Retest", .testAudio, status: .verified))
+        } else if audioFailed {
+            result.append(.init(.lighting, "waveform.path", audio, "No music detected. Check system audio access and play a song.", "Retest", .testAudio, status: .review))
         } else {
-            result.append(.init(.lighting, "waveform.path", audio, "Play a song, then test system audio for a few seconds. Nothing is saved.", "Test", .testAudio))
+            result.append(.init(.lighting, "waveform.path", audio, "Play a song, then test system audio for a few seconds. Nothing is saved.", "Test", .testAudio, status: .test))
         }
         return result
+    }
+
+    enum ChatState {
+        case signedOut, saved, connected, checking, limit, reconnect, verify
+        var row: GuideRow {
+            let status: Status
+            let detail: String
+            switch self {
+            case .signedOut: (status, detail) = (.setup, "Open ChatGPT in the island and sign in with your account.")
+            case .saved: (status, detail) = (.saved, "Sign-in saved on this Mac. Open chat to verify access.")
+            case .connected: (status, detail) = (.connected, "Signed in with models available. Plan usage limits apply.")
+            case .checking: (status, detail) = (.checking, "Checking your sign-in. No message is sent.")
+            case .limit: (status, detail) = (.limit, "Signed in. Check your plan usage before asking again.")
+            case .reconnect: (status, detail) = (.review, "Open chat to reconnect your account or review access.")
+            case .verify: (status, detail) = (.verify, "Open chat to check your saved sign-in and available models.")
+            }
+            return .init(.chat, "bubble.left.and.bubble.right", "ChatGPT", detail, "Open", .chat, status: status)
+        }
     }
 
     static func extras(location: CLAuthorizationStatus, local: Bool, askingLocation: Bool,
                        camera: AVAuthorizationStatus, checkingCamera: Bool, events: EKAuthorizationStatus,
                        enabled: Bool, waiting: Bool, downloads: Bool, reading: Date? = nil,
-                       updating: Bool = false, weatherProblem: String? = nil) -> [GuideRow] {
+                       updating: Bool = false, weatherProblem: String? = nil,
+                       alternateWeather: String? = nil, chat: ChatState = .signedOut) -> [GuideRow] {
         var result = [GuideRow]()
         let blocked = location == .denied || location == .restricted
         let usesLocation = local && location == .authorizedAlways
@@ -247,27 +278,41 @@ extension GuideRow {
             (0...1800).contains(Date().timeIntervalSince($0))
         } == true
         let stamp = reading.map { "Last reading " + $0.formatted(date: .omitted, time: .shortened) + "." }
-        let description = blocked ? "Enable Location Services for Notcha, or choose a city in Weather Settings." :
-            usesLocation ? (weatherProblem ?? (updating ? "Updating weather…" : stamp ?? "No forecast yet. Retry to get a reading.")) :
-            "Use your location for weather. Open-Meteo receives rounded coordinates."
-        let pending = askingLocation || (usesLocation && updating)
-        result.append(.init(.weather, "cloud.sun", "Local weather", description,
-            blocked ? "Settings" : pending ? "Waiting" : fresh ? "Current" : usesLocation ? "Retry" : "Use Location",
-            pending || fresh ? .none : blocked ? .privacy("LocationServices") : .weather,
-            ready: fresh && !pending))
+        if let alternateWeather {
+            let detail = weatherProblem ?? (updating ? "Updating weather…" : stamp ?? "Waiting for the first reading.")
+            result.append(.init(.weather, "cloud.sun", "Weather", alternateWeather + " · " + detail,
+                                "Open", .weatherPage, status: weatherProblem != nil ? .review : .enabled))
+        } else {
+            let description = blocked ? "Enable Location Services for Notcha or choose a city in Weather." :
+                usesLocation ? (weatherProblem ?? (updating ? "Updating weather…" : stamp ?? "Location allowed. Retry to get a reading.")) :
+                "Use your location for weather. Open-Meteo receives rounded coordinates."
+            let pending = askingLocation || (usesLocation && updating)
+            let status: Status = blocked ? .blocked : fresh ? .ready : weatherProblem != nil ? .review :
+                usesLocation ? .allowed : pending ? .waiting : .setup
+            result.append(.init(.weather, "cloud.sun", "Local weather", description,
+                blocked ? "Settings" : pending ? "Waiting" : fresh ? "Current" : usesLocation ? "Retry" : "Use Location",
+                pending || fresh ? .none : blocked ? .privacy("LocationServices") : .weather, status: status))
+        }
         let approved = camera == .authorized
-        result.append(.init(.camera, "camera", "Camera mirror", "Preview your camera in the island. No photos or video are saved.",
+        let cameraStatus: Status = approved ? .allowed : checkingCamera ? .waiting : camera == .notDetermined ? .permission : .blocked
+        result.append(.init(.camera, "camera", "Camera mirror",
+                            approved ? "Click the camera for a live mirror. Press Escape to close it." :
+                            "Allow the camera for a live mirror. No photos or video are saved.",
                             approved ? "Allowed" : checkingCamera ? "Waiting" : camera == .notDetermined ? "Allow" : "Settings",
-                            approved || checkingCamera ? .none : camera == .notDetermined ? .camera : .privacy("Camera"), ready: approved))
+                            approved || checkingCamera ? .none : camera == .notDetermined ? .camera : .privacy("Camera"), status: cameraStatus))
         let manage = events == .denied || events == .restricted
-        result.append(.init(.events, "calendar", "Upcoming events", "Show event titles and times. macOS requires full calendar access to read them.",
-                            enabled ? "Ready" : waiting ? "Waiting" : manage ? "Settings" : "Enable",
-                            enabled || waiting ? .none : manage ? .privacy("Calendars") : .calendar, ready: enabled))
+        let active = enabled && events == .fullAccess
+        let detail = active ? "Event titles and start times appear before meetings." :
+            events == .fullAccess ? "Calendar access is allowed. Enable event previews in the island." :
+            "Allow full calendar access to show upcoming event titles and times."
+        result.append(.init(.events, "calendar", "Upcoming events", detail,
+                            active ? "Ready" : waiting ? "Waiting" : manage ? "Settings" : "Enable",
+                            active || waiting ? .none : manage ? .privacy("Calendars") : .calendar,
+                            status: active ? .enabled : waiting ? .waiting : manage ? .blocked : .off))
         result.append(.init(.downloads, "arrow.down.circle", "Download progress",
-                            "Watch a folder you choose for new downloads.", downloads ? "Ready" : "Choose",
-                            downloads ? .none : .downloads, ready: downloads))
-        result.append(.init(.chat, "bubble.left.and.bubble.right", "ChatGPT",
-                            "Open the chat in your island and sign in with your own account.", "Open", .chat))
+                            downloads ? "Watching your chosen folder for new downloads." : "Choose the folder where your browser saves downloads.",
+                            downloads ? "Ready" : "Choose", downloads ? .none : .downloads, status: downloads ? .enabled : .setup))
+        result.append(chat.row)
         return result
     }
 }
@@ -304,6 +349,8 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
     private var checkingCamera = false
     private var audioCheck: Task<Void, Never>?
     private var audioWorked = false
+    private var failedAudioTest: Date?
+    private var savedChat: GuideRow.ChatState?
     private var generation = UUID()
     @Published private(set) var rows = [GuideRow]()
     @Published private(set) var message: String? {
@@ -324,8 +371,8 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
     func open() {
         if window == nil {
             tools = ToolSetupStatus()
+            savedChat = nil
             players.removeAll()
-            audioWorked = false
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 592),
                                   styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
@@ -420,7 +467,6 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                     guard let self, ticket == self.generation else { return }
                     self.pendingChecks.remove(app)
                     self.tools.update(app, response: data)
-                    if self.noticeAction == .revealSnap && (self.tools.shortcut == .allowed || self.tools.shortcut == .waiting) { self.message = nil }
                     if app == .study && self.noticeAction == .privacy("ScreenCapture") &&
                         self.companions.studyReadiness == .ready { self.message = nil }
                     if self.page == .tools { self.updateRows() }
@@ -439,6 +485,16 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                     self.youtubeInstalled = found
                     if self.page == .music { self.updateRows() }
                 }
+            }
+        } else if page == .extras, model.chat.setupState == nil, savedChat == nil {
+            // Check only whether a sign-in exists. Never start chat, send a request
+            // or prompt for a Keychain secret when reviewing other features.
+            savedChat = .checking
+            Task { [weak self] in
+                let state = await Task.detached { ChatVault.savedState() }.value
+                guard let self, ticket == self.generation else { return }
+                self.savedChat = state
+                if self.page == .extras { self.updateRows() }
             }
         }
         updateRows()
@@ -477,9 +533,12 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
             let access = youtubeInstalled && AXIsProcessTrusted()
             let seek = access && CGPreflightPostEventAccess()
             if seek && noticeAction == .privacy(YouTubeMusicApp.privacyPane) { message = nil }
+            let detected = model.lastAudioSignal > (failedAudioTest ?? .distantPast)
+            if detected && noticeAction == .privacy("ScreenCapture") { message = nil }
             next = GuideRow.musicRows(players: players, requesting: requesting, youtubeInstalled: youtubeInstalled,
                                       hasAccess: access, canSeek: seek,
-                                      testing: audioCheck != nil, audioWorked: audioWorked)
+                                      testing: audioCheck != nil, audioWorked: audioWorked || detected,
+                                      audioFailed: failedAudioTest != nil)
         case .extras:
             next = GuideRow.extras(location: weather.locationAccess, local: weather.automatic && !weather.apple,
                                    askingLocation: weather.phase == .asking,
@@ -487,7 +546,9 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                                    events: EKEventStore.authorizationStatus(for: .event), enabled: activities.calendarEnabled,
                                    waiting: activities.requestingCalendar, downloads: activities.watchingDownloads,
                                    reading: weather.lastReading, updating: weather.phase.busy,
-                                   weatherProblem: [.locationFailed, .networkFailed].contains(weather.phase) ? weather.status : nil)
+                                   weatherProblem: [.locationFailed, .networkFailed].contains(weather.phase) ? weather.status : nil,
+                                   alternateWeather: weather.apple || weather.city != nil ? weather.label : nil,
+                                   chat: model.chat.setupState ?? savedChat ?? .checking)
         }
         if next != rows { rows = next }
     }
@@ -526,12 +587,6 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
             }
         case .manageClipboard: openPage(.clipboard)
         case .snap: askHelper(.snapPaste, "setup")
-        case .paste:
-            askHelper(.snapPaste, "allowPaste")
-            message = "If SnapPaste isn’t listed, click Show App and add the selected app. Choose only the apps you paste into."
-            noticeAction = .revealSnap
-        case .revealSnap:
-            if let url = IslandTool.snapPaste.installed { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         case .capture:
             companions.requestStudyPermission()
             message = companions.studyGuidance
@@ -561,6 +616,7 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                 explainPlayerAccess()
             }
         case .testAudio: tryLighting()
+        case .weatherPage: openPage(.weather)
         case .weather:
             if weather.automatic && !weather.apple { weather.refresh(force: true) }
             else { weather.select(nil) }
@@ -595,17 +651,20 @@ final class InstallGuide: NSObject, ObservableObject, NSWindowDelegate {
                 return (routes.first { $0.hasOutput } ?? routes.first)?.player
             }.value
             guard !Task.isCancelled, let self else { return }
+            var heard = false
             if let player {
                 let check = BeatMeter()
                 check.configure(player)
                 defer { check.configure(nil) }
                 for _ in 0..<50 {
                     do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                    if check.levels(at: Date()).glow > 0.002 { self.audioWorked = true; break }
+                    if check.levels(at: Date()).glow > 0.002 { heard = true; break }
                 }
             }
             self.audioCheck = nil
-            if !self.audioWorked {
+            self.audioWorked = heard
+            self.failedAudioTest = heard ? nil : Date()
+            if !heard {
                 self.message = "No music detected. Play a song and check Screen & System Audio Recording, then test again."
                 self.noticeAction = .privacy("ScreenCapture")
             }
@@ -680,9 +739,8 @@ struct GuideContent: View {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle").foregroundStyle(.secondary)
                     Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
-                    if noticeAction == .revealSnap {
-                        Button("Show App") { perform(.revealSnap) }
-                    } else if case .privacy = noticeAction {
+                    if case .privacy = noticeAction {
+                        Spacer(minLength: 0)
                         Button("Settings") { perform(noticeAction) }
                     }
                 }.padding(.horizontal, 24).padding(.vertical, 8)
@@ -716,20 +774,24 @@ struct GuideContent: View {
                 .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(row.title).font(.system(size: 13, weight: .semibold))
+                HStack(spacing: 7) {
+                    Text(row.title).font(.system(size: 13, weight: .semibold))
+                    HStack(spacing: 3) {
+                        Image(systemName: row.ready ? "checkmark.circle.fill" :
+                              row.status.attention ? "exclamationmark.circle.fill" :
+                              row.status == .checking || row.status == .waiting ? "clock" : "circle")
+                            .accessibilityHidden(true)
+                        Text(row.status.rawValue)
+                    }
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(row.ready ? Color.green : row.status.attention ? .orange : .secondary)
+                    .fixedSize()
+                    .accessibilityIdentifier("setup.status." + row.id.rawValue)
+                }
                 Text(row.detail).font(.system(size: 12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).lineSpacing(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if row.action == .none {
-                HStack(spacing: 4) {
-                    if row.ready { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-                    Text(row.button).font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                }
-            } else {
-                if row.ready {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                        .accessibilityLabel("Ready")
-                }
+            if row.action != .none {
                 Button(row.button) { perform(row.action) }
                     .buttonStyle(.bordered).controlSize(.regular)
                     .accessibilityLabel(row.button + " " + row.title)
@@ -753,24 +815,24 @@ extension GuidePage {
         switch self {
         case .tools:
             [
-                ("Open the island", "Move your pointer all the way to the top center and pause. Click the clipboard icon for History and SnapPaste."),
+                ("Open the island", "Move your pointer all the way to the top center and pause. A running timer shows its time under the timer icon. Hover over the icon for controls."),
                 ("Try Clipboard History", "Click Enable. Copy a word with ⌘C and allow pasting if asked. Open History, click the word, then paste with ⌘V in another app."),
-                ("Try SnapPaste", "Click Enable. Press ⇧⌘5 and choose a folder under Options → Save to. Press Escape. Take a screenshot with ⇧⌘4, wait for it to save, then press ⌘V in Notes. Control–V is optional."),
+                ("Try SnapPaste", "Click Enable. Press ⇧⌘5 and choose a folder under Options → Save to. Press Escape. Take a screenshot with ⇧⌘4, wait for it to save, then press ⌘V in Notes."),
                 ("Try Margin Study", "Choose an answer provider. To select a question, allow Screen Recording for the app macOS names. Press ⌃⌥R and drag over a question. Click the book to see the answer again.")
             ]
         case .music:
             [
                 ("Apple Music or Spotify", "Click Open. Return here and choose Allow. If you see Settings, open Automation and turn on your player under Notcha."),
                 ("YouTube Music", "In Safari, visit music.youtube.com and choose File → Add to Dock. Open the new web app, then allow Notcha to control it. A normal browser tab won’t connect."),
-                ("Try a song", "Start a song, then pause your pointer at the top center. Use the triangle to open Now Playing. Choose your preferred player in the capsule → Default Music App."),
+                ("Try a song", "Start a song, then pause your pointer at the top center. Use the triangle to open Now Playing. Choose your preferred player in the N menu → Default Music App."),
                 ("Test beat lighting", "Keep music playing and click Test. Allow system audio if asked. The test listens for up to ten seconds and saves nothing.")
             ]
         case .extras:
             [
-                ("Weather and camera", "Use Location sends rounded coordinates to Open-Meteo. You can also choose a city in Weather. The camera opens only when you click its icon."),
+                ("Weather and camera", "Use Location sends rounded coordinates to Open-Meteo. You can also choose a city in Weather. Click the camera to open the mirror. Press Escape to close it."),
                 ("Events and downloads", "Enable calendar access for upcoming events. Choose the folder where your browser saves files to see download progress."),
                 ("ChatGPT", "Click Open and sign in with your own account. Margin Study has a separate choice of answer provider."),
-                ("Return to setup", "Click the menu bar capsule → Set Up Features. If it’s hidden, right-click the open island → Settings → Set Up Features.")
+                ("Return to setup", "Click the N in the menu bar → Set Up Features. If it’s hidden, right-click the open island → Settings → Set Up Features.")
             ]
         }
     }

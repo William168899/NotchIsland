@@ -20,6 +20,5 @@
     <key>NSDownloadsFolderUsageDescription</key><string>SnapPaste watches your screenshot folder and copies newly saved screenshots.</string>
     <key>NSNetworkVolumesUsageDescription</key><string>SnapPaste needs access to the folder where you save your screenshots.</string>
     <key>NSRemovableVolumesUsageDescription</key><string>SnapPaste needs access to the folder where you save your screenshots.</string>
-    <key>NSAccessibilityUsageDescription</key><string>SnapPaste sends Command-V to the active app when you press Control-V.</string>
 </dict>
 </plist>

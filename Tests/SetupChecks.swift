@@ -5,7 +5,7 @@ import Foundation
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("Notch Setup " + UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
-        let demo = root.appendingPathComponent("Extracted/NotchIsland.app")
+        let demo = root.appendingPathComponent("Extracted/Notcha.app")
         let app = root.appendingPathComponent("Applications/NotchIsland.app")
         let job = root.appendingPathComponent("Library/LaunchAgents/com.local.notchisland.plist")
         func bundle(_ path: URL, version: String) throws {
@@ -34,14 +34,18 @@ import Foundation
         try Data().write(to: job)
         let upgrade = try plan()
         precondition(upgrade.updating && !upgrade.repair && !upgrade.downgrade)
-        try fm.removeItem(at: path)
+        let renamed = root.appendingPathComponent("Applications/Notcha.app")
+        try fm.moveItem(at: app, to: renamed)
+        let updated = try plan()
+        precondition(updated.updating && !updated.repair && updated.current == upgrade.current)
+        try fm.removeItem(at: renamed.appendingPathComponent("Contents/MacOS/NotchIsland"))
         let noBinary = try plan()
         precondition(noBinary.repair)
         precondition(SetupPlan.version("2.0") == SetupPlan.version("2.0.0"))
         for invalid in ["", "2.a", "v2", "2..0", "99999999999999999999999.0.0"] {
             precondition(SetupPlan.version(invalid) == nil)
         }
-        try checkCleanup(root: root, installed: app)
+        try checkCleanup(root: root, installed: renamed)
         let check = root.appendingPathComponent("dummy.sh")
         try Data("""
             [[ "$HOME" == "$PWD" ]] && exit 80
@@ -83,7 +87,7 @@ import Foundation
             return url
         }
         try fm.removeItem(at: installed)
-        _ = try fixture(applications, "NotchIsland", "2.0.1")
+        _ = try fixture(applications, "Notcha", "2.0.1")
         let installer = try fixture(downloads, "NotchIsland Setup 2", "2.0.1", setup: true)
         let old = try fixture(applications, "NotchIsland copy", "1.2.1")
         let duplicate = try fixture(downloads, "NotchIsland (1)", "2.0.1")

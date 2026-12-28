@@ -71,6 +71,8 @@ private final class ProbeFixture: NSObject, NSXPCListenerDelegate, NotchCompanio
         precondition((expected.message == nil) == (expected == .connected))
     }
     verify(.clipboard, "firstCopy", .connected)
+    verify(.snapPaste, "ready|off", .connected)
+    verify(.snapPaste, "ready|off|failed", .connected)
     verify(.snapPaste, "ready|permission|failed", .connected)
     verify(.study, "signIn", .connected)
     verify(.clipboard, "running", .incompatible, version: Data("1".utf8))
@@ -95,7 +97,7 @@ private final class ProbeFixture: NSObject, NSXPCListenerDelegate, NotchCompanio
     let home = fm.temporaryDirectory.appendingPathComponent("Notch test \(UUID().uuidString)", isDirectory: true)
     defer { try? fm.removeItem(at: home) }
     let plist = home.appendingPathComponent("Library/LaunchAgents/\(id).plist")
-    let binary = home.appendingPathComponent("Applications/NotchIsland.app/Contents/MacOS/NotchIsland")
+    let binary = home.appendingPathComponent("Applications/Notcha.app/Contents/MacOS/NotchIsland")
     for url in [binary, plist] {
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     }
@@ -136,6 +138,7 @@ private final class ProbeFixture: NSObject, NSXPCListenerDelegate, NotchCompanio
         let suffix = name + ".app/Contents/MacOS/" + exe
         func candidate(_ path: String) -> Bool { RelocatedHelper.isCandidate(path, executable: exe, name: name) }
         precondition(candidate(folder + suffix))
+        precondition(candidate(folder + "Notcha.app/Contents/Helpers/" + suffix))
         precondition(candidate(folder + "NotchIsland.app/Contents/Helpers/" + suffix))
         precondition(!candidate("/Users/example/Downloads/" + suffix))
         precondition(!candidate(folder + "Another.app/Contents/Helpers/" + suffix))

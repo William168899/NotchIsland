@@ -176,7 +176,7 @@ enum CompanionProbe {
                 let valid: Bool
                 switch app {
                 case .clipboard: valid = status.clipboard != nil
-                case .snapPaste: valid = status.folder != nil && status.shortcut != nil
+                case .snapPaste: valid = status.folder != nil
                 case .study: valid = status.answers != nil
                 }
                 done(valid ? .connected : .invalidStatus)

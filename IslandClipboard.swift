@@ -180,14 +180,9 @@ struct SnapPastePresentation: Equatable {
         case .ready where tool.copyFailed:
             status = "Copy failed"
             instructions = "The folder is connected. Open Setup to retry the last copy, or take another screenshot."
-        case .ready where tool.shortcut == .conflict:
-            status = "Shortcut in use"
-            instructions = "Press ⇧⌘4 to capture. Paste with ⌘V and check Control–V in Setup."
         case .ready:
             status = "Ready"
-            instructions = tool.shortcut == .allowed
-                ? "Press ⇧⌘4 and drag. After the file saves, paste with ⌘V or ⌃V."
-                : "Press ⇧⌘4 and drag. After the file saves, paste with ⌘V. Control–V is optional."
+            instructions = "Press ⇧⌘4 and drag. Once the screenshot saves, paste with ⌘V."
         case .folder:
             status = "Folder access"
             instructions = "Click Setup → Choose Folder and select the folder in ⇧⌘5 → Options → Save to."
@@ -202,7 +197,7 @@ struct SnapPastePresentation: Equatable {
             instructions = "Allow access to the screenshot folder if macOS asks."
         case nil:
             status = failed ? "No response" : "Checking…"
-            instructions = failed ? "Save temporary work, quit any older SnapPaste and reopen the built-in tool." : "Use Setup to check the screenshot folder and shortcut."
+            instructions = failed ? "Save temporary work, quit any older SnapPaste and reopen the built-in tool." : "Use Setup to check the screenshot folder."
         }
     }
 }
@@ -261,7 +256,7 @@ private struct SnapPastePanel: View {
                 HStack(spacing: 7) {
                     Text("SnapPaste").font(.system(size: 17, weight: .semibold))
                     Text(state.status).font(.caption.bold())
-                        .foregroundStyle(state.canCapture && !tool.copyFailed && tool.shortcut != .conflict ? Color.mint : .orange)
+                        .foregroundStyle(state.canCapture && !tool.copyFailed ? Color.mint : .orange)
                 }
                 Text(state.instructions)
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(2)

@@ -4,7 +4,7 @@
 
 ## [Download Notcha for Mac ↓](https://github.com/William168899/NotchIsland/releases/latest/download/Notcha-Setup.zip)
 
-**Version 2.0.2** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/NotchIsland/releases/tag/v2.0.2)
+**Version 2.0.3** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/NotchIsland/releases/tag/v2.0.3)
 
 Move your pointer to the top center of your screen and pause. Notcha opens a panel where you can change songs, start a timer, check the weather or grab something you copied. Drag a file to the panel to keep it handy or send it with AirDrop.
 
@@ -12,7 +12,7 @@ Move your pointer to the top center of your screen and pause. Notcha opens a pan
 | --- | --- |
 | <img src="docs/player.png" width="410" alt="Now Playing with a sample track and playback controls"> | <img src="docs/snappaste.png" width="410" alt="SnapPaste controls in the clipboard panel"> |
 
-**Already using NotchIsland?** Notcha is its new name. Use **Update and Restart** to keep your settings. The GitHub address and installed filename stay the same so updates and existing shortcuts keep working.
+**Updating from NotchIsland?** Choose **Update and Restart**. Setup moves the app to `~/Applications/Notcha.app` and keeps your preferences. Look for the **N** in the menu bar. SnapPaste now uses **⌘V** exclusively.
 
 ## Install
 
@@ -21,12 +21,12 @@ Move your pointer to the top center of your screen and pause. Notcha opens a pan
 3. **Choose your tools** in **Set up Notcha**. You can skip every permission and choose **Finish Later**. No separate apps, Terminal or Xcode are required.
 4. **Try it out.** Move your pointer to the very top center and pause. Click the timer icon or start a song in Apple Music or Spotify.
 
-> **macOS may block this download.** Version 2.0.2 is ad hoc signed and has no Apple notarization. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before opening it. Stop if macOS reports malware or damage.
+> **macOS may block this download.** Version 2.0.3 is ad hoc signed and has no Apple notarization. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before opening it. Stop if macOS reports malware or damage.
 
 <details>
 <summary>Where Notcha installs and which copies Setup moves to the Trash</summary>
 
-Setup installs the app in `~/Applications/NotchIsland.app` and starts it at login. Updates replace that same app after saving a rollback copy during installation. Once the new app is running, Setup moves recognized, signed copies of the same or older version to the Trash in your personal Applications folder. If you open Setup from Downloads, it also checks Downloads, including the installer itself. You can restore items from the Trash. Setup skips newer versions, other running copies, shared applications and subfolders. Download Setup again to update or uninstall.
+Setup installs `~/Applications/Notcha.app` and starts it at login. When you update from `NotchIsland.app`, Setup moves your installation to the new name and keeps your menu bar preference. If startup fails, Setup restores the previous app, login item and compatibility link. Once the new app is running, Setup moves recognized, signed copies of the same or older version to the Trash in your personal Applications folder. If you open Setup from Downloads, it also checks Downloads, including the installer itself. You can restore items from the Trash. Setup skips newer versions, other running copies, shared applications and subfolders. Download Setup again to update or uninstall.
 
 </details>
 
@@ -40,13 +40,13 @@ Setup installs the app in `~/Applications/NotchIsland.app` and starts it at logi
 
 ### Set up features
 
-**Finish Later** or closing the window saves your current page for the next launch. **Done** on the last page completes setup. Click the menu bar capsule → **Set Up Features…** to return anytime. If the capsule is hidden, right-click the background of the open island and choose **Settings… → Set Up Features…**.
+**Finish Later** or closing the window saves your current page for the next launch. **Done** on the last page completes setup. Click the N in the menu bar → **Set Up Features…** to return anytime. If the icon is hidden, right-click the background of the open island and choose **Settings… → Set Up Features…**.
 
 | Setup controls | How to use each tool |
 | --- | --- |
-| <img src="docs/setup.png" width="410" alt="Built-in tools with Enable, Setup, Allow and Choose actions"> | <img src="docs/setup-help.png" width="410" alt="How to use view with numbered steps and Back to setup"> |
+| <img src="docs/setup.png" width="410" alt="Built-in tools with green checks for enabled features and granted permissions"> | <img src="docs/setup-help.png" width="410" alt="How to use view with numbered steps and Back to setup"> |
 
-The examples show sample states. Your buttons depend on which tools are running and which permissions you’ve granted.
+A green check shows what Notcha confirmed. **Enabled** means the tool is on. **Allowed** means macOS granted permission. **Saved** means a sign-in or key is stored, and opening the tool checks access. **Ready** means the tool reported it’s configured. Orange labels explain what needs attention. Open a closed music player to verify its permission.
 
 ### Check Clipboard History
 
@@ -58,11 +58,11 @@ The blue pin keeps History open on the desktop. In full screen, moving away hide
 
 ### Check SnapPaste
 
-1. In **Built-in tools**, click **Enable** beside **SnapPaste**. If it’s already on, use **Set Up** or **Setup** and check that copying is running.
+1. In **Built-in tools**, click **Enable** beside **SnapPaste**. If it’s already on, use **Manage** to check copying. Follow **Set Up** if a folder is missing.
 2. Press **⇧⌘5** (Shift–Command–5). In **Options → Save to**, choose **Desktop** or another folder and press **Escape**. If SnapPaste asks for folder access, click **Choose Folder…** and select that same folder.
 3. Press **⇧⌘4**, drag over a small sample area, and wait for the screenshot file to appear. Press **⌘V** in Notes. The image should paste, and the original file should remain in the folder.
 
-**Control–V is optional.** Command–V works without that extra permission. The **Images** filter relies on Clipboard History and has a size limit. To check SnapPaste itself, paste directly into Notes. [See shortcut settings](#snappaste).
+SnapPaste uses the Mac’s standard **⌘V** command. You can paste directly into Notes even if Clipboard History is off. The **Images** filter only shows items within the [history limits](#clipboard-history).
 
 ### Check Margin Study
 
@@ -79,19 +79,21 @@ Approve only the features you use. After an update, return to the guide if a per
 
 ### Menu bar
 
-Only the Notcha capsule creates a menu bar item. The three built-in tools open from the island. On a Mac that ran older versions, System Settings may still list a former menu bar item. Choose **Settings…** from the capsule and turn off **Show Notcha in the menu bar** to hide it. The island and its tools keep running.
+The **N** opens the Notcha menu. Clipboard History, SnapPaste and Margin Study share it. You can right-click the open island and choose **Notcha Menu…** even when the icon is hidden.
 
-To bring the capsule back, open the island and right-click its background. Choose **Settings…** and turn the switch on. Choose **Notcha Menu…** from the same right-click menu to access all the controls while the capsule is hidden.
+- **macOS 26 and later** — Open **System Settings → Menu Bar → Menu Bar Controls** and toggle **Notcha**. An old **NotchIsland** entry can remain after an update. Leave that entry off.
+- **Upgraded with the icon hidden** — Right-click the open island, choose **Settings…** and click **Restore Icon** if it appears. Then use the macOS control above.
+- **macOS 15** — Right-click the open island, choose **Settings…** and use **Show Notcha in the menu bar**.
 
-Clipboard History and SnapPaste wait for you to enable them on a fresh install. Use **Start with Notcha** in the capsule menu to choose whether Clipboard History and SnapPaste start with the island. Turning off automatic startup leaves the current session running.
+Clipboard History and SnapPaste wait for you to enable them on a fresh install. Use **Start with Notcha** in the Notcha menu to choose whether Clipboard History and SnapPaste start with the island. Turning off automatic startup leaves the current session running.
 
-**Try it without a music player.** Scroll over the timer icon to change the minutes, then press play. Move away to see the countdown.
+**Try it without a music player.** Scroll up over the timer icon to set a minute and press play. Move away, then hover over the notch to see the countdown without opening the controls.
 
 ## Music and navigation
 
 Hover at the top center for 0.175 seconds to open the notch. In the clock view, the center **Play** triangle opens Now Playing. Click the **house** next to the camera on the right to go back. The island resizes before the new buttons fade in. Switching views leaves playback alone, including when no music app is open.
 
-Choose **Default Music App** from the capsule menu for Apple Music, Spotify or YouTube Music. Apple Music is the initial default. To start a song or resume a paused track, click the Play button **beside the title** in Now Playing.
+Choose **Default Music App** from the Notcha menu for Apple Music, Spotify or YouTube Music. Apple Music is the initial default. To start a song or resume a paused track, click the Play button **beside the title** in Now Playing.
 
 If multiple apps are playing, the island follows your default. If you pause it or close it, the island follows another app that’s playing. It switches back when your default resumes. When all players are paused, the island prefers your default’s current track. Switching the controls leaves each app’s playback alone.
 
@@ -123,11 +125,11 @@ During a skip, the last song stays visible while the next one loads. The island 
 | --- | --- |
 | Switch views | Use the house on the right of Now Playing to see the clock. Use the center triangle in the clock view to return. Paused tracks stay paused. |
 | Play music | Click the Play or Pause button beside the track title. Use the adjacent buttons for previous and next, or the seek bar below the title. |
-| Skip a track | With a song loaded, put the pointer over the compact player or the expanded artwork, title or lyrics. Swipe **right for next** or **left for previous** with two fingers. Turn this off with **Swipe to Change Tracks** in the capsule menu. |
-| Follow lyrics | Click the album cover at either size or choose **Full-screen Lyrics** from the capsule menu. Click a line to jump to its timestamp. Scroll to browse, then click **Follow lyrics** or wait five seconds. Press **Escape** or click the inward arrows in the upper right to exit. |
+| Skip a track | With a song loaded, put the pointer over the compact player or the expanded artwork, title or lyrics. Swipe **right for next** or **left for previous** with two fingers. Turn this off with **Swipe to Change Tracks** in the Notcha menu. |
+| Follow lyrics | Click the album cover at either size or choose **Full-screen Lyrics** from the Notcha menu. Click a line to jump to its timestamp. Scroll to browse, then click **Follow lyrics** or wait five seconds. Press **Escape** or click the inward arrows in the upper right to exit. |
 | Use the camera | Click the camera beside the weather for a live mirror. Allow camera access on first use. Click **×**, press **Escape**, or click outside to stop the preview. It uses video only and never saves or sends images. |
 | Fix a held word | While playing in full-screen lyrics, tap **T** as each word of a line starts, beginning with the first. Wait while the singer holds a note. Completing the line saves your timing locally. **Escape** cancels an unfinished take. Right-click the line and choose **Reset Word Timing** to undo a saved take. |
-| Run several timers | Scroll over the timer icon to set minutes, even while a timer is running or paused. Scroll over seconds for finer control. Use **+** for another countdown, the arrows to switch timers and **×** to remove the selected one. Backing out of the duration picker resets it to one minute and keeps existing timers. |
+| Run several timers | Scroll over the timer icon to set minutes, even while a timer is running or paused. Scroll over seconds for finer control. Use **+** for another countdown, the arrows to switch timers and **×** to remove the selected one. Every new timer starts at **0 min 0 sec**. On Home and Now Playing, hover over the notch to see the selected countdown under the timer icon. A pause symbol means it’s paused. |
 | Change the volume | Scroll over the speaker to adjust volume or hover for audio controls. Click the speaker or timer icon to keep that row open while using the panel. |
 | Check local weather | Click the location arrow at the top right and approve the macOS prompt. The current weather symbol and °F appear there. Click the reading to refresh. Right-click for **Weather Settings…** or to turn weather off. |
 | Ask ChatGPT | Click the ChatGPT logo at the top left, then **Continue with ChatGPT**. After signing in, type a question and press Return. **Back** or Escape returns to the island. |
@@ -140,7 +142,7 @@ The shelf holds references to the original files in memory. Removing an item lea
 
 ## Live Activities
 
-Click the menu bar capsule and choose **Live Activities**. Battery and timer alerts briefly expand on either side of the camera. File names and event titles appear below it. When the island is open, the same information appears beneath the controls. Alerts clear automatically. In full screen, alerts stay hidden until you hover over the island.
+Click the N in the menu bar and choose **Live Activities**. Battery and timer alerts briefly expand on either side of the camera. File names and event titles appear below it. When the island is open, the same information appears beneath the controls. Alerts clear automatically. In full screen, alerts stay hidden until you hover over the island.
 
 ![Sample charging, charge limit, file, timer, event, update and low battery cards](docs/activities.png)
 
@@ -174,15 +176,11 @@ Open **Clipboard → SnapPaste**. Click **Screenshot…** to close the island an
 
 <img src="docs/snappaste.png" width="535" alt="SnapPaste tab with the system screenshot toolbar shortcut, image filter and setup">
 
-Allow the screenshot folder if macOS asks. Paste with **⌘V** without extra permissions. Open **Clipboard → SnapPaste → Setup** to see the current status. Click **Controls** to pause or resume SnapPaste, open the screenshot folder or change how Control–V works.
-
-**Optional Control–V** sends the paste command to the frontmost app. Choose **Setup** in SnapPaste. Under **Privacy & Security**, look for **System & App Protection Override** on macOS 27.3 or later, or **Accessibility** on earlier versions. If you see **Choose Apps**, limit access to the apps where you paste. You can keep using **⌘V** if Control–V is unavailable. [Apple explains how to limit app access](https://support.apple.com/en-us/149699).
-
-If SnapPaste is missing, choose **Show App** in the setup guide after clicking **Allow**. Drag the selected SnapPaste app into the permission list. Alternatively, click **+**, press **⇧⌘G** and enter `~/Applications/NotchIsland.app/Contents/Helpers/`. Select the built-in **SnapPaste.app**. Reopen it if macOS asks.
+Press **⌘V** where you want to paste the image. SnapPaste only needs access to the screenshot folder. Open **Clipboard → SnapPaste → Setup → Controls** to pause, resume, open the folder or copy the last screenshot again.
 
 ## Update notifications
 
-Once a day, Notcha checks the public [latest GitHub release](https://github.com/William168899/NotchIsland/releases/latest). A newer stable version gets a brief island notice and a persistent link in the capsule menu. **Check for Updates…** checks immediately. Turn off **Automatically Check for Updates** to check only on demand. Downloading and installing remain manual.
+Once a day, Notcha checks the public [latest GitHub release](https://github.com/William168899/NotchIsland/releases/latest). A newer stable version gets a brief island notice and a persistent link in the Notcha menu. **Check for Updates…** checks immediately. Turn off **Automatically Check for Updates** to check only on demand. Downloading and installing remain manual.
 
 ## Local weather
 
@@ -232,13 +230,13 @@ Click the cover to open full-screen lyrics. The blurred cover and its colors sta
 
 ## Connect Margin Study
 
-The built-in Margin Study runs in the background without a separate menu bar icon. In the Notcha capsule, choose **Margin Study → Show Controls…** to open its controls. **Settings…** lets you check permissions, choose an answer provider or **Try sample**. **Start with Notcha** controls whether it starts automatically next time.
+The built-in Margin Study runs in the background without a separate menu bar icon. In the Notcha menu, choose **Margin Study → Show Controls…** to open its controls. **Settings…** lets you check permissions, choose an answer provider or **Try sample**. **Start with Notcha** controls whether it starts automatically next time.
 
 Press **Control–Option–R**, drag around the question and release. You can drag in any direction and keep Control held as you start. Press **Escape** to cancel. If you enabled Shift in Settings, use **Control–Option–Shift–R**. Only the area you select is captured. A click on its own captures nothing.
 
 For a question you’ve already copied, open the study editor and choose **Practice → Explain Copied Question**.
 
-To use the area shortcut, choose **Margin Study → Review Screen Recording Permission…** in the capsule menu. Under **Privacy & Security → Screen & System Audio Recording**, macOS can list **Notcha** for the built-in version or **Margin Study** for a standalone copy. Enable the app macOS requests, then choose **Quit & Reopen** if prompted. The capsule menu displays the active shortcut once ready. **Settings… → Try sample** works without screen access.
+To use the area shortcut, choose **Margin Study → Review Screen Recording Permission…** in the Notcha menu. Under **Privacy & Security → Screen & System Audio Recording**, macOS can list **Notcha** for the built-in version or **Margin Study** for a standalone copy. Enable the app macOS requests, then choose **Quit & Reopen** if prompted. The Notcha menu displays the active shortcut once ready. **Settings… → Try sample** works without screen access.
 
 With **Show Answer Previews** enabled, new answers appear below the notch on the desktop. In full screen, hover over the notch to see the answer. The preview adjusts to the answer’s length. With the island open, the answer appears beneath the controls. The clock disappears while you read. Click the answer to open a larger view and scroll through longer explanations.
 
@@ -269,7 +267,7 @@ Setup shows both versions. Opening an older installer requires a separate downgr
 Keep a display connected while updating. Setup checks the visible island and both local services. If they don’t respond, it restores the previous installation. A restart still clears temporary session data.
 
 - **Update** by downloading the latest Setup and selecting **Update and Restart**. Restarting clears timers, temporary shelf entries, chat and the built-in clipboard list.
-- **Quit Notcha** in the capsule menu stops this session and its built-in tools. Reopen the app in Applications or wait until your next login.
+- **Quit Notcha** in the Notcha menu stops this session and its built-in tools. Reopen the app in Applications or wait until your next login.
 - **Uninstall** by opening Setup again, choosing **Uninstall…** and confirming. This removes the app, its built-in tools, compatibility link and login item. Preferences, original files, saved sign-ins and separate installations stay on the Mac.
 
 ## Build from source
@@ -282,11 +280,11 @@ cd NotchIsland
 bash install.sh
 ```
 
-Both installation methods install `~/Applications/NotchIsland.app` so macOS can associate the location prompt with the app. A compatibility link at `~/Applications/NotchIsland` preserves the executable path that existing versions of Margin Study check. The LaunchAgent at `~/Library/LaunchAgents/com.local.notchisland.plist` starts it at login and registers the local companion and study connections. Run `bash install.sh remove` to uninstall from the command line.
+Both installation methods install `~/Applications/Notcha.app` so macOS can associate the location prompt with the app. A compatibility link at `~/Applications/NotchIsland` preserves the executable path that existing versions of Margin Study check. The LaunchAgent at `~/Library/LaunchAgents/com.local.notchisland.plist` starts it at login and registers the local companion and study connections. Run `bash install.sh remove` to uninstall from the command line.
 
 For an optional check with the Safari YT Music app open, run `bash Tests/run.sh --beat-route`. It checks which audio processes the island would use without starting audio capture.
 
-To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover AirPods readings, clipboard filtering, screenshot detection and Control–V dispatch, preview timing, light and heavy beat responses, scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/local/2.0.2/`. Check both bundle versions with the packaging tests before sharing a build.
+To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover AirPods readings, clipboard filtering, screenshot detection and pasting into a native editor, preview timing, light and heavy beat responses, scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/local/2.0.3/`. Check both bundle versions with the packaging tests before sharing a build.
 
 For an Apple-verified download, see [Signing and notarizing the Mac installer](packaging/NOTARIZATION.md). The default installer uses ad hoc signing. The tag workflow tests the build locally. Publishing a notarized draft is a separate step.
 
@@ -294,7 +292,7 @@ For an Apple-verified download, see [Signing and notarizing the Mac installer](p
 
 When you frequently rebuild from source on your own Mac, you can opt into a consistent local signing identity. Run `bash packaging/local-signing.sh --create` once before building. This creates a code-signing certificate called **Notcha Local Development** with a non-exportable private key in your login Keychain. The script leaves trust settings unchanged. The key stays on your Mac.
 
-Subsequent `bash install.sh` source builds use that identity for the player and its three helpers. For a personal installer, run `bash packaging/build.sh 2.0.2 --personal` and `bash packaging/test.sh Release/personal/2.0.2`. Keep the resulting `Release/personal/` archive for your Mac. Prebuilt installers preserve their original signatures. Switching signing identities can require fresh approvals in Privacy & Security. See [how macOS identifies an app across updates](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
+Subsequent `bash install.sh` source builds use that identity for the player and its three helpers. For a personal installer, run `bash packaging/build.sh 2.0.3 --personal` and `bash packaging/test.sh Release/personal/2.0.3`. Keep the resulting `Release/personal/` archive for your Mac. Prebuilt installers preserve their original signatures. Switching signing identities can require fresh approvals in Privacy & Security. See [how macOS identifies an app across updates](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
 
 ### Running the tests
 
@@ -315,6 +313,8 @@ bash Tests/run.sh --fullscreen-window
 bash Tests/run.sh --menu-bar
 # Check all three setup pages with sample data and no real permission requests
 bash Tests/run.sh --guide-window
+# Exercise the mirror and timers using an offscreen test feed
+bash Tests/run.sh --mirror-window
 # Selection gestures, OCR and local arithmetic on test-owned views
 bash Tests/run.sh --study-view
 # Optional macOS capture tests using only the test program's generated windows
@@ -329,13 +329,12 @@ bash Tests/run.sh --loopback
 
 | What you see | What to try |
 | --- | --- |
-| **The island won’t open** | Move to the top edge, centered over the notch, and hold still. In Finder press **⇧⌘G** and enter `~/Applications/NotchIsland.app` to reopen the installed copy. Check **System Settings → General → Login Items & Extensions** if the background service is disabled. |
+| **The island won’t open** | Move to the top edge, centered over the notch, and hold still. In Finder press **⇧⌘G** and enter `~/Applications/Notcha.app` to reopen the installed copy. Check **System Settings → General → Login Items & Extensions** if the background service is disabled. |
 | **History says Offline** | Save any old clipboard list you need. Quit any separate Clipboard History app, then choose **Clipboard → History → Reconnect**. If you see **Enable**, click it. |
 | **History opens but stays empty** | Select **All**, clear the search and resume recording if paused. Copy a new word after enabling the tool and allow pasting if asked. Wait a second between copies. Sensitive items marked by their source app and entries over 8 MiB are skipped. |
 | **A screenshot pastes but isn’t in Images** | SnapPaste worked. Check that History is enabled. An image over 8 MiB can still be pasted directly. Look for the size notice, or try a smaller crop. |
 | **A screenshot doesn’t paste** | Check **⇧⌘5 → Options → Save to**. Choose a folder, then open **Clipboard → SnapPaste → Setup**. Resume if paused and approve the same folder if requested. Try a new small capture, wait for the file to save and use **⌘V** in Notes before copying anything else. |
-| **Command–V works but Control–V doesn’t** | Check **Setup → Controls → Control-V** and [SnapPaste’s optional permission](#snappaste). In **Screenshots Only** mode, the shortcut is active only while the screenshot is still the current clipboard item. |
-| **Both tools stay offline** | Save temporary work, choose **Quit Notcha** from the capsule, then reopen the installed app. If needed, use the latest **Notcha Setup → Update and Restart**. Avoid opening a helper directly. |
+| **Both tools stay offline** | Save temporary work, choose **Quit Notcha** from the Notcha menu, then reopen the installed app. If needed, use the latest **Notcha Setup → Update and Restart**. Avoid opening a helper directly. |
 | **No study answer** | Check **Margin Study → Show Controls…** and **Study answers → Check setup**. Confirm **Show Answer Previews** is on. Select a visible, uncovered question. The book shows the latest result or a reason the request failed. |
 | **Weather stays on Waiting after wake** | Check Location Services. Right-click the badge, select **Weather Settings…** and try a city. To retry automatic location, choose **Use Open-Meteo at My Location**. |
 | **No music or lyrics** | Start playback in a supported app and review **Set Up Features… → Music**. Online timed lyrics require a matching recording. You can also load an LRC file for the current song. |

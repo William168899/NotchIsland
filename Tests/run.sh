@@ -9,6 +9,11 @@ if [[ "${1:-}" == --player-performance ]]; then
     "$work/player-performance"
     exit 0
 fi
+if [[ "${1:-}" == --mirror-window ]]; then
+    swiftc -D ISLAND_CHECKS "${host_sources[@]}" Tests/MirrorWindowChecks.swift -o "$work/mirror-window"
+    "$work/mirror-window"
+    exit 0
+fi
 if [[ "${1:-}" == --fullscreen-window ]]; then
     swiftc -D ISLAND_CHECKS "${host_sources[@]}" Tests/FullScreenWindow.swift -o "$work/fullscreen-window"
     "$work/fullscreen-window"
@@ -55,7 +60,7 @@ swiftc -D ISLAND_CHECKS "${host_sources[@]}" \
 if [[ $# -eq 0 ]]; then
     swiftc "${strict_flags[@]}" -parse-as-library -D SETUP_CHECKS packaging/Setup.swift Tests/SetupChecks.swift -o "$work/setup-checks"
     "$work/setup-checks"
-    swiftc -swift-version 5 -warnings-as-errors Suite/SnapPaste/{Capture,Watcher,PasteKey}.swift \
+    swiftc -swift-version 5 -warnings-as-errors Suite/SnapPaste/{Capture,Watcher}.swift \
         Tests/SnapPaste/main.swift -o "$work/snap-checks"
     "$work/snap-checks"
     swiftc -parse-as-library -swift-version 5 -D NOTCHISLAND_EMBEDDED -D CLIP_INTEGRATION "${shared_sources[@]}" \

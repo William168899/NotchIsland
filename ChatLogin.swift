@@ -53,6 +53,14 @@ enum ChatVault {
          kSecAttrService as String: "com.local.notchisland.chat",
          kSecAttrAccount as String: "ChatGPT"]
     }
+    static func savedState() -> GuideRow.ChatState {
+        // Match by service/account only, without requesting attributes or data.
+        switch SecItemCopyMatching(query as CFDictionary, nil) {
+        case errSecSuccess: return .saved
+        case errSecItemNotFound: return .signedOut
+        default: return .verify
+        }
+    }
     static func load() throws -> ChatSession? {
         var item: CFTypeRef?
         var request = query

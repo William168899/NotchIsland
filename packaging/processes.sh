@@ -15,9 +15,9 @@ island_process_path() {
     [[ "$uuid" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ &&
        "$tail" == "$uuid/d/"* && -f "$path" && ! -L "$path" ]] || return 1
     tail="${tail#*/d/}"
-    prefix="NotchIsland.app/Contents/Helpers/"
+    prefix="${APP##*/}/Contents/Helpers/"
     case "$tail" in
-        NotchIsland.app/Contents/MacOS/NotchIsland) expected="$BIN" ;;
+        "${APP##*/}/Contents/MacOS/NotchIsland") expected="$BIN" ;;
         *)
             root="${tail#"$prefix"}"
             case "$root" in

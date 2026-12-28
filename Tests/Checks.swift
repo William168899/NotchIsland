@@ -128,24 +128,43 @@ import AVFoundation
             precondition((geometry.idleWidth - width) / 2 - 15 >= 68)
         }
         let timer = IslandTimer()
+        precondition(timer.customMinutes == 0 && timer.customSeconds == 0 && timer.displayTimer == nil)
+        timer.start(seconds: 0)
+        precondition(timer.timers.isEmpty)
         timer.scrollMinutes(3)
-        precondition(timer.customMinutes == 4)
+        precondition(timer.customMinutes == 3)
         timer.scrollMinutes(-20)
         precondition(timer.customMinutes == 0)
         timer.scrollMinutes(400)
         precondition(timer.customMinutes == 180)
         timer.resetDuration()
-        precondition(timer.customMinutes == 1 && timer.customSeconds == 0)
+        precondition(timer.customMinutes == 0 && timer.customSeconds == 0)
         timer.start(seconds: 95)
+        precondition(timer.displayTimer?.previewLabel == "1:35 left")
+        timer.adding = true
+        timer.customSeconds = 23
+        timer.dismissEditor()
+        precondition(!timer.adding && timer.customSeconds == 0 && timer.current?.remaining == 95)
         let before = timer.current!.deadline!
         timer.scrollMinutes(1)
         precondition(abs(timer.current!.deadline!.timeIntervalSince(before) - 60) < 0.001)
         timer.toggle()
         timer.scrollMinutes(-1)
-        precondition(!timer.running && timer.remaining == 95)
+        precondition(!timer.running && timer.remaining == 95 && timer.displayTimer?.previewLabel == "Paused at 1:35")
         timer.scrollMinutes(-20)
         precondition(timer.remaining == 1)
         timer.removeCurrent()
+        precondition(timer.displayTimer == nil && timer.adding && timer.customMinutes == 0)
+        timer.start(seconds: 65)
+        let end = timer.current!.deadline!
+        timer.update(at: end.addingTimeInterval(-59))
+        precondition(timer.displayTimer?.previewTime == "0:59")
+        timer.toggle(at: end.addingTimeInterval(-58))
+        timer.update(at: end.addingTimeInterval(5))
+        precondition(timer.displayTimer?.previewLabel == "Paused at 0:58")
+        timer.removeCurrent()
+        let done = IslandCountdown(label: "Test", remaining: 0, deadline: nil, completed: true)
+        precondition(done.previewTime == "Done")
 
         var scroll = ControlScroll()
         func move(_ dy: CGFloat, _ phase: NSEvent.Phase, inside: Bool = true,
@@ -243,6 +262,20 @@ import AVFoundation
 }
 
 @MainActor private func checkNotchNavigation() {
+    let name = "NotchaMenuTest." + UUID().uuidString
+    let status = UserDefaults(suiteName: name)!
+    defer { status.removePersistentDomain(forName: name) }
+    status.set(false, forKey: "NSStatusItem VisibleCC NotchIsland")
+    status.set(84.5, forKey: "NSStatusItem Preferred Position NotchIsland")
+    status.set(true, forKey: "NSStatusItem Visible NotchIsland")
+    status.set(false, forKey: "NSStatusItem Visible Notcha")
+    IslandMenuBar.migrateStatusPreferences(status)
+    precondition(status.object(forKey: "NSStatusItem VisibleCC Notcha") as? Bool == false)
+    precondition(status.double(forKey: "NSStatusItem Preferred Position Notcha") == 84.5)
+    precondition(!status.bool(forKey: "NSStatusItem Visible Notcha"))
+    status.removeObject(forKey: "NSStatusItem VisibleCC Notcha")
+    IslandMenuBar.migrateStatusPreferences(status)
+    precondition(status.object(forKey: "NSStatusItem VisibleCC Notcha") == nil)
     let model = Model(forLyricsCheck: ())
     model.musicAppOpen = false
     model.expanded = true
@@ -727,6 +760,7 @@ private func checkYouTubeLanding() {
     precondition(!restoredOff.trackingEnabled)
     restoredOff.open()
     precondition(offFeed.trackingStates == [false])
+    offFeed.report?(.live)
     restoredOff.stop()
     camera.stop()
     camera.stop()

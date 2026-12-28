@@ -15,7 +15,7 @@ enum IslandStartup {
     }
 
     static func validJob(_ job: [String: Any], home: URL) -> Bool {
-        let binary = home.appendingPathComponent("Applications/NotchIsland.app/Contents/MacOS/NotchIsland")
+        let binary = home.appendingPathComponent("Applications/Notcha.app/Contents/MacOS/NotchIsland")
         guard job["Label"] as? String == identifier,
               let args = job["ProgramArguments"] as? [String], args == [binary.path],
               let environment = job["EnvironmentVariables"] as? [String: String],
@@ -29,7 +29,7 @@ enum IslandStartup {
     static func startOwner(home: URL = FileManager.default.homeDirectoryForCurrentUser,
                            run: ([String]) -> Bool = kickstart) -> Bool {
         let job = home.appendingPathComponent("Library/LaunchAgents/\(identifier).plist")
-        let binary = home.appendingPathComponent("Applications/NotchIsland.app/Contents/MacOS/NotchIsland")
+        let binary = home.appendingPathComponent("Applications/Notcha.app/Contents/MacOS/NotchIsland")
         guard FileManager.default.isExecutableFile(atPath: binary.path),
               let data = try? Data(contentsOf: job),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -53,7 +53,11 @@ enum IslandStartup {
     @MainActor static func requestQuitForSetup(home: URL) {
         guard home.standardizedFileURL.path == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path,
               Bundle.main.bundleIdentifier == identifier else { return }
-        let binary = home.appendingPathComponent("Applications/NotchIsland.app/Contents/MacOS/NotchIsland")
+        // The very first update runs while the previous release still owns
+        // the NotchIsland.app path. Target only the installed owner.
+        let destination = home.appendingPathComponent("Applications/Notcha.app/Contents/MacOS/NotchIsland")
+        let binary = FileManager.default.isExecutableFile(atPath: destination.path) ? destination :
+            home.appendingPathComponent("Applications/NotchIsland.app/Contents/MacOS/NotchIsland")
         let instances = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
             .filter { !$0.isTerminated && $0.processIdentifier != getpid() && StudyLink.matches($0.processIdentifier, executable: binary) }
         for owner in instances { owner.terminate() }
@@ -177,7 +181,8 @@ enum RelocatedHelper {
               parts[index + 2] == "d" else { return false }
         let tail = Array(parts.dropFirst(index + 3))
         let expected = [name + ".app", "Contents", "MacOS", executable]
-        return tail == expected || tail == ["NotchIsland.app", "Contents", "Helpers"] + expected
+        return tail == expected || tail == ["Notcha.app", "Contents", "Helpers"] + expected ||
+            tail == ["NotchIsland.app", "Contents", "Helpers"] + expected
     }
 
     static func matches(_ pid: pid_t, installed: URL, executable: String, name: String) -> Bool {

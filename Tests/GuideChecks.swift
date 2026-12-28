@@ -37,7 +37,8 @@ import EventKit
         return rows.first { $0.id == id }!
     }
     precondition(row(.clipboard).action == .start(.clipboard) && row(.screenshots).action == .start(.snapPaste))
-    precondition(row(.paste).action == .none && row(.study).action == .start(.study))
+    precondition(row(.study).action == .start(.study))
+    precondition(tools.rows(online: [], study: .unavailable, guidance: "").map(\.id) == [.clipboard, .screenshots, .study])
     let waiting = tools.rows(online: [], study: .unavailable, guidance: "", starting: [.clipboard, .snapPaste])
     precondition(waiting.prefix(2).allSatisfy { $0.action == .none && !$0.ready && $0.button == "Connecting…" })
     let unavailable = SnapPastePresentation(connected: false, starting: false, failed: true, tool: tools)
@@ -46,16 +47,17 @@ import EventKit
     precondition(row(.study).action == .capture && !row(.study).ready)
     precondition(row(.study, .ready).ready && row(.study, .shortcutConflict).action == .study)
     precondition(row(.study, .shortcutsOff).action == .study && row(.answers).action == .answers)
-    for state in [StudyAnswerStatus.unavailable, .addKey, .planPaused, .checkPlan, .appleText, .planReady, .signIn, .keySaved] {
+    for state in [StudyAnswerStatus.unavailable, .addKey, .planPaused, .checkPlan, .appleText, .appleVision, .planReady, .signIn, .keySaved, .checkKey] {
         tools.update(.study, response: Data(state.rawValue.utf8))
         precondition(row(.study, .ready).ready && row(.answers).detail == state.explanation)
-        precondition(row(.answers).action == .answers && !row(.answers).ready)
+        let configured = [StudyAnswerStatus.appleVision, .appleText, .planReady, .keySaved].contains(state)
+        precondition(row(.answers).action == .answers && row(.answers).ready == configured)
     }
     tools.update(.study, response: Data("anything else".utf8))
     precondition(tools.answers == nil)
     for raw in ["denied", "ask", "firstCopy", "running", "paused"] {
         tools.update(.clipboard, response: Data(raw.utf8))
-        precondition(row(.clipboard).ready == (raw == "running"))
+        precondition(row(.clipboard).ready == (raw == "running" || raw == "firstCopy"))
         if raw == "paused" { precondition(row(.clipboard).action == .manageClipboard) }
         if raw == "denied" || raw == "ask" { precondition(row(.clipboard).action == .privacy("")) }
     }
@@ -63,27 +65,31 @@ import EventKit
         for shortcut in ["allowed", "off", "conflict", "permission", "waiting"] {
             tools.update(.snapPaste, response: Data("\(folder)|\(shortcut)".utf8))
             precondition(row(.screenshots).ready == (folder == "ready"))
-            precondition(row(.paste).ready == (shortcut == "allowed" && folder == "ready"))
-            precondition((row(.paste).action == .paste) == (shortcut == "permission" && folder == "ready"))
+            let rows = tools.rows(online: online, study: .ready, guidance: "")
+            precondition(rows.map(\.id) == [.clipboard, .screenshots, .study, .answers])
+            precondition(!rows.contains { $0.symbol == "keyboard" || $0.detail.contains("⌃V") })
             let panel = SnapPastePresentation(connected: true, starting: false, failed: false, tool: tools)
             precondition(panel.canCapture == (folder == "ready"))
-            if panel.canCapture { precondition(panel.instructions.contains("⌘V")) }
+            if panel.canCapture {
+                precondition(panel.status == "Ready" && panel.instructions.contains("⌘V") && !panel.instructions.contains("⌃V"))
+                precondition(row(.screenshots).action == .snap && row(.screenshots).detail.contains("⌘V"))
+            }
             let disconnected = SnapPastePresentation(connected: false, starting: false, failed: false, tool: tools)
             precondition(!disconnected.canCapture)
         }
     }
-    tools.update(.snapPaste, response: Data("ready|waiting|failed".utf8))
-    precondition(tools.copyFailed && !row(.screenshots).ready && !row(.paste).ready)
+    tools.update(.snapPaste, response: Data("ready|off|failed".utf8))
+    precondition(tools.copyFailed && !row(.screenshots).ready && row(.screenshots).status == .review)
     precondition(SnapPastePresentation(connected: true, starting: false, failed: false, tool: tools).status == "Copy failed")
-    for raw in ["ready|allowed|extra", "ready", "ready|", "hidden data", String(repeating: "a", count: 1000)] {
+    for raw in ["ready|allowed|extra", "ready", "ready|", "ready|unknown|failed", "invalid|off|failed", "ready|off|failed|more", "hidden data", String(repeating: "a", count: 1000)] {
         tools.update(.snapPaste, response: Data(raw.utf8))
         tools.update(.clipboard, response: Data(raw.utf8))
-        precondition(!row(.clipboard).ready && !row(.screenshots).ready && !row(.paste).ready)
+        precondition(!row(.clipboard).ready && !row(.screenshots).ready && !tools.copyFailed)
         precondition(!row(.screenshots).detail.contains(raw))
     }
     tools.update(.snapPaste, response: nil)
     tools.update(.clipboard, response: nil)
-    precondition(tools.folder == nil && tools.clipboard == nil && tools.shortcut == nil)
+    precondition(tools.folder == nil && tools.clipboard == nil && !tools.copyFailed)
     for player in [MusicPlayer.music, .spotify] {
         precondition(MusicAuthorization.granted.row(player).ready)
         precondition(MusicAuthorization.denied.row(player).action == .privacy("Automation"))
@@ -106,6 +112,9 @@ import EventKit
             }
         }
     }
+    let missed = GuideRow.musicRows(players: [:], requesting: nil, youtubeInstalled: true, hasAccess: true,
+                                     canSeek: true, testing: false, audioWorked: false, audioFailed: true)
+    precondition(missed.last?.status == .review && missed.last?.action == .testAudio)
     let allowed = GuideRow.extras(location: .authorizedAlways, local: true, askingLocation: false,
                                   camera: .authorized, checkingCamera: false, events: .fullAccess,
                                   enabled: true, waiting: false, downloads: true, reading: Date())
@@ -116,7 +125,16 @@ import EventKit
         let missing = GuideRow.extras(location: .authorizedAlways, local: true, askingLocation: false,
                                       camera: .authorized, checkingCamera: false, events: .fullAccess,
                                       enabled: true, waiting: false, downloads: false, reading: date)
-        precondition(!missing[0].ready && missing[0].action == .weather && missing[0].button == "Retry")
+        precondition(missing[0].status == .allowed && missing[0].action == .weather && missing[0].button == "Retry")
+    }
+    let city = GuideRow.extras(location: .denied, local: false, askingLocation: false,
+                               camera: .authorized, checkingCamera: false, events: .fullAccess,
+                               enabled: false, waiting: false, downloads: true, alternateWeather: "City", chat: .connected)
+    precondition(city[0].ready && city[0].action == .weatherPage && city[1].ready && !city[2].ready)
+    precondition(city[4].ready && city[4].status == .connected)
+    precondition(GuideRow.ChatState.saved.row.status == .saved)
+    for state in [GuideRow.ChatState.limit, .reconnect, .signedOut, .checking, .verify] {
+        precondition(!state.row.ready && state.row.action == .chat)
     }
     let denied = GuideRow.extras(location: .denied, local: false, askingLocation: false,
                                  camera: .restricted, checkingCamera: false, events: .denied,
@@ -131,5 +149,5 @@ import EventKit
                                    camera: .notDetermined, checkingCamera: false, events: .notDetermined,
                                    enabled: false, waiting: false, downloads: false)
     precondition(optional.map(\.action) == [.weather, .camera, .calendar, .downloads, .chat])
-    print("PASS setup launch, completion, optional tools, permissions, shortcut conflicts and malformed replies")
+    print("PASS setup launch, completion, optional tools, permissions, native screenshot paste and malformed replies")
 }

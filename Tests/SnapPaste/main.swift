@@ -1,6 +1,5 @@
 import AppKit
 import CoreGraphics
-import Carbon.HIToolbox
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -45,45 +44,6 @@ func mark(_ url: URL, enabled: Bool = true) throws {
     try expect(result == 0, "Could not write screenshot metadata, errno \(errno)")
 }
 
-func hotkeyTest() throws {
-    var hits = 0
-    let key = PasteKey { hits += 1 }
-    try expect(key.error == noErr, "InstallEventHandler \(key.error)")
-    key.setEnabled(true)
-    defer { key.setEnabled(false) }
-    try expect(key.registered && key.error == noErr, "RegisterEventHotKey \(key.error)")
-    func dispatch(_ kind: Int) throws {
-        var event: EventRef?
-        let status = CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kind), GetCurrentEventTime(),
-                                 EventAttributes(kEventAttributeUserEvent), &event)
-        try expect(status == noErr, "Creating test event")
-        guard let event else { throw TestFailure(description: "Missing test event") }
-        defer { ReleaseEvent(event) }
-        var id = PasteKey.identifier
-        let configured = SetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                           EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &id)
-        try expect(configured == noErr, "Setting test event identifier")
-        try expect(SendEventToEventTarget(event, GetApplicationEventTarget()) == noErr, "Dispatching event")
-    }
-    try dispatch(kEventHotKeyPressed)
-    try dispatch(kEventHotKeyPressed)
-    try dispatch(kEventHotKeyReleased)
-    try dispatch(kEventHotKeyPressed)
-    try dispatch(kEventHotKeyReleased)
-    key.setEnabled(false)
-    try expect(!key.registered && hits == 2, "Key repeats or registration lifecycle")
-    let pair = PasteKey.commandV()!
-    try expect(pair.down.type == .keyDown && pair.up.type == .keyUp, "Paste event types")
-    for event in [pair.down, pair.up] {
-        try expect(event.flags == .maskCommand && event.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_ANSI_V),
-                   "Command-V translation must strip Control")
-    }
-    try expect(PasteScope.screenshots.wantsShortcut(current: true) && !PasteScope.screenshots.wantsShortcut(current: false)
-               && !PasteScope.off.wantsShortcut(current: true) && PasteScope.everything.wantsShortcut(current: false),
-               "Shortcut modes")
-    print("PASS  Control-V registered and released, Carbon dispatch, repeat suppression, Command-V key pair, three modes")
-}
-
 @MainActor func runTests() throws {
     let folder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("SnapPaste-Tests-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -104,14 +64,14 @@ func hotkeyTest() throws {
                "Paused remains paused")
     for target in ["clipboard", "mail", "preview"] {
         try expect(ScreenshotSetup(paused: false, target: target, folderError: EPERM, watching: true) == .destination,
-                   "Direct destination needs a folder, never Control-V")
+                   "Only a saved file is available to the folder watcher")
     }
     try expect(ScreenshotSetup(paused: false, target: "file", folderError: EPERM, watching: false) == .folder,
-               "Ask for the selected folder before offering Control-V")
+               "Request access to the selected folder")
     try expect(ScreenshotSetup(paused: false, target: "file", folderError: nil, watching: false) == .starting,
                "Wait for the actual watcher")
     try expect(ScreenshotSetup(paused: false, target: "file", folderError: nil, watching: true) == .ready,
-               "Command-V is ready without a control permission")
+               "A watched folder is ready to copy screenshots")
     try expect(CaptureSettings(preferences: [:]).directory.path == NSHomeDirectory()+"/Desktop", "Default Desktop")
     try expect(CaptureSettings(preferences: ["location": "~/Shots"]).directory.path == NSHomeDirectory()+"/Shots",
                "Expand tilde")
@@ -208,7 +168,7 @@ func hotkeyTest() throws {
     board.clearContents()
     board.setString("newer clipboard", forType: .string)
     try expect(session.finish(synthetic, ImagePayload.decode(sample)) == .superseded, "Newer copy respected")
-    try expect(board.string(forType: .string) == "newer clipboard" && !session.screenshotIsCurrent, "Release Control-V")
+    try expect(board.string(forType: .string) == "newer clipboard" && !session.screenshotIsCurrent, "Keep the newer clipboard item")
     session.begin(synthetic)
     session.cancel()
     try expect(session.finish(synthetic, ImagePayload.decode(sample)) == .superseded, "Cancel pending work")
@@ -273,7 +233,6 @@ func hotkeyTest() throws {
     let fullPayload = ImagePayload.decode(full)
     try expect(fullPayload?.write(to: board) != nil && board.data(forType: .png) == full, "Full resolution screenshot")
     print("PASS  3024 × 1964 image decoded and written in \(Int(-beganFull.timeIntervalSinceNow * 1000)) ms")
-    try hotkeyTest()
 }
 
 _ = NSApplication.shared

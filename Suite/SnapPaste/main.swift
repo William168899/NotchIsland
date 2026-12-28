@@ -1,6 +1,5 @@
 import AppKit
 import ServiceManagement
-import CoreGraphics
 import OSLog
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -16,9 +15,6 @@ import OSLog
     #endif
     private lazy var window = SetupWindow(controls: menu)
     private lazy var session = PasteSession(board: .general)
-    private lazy var key = PasteKey { [weak self] in self?.handleShortcut() }
-    private var scope: PasteScope = .screenshots
-    private var permitted = false
     private var paused = false
     private var ready = false
     private var folderError: Int32?
@@ -31,7 +27,6 @@ import OSLog
     private var manualCopy: UUID?
     private var failure: String?
     private var pulse: Timer?
-    private var ownershipTimer: Timer?
     private var needsFirstSetup = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -50,34 +45,22 @@ import OSLog
         menu.delegate = self
         menu.autoenablesItems = false
         paused = prefs.bool(forKey: "paused")
-        scope = PasteScope(rawValue: prefs.integer(forKey: "pasteScope")) ?? .screenshots
-        permitted = PasteKey.allowed
         #if NOTCHISLAND_EMBEDDED
-        // The host presents first-run instructions. Only this process can
-        // report its folder and Control-V access. Never send paths or images.
+        // Only report folder status and copy failures. No paths or images.
         let island = NotchLink()
         self.island = island
         island.respond = { [weak self] action, _ in
             guard let self else { return Data() }
             switch action {
             case "setupStatus":
-                self.recheckPermission()
-                let folder = self.setupStatus.rawValue
-                let shortcut = self.scope == .off ? "off" : !self.permitted ? "permission" :
-                    self.key.error != noErr ? "conflict" : self.key.registered ? "allowed" : "waiting"
+                // The second field is reserved for v2 compatibility with older hosts.
                 let outcome = self.failedShot == nil ? "" : "|failed"
-                return Data("\(folder)|\(shortcut)\(outcome)".utf8)
+                return Data("\(self.setupStatus.rawValue)|off\(outcome)".utf8)
             case "retry":
                 guard let shot = self.failedShot, self.setupStatus == .ready else { return Data() }
                 self.copy(shot)
             case "setup":
                 self.presentSetup()
-            case "allowPaste":
-                guard !self.paused, self.scope != .off, !PasteKey.allowed else {
-                    self.presentSetup()
-                    return CompanionWire.ok
-                }
-                DispatchQueue.main.async { self.requestPermission() }
             default: return Data()
             }
             return CompanionWire.ok
@@ -96,14 +79,12 @@ import OSLog
                 prefs.set(true, forKey: "loginConfigured")
             }
         }
-        log.info("Started. Login status \(SMAppService.mainApp.status.rawValue), paste access \(self.permitted)")
+        log.info("Started. Login status \(SMAppService.mainApp.status.rawValue)")
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didWakeNotification, object: nil)
-        workspace.addObserver(self, selector: #selector(recheckPermission), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         pulse = Timer.scheduledTimer(timeInterval: 2.5, target: self, selector: #selector(refresh), userInfo: nil, repeats: true)
         pulse?.tolerance = 0.35
         startWatcher(since: Date())
-        updateKey()
         render()
         if paused { needsFirstSetup = false }
         if CommandLine.arguments.contains("--show-setup") {
@@ -119,9 +100,7 @@ import OSLog
 
     func applicationWillTerminate(_ notification: Notification) {
         pulse?.invalidate()
-        ownershipTimer?.invalidate()
         watch?.stop()
-        key.setEnabled(false)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         #if !NOTCHISLAND_EMBEDDED
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
@@ -167,7 +146,7 @@ import OSLog
         render()
         if needsFirstSetup {
             needsFirstSetup = false
-            if !ready || !permitted { presentSetup() }
+            if !ready { presentSetup() }
         }
     }
 
@@ -181,7 +160,6 @@ import OSLog
             #if !NOTCHISLAND_EMBEDDED
             showCheckmark()
             #endif
-            updateKey()
             log.info("Screenshot copied")
         case .superseded:
             log.info("Kept newer clipboard")
@@ -207,50 +185,7 @@ import OSLog
             watch?.check()
         }
         lastCheck = now
-        recheckPermission()
-        if !permitted || key.error != 0 { updateKey() }
         if windowIfVisible { configureWindow() }
-    }
-
-    @objc private func recheckPermission() {
-        let allowed = PasteKey.allowed
-        if permitted != allowed {
-            permitted = allowed
-            log.info("Paste access changed: \(allowed)")
-            updateKey()
-            render()
-        }
-    }
-
-    private func updateKey() {
-        let canPaste = !paused && permitted && scope != .off
-        let listen = canPaste && scope.wantsShortcut(current: session.screenshotIsCurrent)
-        key.setEnabled(listen)
-        if listen && scope == .screenshots && ownershipTimer == nil {
-            let timer = Timer(timeInterval: 0.15, target: self, selector: #selector(checkOwnership), userInfo: nil, repeats: true)
-            timer.tolerance = 0.03
-            RunLoop.main.add(timer, forMode: .common)
-            ownershipTimer = timer
-        } else if !listen || scope != .screenshots {
-            ownershipTimer?.invalidate()
-            ownershipTimer = nil
-        }
-    }
-
-    @objc private func checkOwnership() {
-        if !session.screenshotIsCurrent { updateKey(); render() }
-    }
-
-    private func handleShortcut() {
-        guard !paused, scope.wantsShortcut(current: session.screenshotIsCurrent) else {
-            updateKey()
-            return
-        }
-        if !PasteKey.paste() {
-            recheckPermission()
-            failure = "Use ⌘V to paste"
-            render()
-        }
     }
 
     #if !NOTCHISLAND_EMBEDDED
@@ -279,7 +214,6 @@ import OSLog
         }
         if let failure { return (failure, .systemOrange) }
         if !ready { return ("Checking screenshot folder…", .secondaryLabelColor) }
-        if key.error != noErr { return ("Control-V is unavailable", .systemOrange) }
         if let lastCopy, session.screenshotIsCurrent {
             return ("Copied at " + lastCopy.formatted(date: .omitted, time: .shortened), .systemGreen)
         }
@@ -294,7 +228,7 @@ import OSLog
         #else
         let symbol: String
         if paused { symbol = "pause.circle" }
-        else if failure != nil || folderError != nil || key.error != noErr { symbol = "exclamationmark.triangle" }
+        else if failure != nil || folderError != nil { symbol = "exclamationmark.triangle" }
         else if flashing { symbol = "checkmark.circle.fill" }
         else { symbol = "camera.viewfinder" }
         statusItem.button?.image = Interface.symbol(symbol)
@@ -304,16 +238,15 @@ import OSLog
     }
 
     @discardableResult private func item(_ title: String, _ selector: Selector, symbol: String? = nil,
-                                         in parent: NSMenu? = nil, key: String = "") -> NSMenuItem {
+                                         key: String = "") -> NSMenuItem {
         let row = NSMenuItem(title: title, action: selector, keyEquivalent: key)
         row.target = self
         if let symbol { row.image = Interface.symbol(symbol) }
-        (parent ?? menu).addItem(row)
+        menu.addItem(row)
         return row
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        recheckPermission()
         menu.removeAllItems()
         let (message, color) = summary
         menu.addItem(Interface.header("SnapPaste", detail: message, color: color))
@@ -321,8 +254,6 @@ import OSLog
         if !paused {
             if folderError != nil {
                 item("Choose Screenshot Folder…", #selector(allowDirectory), symbol: "folder.badge.plus")
-            } else if scope != .off && !permitted {
-                item("Enable Control-V…", #selector(presentSetup), symbol: "keyboard")
             }
             if lastShot != nil {
                 item("Copy Last Screenshot", #selector(copyLast), symbol: "doc.on.doc")
@@ -332,18 +263,8 @@ import OSLog
             .isEnabled = folderError == nil
         item(paused ? "Resume SnapPaste" : "Pause SnapPaste",
              #selector(togglePause), symbol: paused ? "play" : "pause")
-        menu.addItem(.separator())
-        let chooser = NSMenuItem(title: "Control-V", action: nil, keyEquivalent: "")
-        chooser.image = Interface.symbol("command")
-        let modes = NSMenu()
-        for mode in PasteScope.allCases {
-            let row = item(mode.title, #selector(setScope(_:)), in: modes)
-            row.tag = mode.rawValue
-            row.state = mode == scope ? .on : .off
-        }
-        chooser.submenu = modes
-        menu.addItem(chooser)
         #if !NOTCHISLAND_EMBEDDED
+        menu.addItem(.separator())
         let login = SMAppService.mainApp.status
         let boot = item(login == .requiresApproval ? "Approve Open at Login…" : "Open at Login", #selector(toggleLogin))
         boot.state = login == .enabled ? .on : (login == .requiresApproval ? .mixed : .off)
@@ -360,7 +281,6 @@ import OSLog
         prefs.set(paused, forKey: "paused")
         lastCheck = Date()
         startWatcher(since: lastCheck)
-        updateKey()
         render()
     }
 
@@ -382,15 +302,6 @@ import OSLog
                 self.finish(shot, payload)
             }
         }
-    }
-
-    @objc private func setScope(_ sender: NSMenuItem) {
-        guard let mode = PasteScope(rawValue: sender.tag) else { return }
-        scope = mode
-        prefs.set(mode.rawValue, forKey: "pasteScope")
-        updateKey()
-        render()
-        if scope != .off && !permitted && !paused { presentSetup() }
     }
 
     @objc private func toggleLogin() {
@@ -458,35 +369,10 @@ import OSLog
             window.configure(title: "Last screenshot didn’t copy",
                 body: "The folder is connected. Retry when the file finishes saving or take a new screenshot. Retrying replaces the clipboard.",
                 detail: detail, color: color, main: "Retry Copy") { [weak self] in self?.copy(failedShot) }
-        } else if scope != .off && !permitted {
-            let pane: String
-            if #available(macOS 27.3, *) { pane = "System & App Protection Override" }
-            else { pane = "Accessibility" }
-            window.configure(title: "SnapPaste is ready",
-                body: "Press ⇧⌘4, drag, then paste with ⌘V. For optional ⌃V, allow SnapPaste in Privacy & Security → \(pane).",
-                detail: detail, color: color, main: "Enable Control-V…", secondary: "Use ⌘V") { [weak self] in self?.requestPermission() }
-        } else if key.error != noErr {
-            window.configure(title: "Control-V is in use",
-                body: "Free this shortcut in the other app to try again. You can use Command-V to paste the screenshot in the meantime.",
-                detail: detail, color: color, main: "Try Again") { [weak self] in self?.updateKey(); self?.render() }
         } else {
-            let shortcut = scope == .off ? "Command-V" : "Control-V or Command-V"
-            let message = "Press ⇧⌘4 to select an area or ⇧⌘3 for the full screen. After the screenshot saves, paste it with \(shortcut) in an app that accepts images."
-            window.configure(title: "Ready for screenshots", body: message, detail: detail, color: color,
+            window.configure(title: "Ready for screenshots", body: SetupWindow.readyInstructions, detail: detail, color: color,
                              main: "Done", secondary: nil) { [weak self] in self?.window.close() }
         }
-    }
-
-    private func requestPermission() {
-        NSApp.activate(ignoringOtherApps: true)
-        let suffix: String
-        if #available(macOS 27.3, *) { suffix = "" }
-        else { suffix = "?Privacy_Accessibility" }
-        if !PasteKey.allowed && !CGRequestPostEventAccess(),
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security" + suffix) {
-            NSWorkspace.shared.open(url)
-        }
-        recheckPermission()
     }
 }
 

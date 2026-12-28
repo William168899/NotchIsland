@@ -3,8 +3,7 @@ import Darwin
 import ImageIO
 import UniformTypeIdentifiers
 
-// The save destination is independent of optional keystroke permission.
-// Use this same state for the helper window and its two NotchIsland views.
+// Folder availability drives the same status in SnapPaste and both Notcha views.
 enum ScreenshotSetup: String {
     case paused, destination, folder, starting, ready
 

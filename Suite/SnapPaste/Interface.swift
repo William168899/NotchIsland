@@ -36,6 +36,8 @@ import AppKit
 
 /// The embedded helper keeps its full menu available in Setup.
 final class SetupWindow: NSWindowController {
+    static let readyInstructions = "Press ⇧⌘4 and drag to take a screenshot. Once it saves, press ⌘V in an app that accepts images. The original stays in your screenshot folder."
+
     private let controls: NSMenu
     private let status = NSTextField(labelWithString: "")
     private let light = NSImageView()

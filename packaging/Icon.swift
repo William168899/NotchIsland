@@ -14,15 +14,14 @@ func iconPNG(_ pixels: Int) -> Data {
     return image.representation(using: .png, properties: [:])!
 }
 
-func chunk(_ type: String, _ bytes: Data) -> Data {
-    var size = UInt32(8 + bytes.count).bigEndian
-    return Data(type.utf8) + Data(bytes: &size, count: 4) + bytes
+// Let iconutil encode the legacy 1x representations as well as the Retina
+// variants. Hand-built PNG chunks can turn into noise at small Finder sizes.
+let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+for size in [16, 32, 128, 256, 512] {
+    for scale in 1...2 {
+        let suffix = scale == 1 ? "" : "@2x"
+        let name = "icon_\(size)x\(size)\(suffix).png"
+        try iconPNG(size * scale).write(to: folder.appendingPathComponent(name))
+    }
 }
-
-var contents = Data()
-for (type, size) in [("icp4",16), ("icp5",32), ("icp6",64), ("ic07",128),
-                     ("ic08",256), ("ic09",512), ("ic10",1024), ("ic11",32),
-                     ("ic12",64), ("ic13",256), ("ic14",512)] {
-    contents.append(chunk(type, iconPNG(size)))
-}
-try chunk("icns", contents).write(to: URL(fileURLWithPath: CommandLine.arguments[1]))

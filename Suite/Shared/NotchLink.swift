@@ -28,7 +28,7 @@ final class NotchLink: NSObject, NotchCompanionClient {
     private func verifiedIsland(_ pid: pid_t) -> Bool {
         guard pid > 0 else { return false }
         let expected = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Applications/NotchIsland.app/Contents/MacOS/NotchIsland")
+            .appendingPathComponent("Applications/Notcha.app/Contents/MacOS/NotchIsland")
         var path = [CChar](repeating: 0, count: 4096)
         guard proc_pidpath(pid, &path, UInt32(path.count)) > 0,
               let resolved = realpath(expected.path, nil) else { return false }

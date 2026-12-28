@@ -2,10 +2,10 @@
 # Source install: bash install.sh. Setup supplies a signed app bundle.
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-APP="$HOME/Applications/NotchIsland.app"
-BIN="$APP/Contents/MacOS/NotchIsland"
+DEST="$HOME/Applications/Notcha.app"
+LEGACY_APP="$HOME/Applications/NotchIsland.app"
 OLD="$HOME/Applications/NotchIsland"
-LINK_TARGET="NotchIsland.app/Contents/MacOS/NotchIsland"
+LINK_TARGET="Notcha.app/Contents/MacOS/NotchIsland"
 LABEL="com.local.notchisland"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
@@ -39,6 +39,10 @@ mkdir -p "$HOME/Library/Caches"
 lock="$HOME/Library/Caches/$LABEL.setup.lock"
 /usr/bin/shlock -f "$lock" -p "$$" || fail "Notcha Setup is already running. Let it finish before trying again."
 trap 'rm -f -- "$lock"' EXIT
+# APP and BIN refer to the existing owner until it has stopped. Keep the
+# original path for rollback, including a pre-rename job with a missing app.
+APP="$DEST"
+if exists "$LEGACY_APP" && ! exists "$DEST"; then APP="$LEGACY_APP"; fi
 previous=""
 installed_version=""
 repair=no
@@ -49,9 +53,19 @@ if exists "$PLIST"; then
     [[ -f "$PLIST" && ! -L "$PLIST" ]] || conflict
     [[ "$(plutil -extract Label raw -o - "$PLIST" 2>/dev/null)" == "$LABEL" ]] || conflict
     previous="$(plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null)" || conflict
-    [[ "$previous" == "$OLD" || "$previous" == "$BIN" ]] || conflict
+    if [[ "$previous" == "$LEGACY_APP/Contents/MacOS/NotchIsland" ]]; then
+        if exists "$DEST"; then
+            fail "Both names are in use. Check ~/Applications/Notcha.app and ~/Applications/NotchIsland.app in Finder. Setup left both untouched."
+        fi
+        APP="$LEGACY_APP"
+    elif [[ "$previous" != "$OLD" && "$previous" != "$DEST/Contents/MacOS/NotchIsland" ]]; then
+        conflict
+    elif [[ "$previous" != "$OLD" ]]; then
+        APP="$DEST"
+    fi
     if plutil -extract ProgramArguments.1 raw -o - "$PLIST" >/dev/null 2>&1; then conflict; fi
 fi
+BIN="$APP/Contents/MacOS/NotchIsland"
 if [[ "$previous" == "$OLD" ]]; then
     if exists "$APP" || [[ -L "$OLD" || -d "$OLD" ]]; then conflict; fi
 else
@@ -65,7 +79,7 @@ else
         repair=yes
     fi
     if exists "$OLD"; then
-        [[ "$fresh" == no && -L "$OLD" && "$(readlink "$OLD")" == "$LINK_TARGET" ]] || conflict
+        [[ "$fresh" == no && -L "$OLD" && "$(readlink "$OLD")" == "${APP##*/}/Contents/MacOS/NotchIsland" ]] || conflict
     fi
 fi
 if [[ "$repair" == yes && "${NOTCHISLAND_REPAIR:-0}" != 1 ]]; then
@@ -87,15 +101,15 @@ stop_installed() {
     fi
     if ! stop_helpers; then
         if [[ -f "$PLIST" ]]; then launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || true; fi
-        fail "Couldn’t close the old session. Choose Quit Notcha from the capsule, then open Setup again."
+        fail "Couldn’t close the old session. Choose Quit Notcha from the N in the menu bar, then open Setup again."
     fi
 }
 
 case "$mode" in
     remove)
         if exists "$PLIST"; then
-            if [[ -f "$DIR/../Helpers/NotchIsland.app/Contents/MacOS/NotchIsland" ]]; then
-                staged_owner="$DIR/../Helpers/NotchIsland.app/Contents/MacOS/NotchIsland"
+            if [[ -f "$DIR/../Helpers/Notcha.app/Contents/MacOS/NotchIsland" ]]; then
+                staged_owner="$DIR/../Helpers/Notcha.app/Contents/MacOS/NotchIsland"
             fi
             stop_installed
             rm -f "$PLIST" "$OLD"
@@ -115,7 +129,7 @@ READY_ID="$(/usr/bin/uuidgen)"
 STAGING="$HOME/Applications/.notchisland.$READY_ID"
 mkdir -m 700 "$STAGING"
 trap 'rm -rf -- "$STAGING"; rm -f -- "$lock"' EXIT
-bundle="$STAGING/NotchIsland.app"
+bundle="$STAGING/Notcha.app"
 if [[ "$mode" == --prebuilt ]]; then
     ditto "$2" "$bundle"
 else
@@ -124,7 +138,8 @@ else
     cp "$DIR/packaging/Player.plist" "$bundle/Contents/Info.plist"
     source "$DIR/packaging/sources.sh"
     swiftc -O "${strict_flags[@]}" "${host_sources[@]}" -o "$bundle/Contents/MacOS/NotchIsland"
-    swift "$DIR/packaging/Icon.swift" "$bundle/Contents/Resources/NotchIsland.icns"
+    swift "$DIR/packaging/Icon.swift" "$STAGING/Notcha.iconset"
+    iconutil -c icns "$STAGING/Notcha.iconset" -o "$bundle/Contents/Resources/Notcha.icns"
     # Reuse the opted-in personal identity for all permission owners. This
     # branch runs only for a local source build, never for a downloaded ZIP.
     local_id=$(bash "$DIR/packaging/local-signing.sh" --identity)
@@ -151,7 +166,7 @@ if [[ -n "$installed_version" ]] && newer_version "$installed_version" "$new_ver
         fail "Version $installed_version is newer than $new_version. Use the latest Setup or explicitly confirm the downgrade."
 fi
 ln -s "$LINK_TARGET" "$STAGING/NotchIsland"
-# Only show one NotchIsland in Finder. Don't follow the compatibility link.
+# Only show one Notcha in Finder. Don't follow the compatibility link.
 chflags -h hidden "$STAGING/NotchIsland" 2>/dev/null || true
 
 cat > "$STAGING/job.plist" <<'PLIST'
@@ -168,7 +183,7 @@ cat > "$STAGING/job.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-plutil -insert ProgramArguments.0 -string "$BIN" "$STAGING/job.plist"
+plutil -insert ProgramArguments.0 -string "$DEST/Contents/MacOS/NotchIsland" "$STAGING/job.plist"
 
 # The three tools move and roll back atomically with the player. Never
 # install a second copy into Applications or replace a standalone tool.
@@ -195,7 +210,7 @@ if [[ "$repair" == yes ]]; then
     mkdir -p "$recovery"
     backup="$recovery/NotchIsland-$READY_ID.zip"
     mkdir "$STAGING/recovery"
-    if exists "$APP"; then ditto "$APP" "$STAGING/recovery/NotchIsland.app"; fi
+    if exists "$APP"; then ditto "$APP" "$STAGING/recovery/${APP##*/}"; fi
     if exists "$PLIST"; then cp -p "$PLIST" "$STAGING/recovery/$LABEL.plist"; fi
     if exists "$OLD"; then cp -P "$OLD" "$STAGING/recovery/NotchIsland"; fi
     ditto -c -k "$STAGING/recovery" "$backup" && unzip -tqq "$backup" ||
@@ -213,11 +228,11 @@ rollback() {
         if [[ "$moved" == yes ]]; then
             if exists "$PLIST"; then
                 launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
-                stop_helpers || true
+                APP="$DEST" BIN="$DEST/Contents/MacOS/NotchIsland" stop_helpers || true
                 mv "$PLIST" "$STAGING/failed.plist"
             fi
             if exists "$OLD"; then mv "$OLD" "$STAGING/failed-link"; fi
-            if exists "$APP"; then mv "$APP" "$STAGING/failed.app"; fi
+            if exists "$DEST"; then mv "$DEST" "$STAGING/failed.app"; fi
         fi
         if exists "$STAGING/old.app"; then mv "$STAGING/old.app" "$APP"; fi
         if exists "$STAGING/old-link"; then mv "$STAGING/old-link" "$OLD"; fi
@@ -243,8 +258,9 @@ if [[ "$fresh" == no ]]; then
     if exists "$APP"; then mv "$APP" "$STAGING/old.app"; fi
     if exists "$PLIST"; then mv "$PLIST" "$STAGING/old.plist"; fi
 fi
+if exists "$DEST"; then conflict; fi
 moved=yes
-mv "$bundle" "$APP"
+mv "$bundle" "$DEST"
 mv "$STAGING/NotchIsland" "$OLD"
 mv "$STAGING/job.plist" "$PLIST"
 launchctl bootstrap "$DOMAIN" "$PLIST" || fail "Allow Notcha under System Settings → General → Login Items & Extensions, then run Setup again."
