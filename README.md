@@ -61,7 +61,9 @@ Starting with 2.1.0, choose **N → Check for Updates…** for future releases. 
 
 ## Built-in tools
 
-One installation includes all three tools. Turn them on individually in **Set Up Features…**.
+Choose **N → Set Up Features… → Built-in tools** to enable Clipboard History, SnapPaste and Margin Study individually.
+
+**Looking for ChatGPT?** Choose **More features → ChatGPT → Open**. It’s the last row on page 3. [See the setup screen](docs/Guide.md#chatgpt-in-the-island). Margin Study has a separate **Study answers** setting that appears once the tool connects.
 
 | Clipboard History | SnapPaste |
 | --- | --- |
@@ -84,6 +86,7 @@ The screenshots use sample data. Your status labels reflect the tools and permis
 ## Troubleshooting
 
 - **Can’t see the N?** Right-click the open island and choose **Notcha Menu…**. [Restore the menu bar icon](docs/Guide.md#menu-bar).
+- **Finder shows error −47 for several tools?** Save your work and restart the Mac before retrying. [Check the three connections](docs/Guide.md#troubleshooting).
 - **A tool needs access after updating?** Open **N → Set Up Features…** and review the affected permission. Save temporary work before quitting and reopening.
 - **Found an older copy?** Keep `~/Applications/Notcha.app`. Manual Setup checks Downloads and your Applications folder after startup and asks before moving shared copies. [Repair or uninstall](docs/Guide.md#update-or-uninstall).
 

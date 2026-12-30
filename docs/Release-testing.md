@@ -76,6 +76,7 @@ Use a clean account without a previous login job, permissions, companion apps or
 
 Use disposable installations for recovery. Save temporary clipboard entries, chat and shelf items and finish timers before restarting. Never remove files from someone’s everyday installation to reproduce damage.
 
+- [ ] On a separate Mac or test account, install a browser-downloaded ZIP and enable all three tools. Update while they are running, then check the three helper connections and the screen permission separately. Record any Finder error, especially −47. Confirm that **Study answers** appears after connection and **More features → ChatGPT → Open** works even when Margin Study is off.
 - [ ] Update from the previous public version with one tool enabled and one disabled. Confirm preferences survive, the old helpers exit, only one set starts, and missing preferences stay off. Recheck macOS permissions.
 - [ ] Try **Back Up and Repair** on a recognized incomplete installation. Verify the archive under `~/Library/Application Support/NotchIsland/Repairs` opens. Confirm unrelated files and standalone apps stay intact.
 - [ ] Open an older Setup. The dialog must show both versions and require explicit confirmation. Cancel and verify the current copy still runs.

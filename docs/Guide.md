@@ -35,6 +35,7 @@ Setup installs `~/Applications/Notcha.app` and starts it at login. When you upda
 | [Clipboard History](#check-clipboard-history) | Find text and images you copied earlier in this session. | Enable it, then copy two words separately. |
 | [SnapPaste](#check-snappaste) | Copy new screenshots while keeping the files. | Enable it, take a screenshot and paste with ⌘V. |
 | [Margin Study](#check-margin-study) | Select a question on screen and read the explanation in the island. | Choose a provider, then press ⌃⌥R and drag. |
+| [ChatGPT](#chatgpt-in-the-island) | Type a question directly in the island. | Choose **More features → ChatGPT → Open**. |
 
 ### Set up features
 
@@ -64,7 +65,7 @@ SnapPaste uses the Mac’s standard **⌘V** command. You can paste directly int
 
 ### Check Margin Study
 
-1. Click **Start** if shown. Open **Study answers** and choose a provider. **Check setup** checks availability without sending a question or screenshot. **Try sample** works offline. ChatGPT for study has its own sign-in. A cloud provider receives the selected area when you ask a question.
+1. Click **Start** if shown. Once Margin Study connects, **Study answers** appears below it. Open that row and choose a provider. **Check setup** checks availability without sending a question or screenshot. **Try sample** works offline. ChatGPT for study has its own sign-in. A cloud provider receives the selected area when you ask a question.
 2. For area selection, click **Allow** and review **Privacy & Security → Screen & System Audio Recording**. Use the app name shown by macOS. If prompted to quit and reopen, save any temporary work first.
 3. Type `18 + 6 =` in a visible document. Press **⌃⌥R** (Control–Option–R) and drag around the expression. Look for **24**, then click the book to read it again. This checks capture and local arithmetic. Check the selected provider separately with a practice question.
 
@@ -220,7 +221,13 @@ Notcha refreshes automatically after your Mac wakes. If Wi-Fi or location is sti
 
 ## ChatGPT in the island
 
-1. Click the ChatGPT logo in the expanded island and choose **Continue with ChatGPT**. Finish sign-in in your browser and allow ChatGPT plan usage if available on your account. Return to the island and click the logo again if the panel closed.
+Open **N → Set Up Features… → More features**. Scroll to **ChatGPT** at the bottom and click **Open**. You can also click the ChatGPT logo in the expanded island. Chat works independently of Margin Study and doesn’t require screen recording.
+
+<img src="setup-more-features.png" width="460" alt="More features in Notcha Setup, with the Open button beside ChatGPT in the last row">
+
+*This example uses sample settings. Your sign-in status may differ.*
+
+1. If you’re signed out, choose **Continue with ChatGPT**. Finish sign-in in your browser and allow ChatGPT plan usage if available on your account. Return to the island and click the logo again if the panel closed.
 2. Press Return or click the arrow to send a question. Replies appear here as they arrive. Use the stop button to cancel a reply. **Back** preserves this chat while Notcha runs.
 3. Drag across part of a reply and press **⌘C** to copy the selection. For the entire answer, click **Copy reply**. **Copied** confirms success.
 4. Click the model name beneath the message box or **…** to choose a model inside the island. Notcha remembers your choice while that model is available.
@@ -354,6 +361,8 @@ bash Tests/run.sh --loopback
 | What you see | What to try |
 | --- | --- |
 | **The island won’t open** | Move to the top edge, centered over the notch, and hold still. In Finder press **⇧⌘G** and enter `~/Applications/Notcha.app` to reopen the installed copy. Check **System Settings → General → Login Items & Extensions** if the background service is disabled. |
+| **Finder says a tool can’t be opened (−47)** | macOS may still be using a temporary copy of an earlier version. Save your work and restart the Mac. Reopen **N → Set Up Features… → Built-in tools** and check each tool. If the error returns, note the app name and error number. |
+| **Margin Study shows Needs access** | The helper is connected. For area selection, click **Allow** and check the upper list in [Screen & System Audio Recording](https://support.apple.com/guide/mac-help/control-access-screen-system-audio-recording-mchld6aa7d23/mac). If Notcha is missing, click **+** and select `~/Applications/Notcha.app`. Audio-only access doesn’t cover screen selection. Save temporary work before reopening if prompted. |
 | **History says Offline** | Save any old clipboard list you need. Quit any separate Clipboard History app, then choose **Clipboard → History → Reconnect**. If you see **Enable**, click it. |
 | **History opens but stays empty** | Select **All**, clear the search and resume recording if paused. Copy a new word after enabling the tool and allow pasting if asked. Wait a second between copies. Sensitive items marked by their source app and entries over 8 MiB are skipped. |
 | **A screenshot pastes but isn’t in Images** | SnapPaste worked. Check that History is enabled. An image over 8 MiB can still be pasted directly. Look for the size notice, or try a smaller crop. |
