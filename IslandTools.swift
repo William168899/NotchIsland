@@ -38,13 +38,15 @@ enum IslandPage {
         ticker?.invalidate()
         end = candidate
         let left = max(0, candidate.timeIntervalSinceNow)
-        remaining = Int(ceil(left))
+        let value = Int(ceil(left))
+        if remaining != value { remaining = value }
         guard remaining > 0 else { stop(); return }
         let next = candidate.addingTimeInterval(1 - Double(remaining))
         let timer = Timer(fire: next, interval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let end = self.end else { return }
-                self.remaining = Int(ceil(max(0, end.timeIntervalSinceNow)))
+                let value = Int(ceil(max(0, end.timeIntervalSinceNow)))
+                if self.remaining != value { self.remaining = value }
                 if self.remaining == 0 { self.stop() }
             }
         }

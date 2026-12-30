@@ -62,6 +62,22 @@ struct CaptureID: Hashable, Comparable {
     }
 }
 
+// The identity follows a rename. The revision also distinguishes edits made
+// to the same file while an image is decoding or queued for the main thread.
+fileprivate struct CaptureRevision: Equatable {
+    let id: CaptureID
+    let size: off_t
+    let seconds: Int
+    let nanoseconds: Int
+
+    init(_ info: stat) {
+        id = CaptureID(info)
+        size = info.st_size
+        seconds = info.st_mtimespec.tv_sec
+        nanoseconds = info.st_mtimespec.tv_nsec
+    }
+}
+
 struct Capture: Equatable {
     static let marker = "com.apple.metadata:kMDItemIsScreenCapture"
     static let extensions: Set<String> = ["png", "tiff", "tif", "jpg", "jpeg", "heic", "heif", "gif", "bmp", "pdf", "jp2"]
@@ -74,6 +90,13 @@ struct Capture: Equatable {
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         id = CaptureID(info)
         self.url = url
+    }
+
+    fileprivate var currentRevision: CaptureRevision? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              CaptureID(info) == id else { return nil }
+        return CaptureRevision(info)
     }
 
     var isScreenshot: Bool {
@@ -95,6 +118,7 @@ struct ImagePayload {
     let tiff: Data
     let width: Int
     let height: Int
+    fileprivate var revision: CaptureRevision?
 
     static func read(_ shot: Capture) -> Self? {
         // Never follow a symlink, fetch a remote URL, or trust a filename.
@@ -107,11 +131,12 @@ struct ImagePayload {
               CaptureID(before) == shot.id, before.st_size > 0, before.st_size <= 128 * 1024 * 1024,
               let data = try? handle.read(upToCount: Int(before.st_size)), data.count == before.st_size
         else { return nil }
+        let revision = CaptureRevision(before)
         var after = stat()
-        guard fstat(file, &after) == 0, before.st_size == after.st_size,
-              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
-              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec else { return nil }
-        return decode(data)
+        guard var payload = decode(data), fstat(file, &after) == 0,
+              revision == CaptureRevision(after) else { return nil }
+        payload.revision = revision
+        return payload
     }
 
     static func decode(_ data: Data) -> Self? {
@@ -184,7 +209,7 @@ struct ImagePayload {
 
 /// Only read the pasteboard's sequence number, never other apps' contents.
 final class PasteSession {
-    enum Outcome { case copied, superseded, failed }
+    enum Outcome { case copied, superseded, expired, failed }
     let board: NSPasteboard
     private var pending: (id: CaptureID, count: Int)?
     private var ownedCount: Int?
@@ -214,7 +239,11 @@ final class PasteSession {
         guard let pending, pending.id == shot.id else { return .superseded }
         self.pending = nil
         guard pending.count == board.changeCount else { return .superseded }
+        // An edit or removal can happen after the watcher enqueues its
+        // completion. Manual retries must follow the same rule.
+        guard let revision = shot.currentRevision, shot.isScreenshot else { return .expired }
         guard let payload else { return .failed }
+        guard payload.revision == revision else { return .expired }
         guard let count = payload.write(to: board, ifUnchanged: pending.count) else {
             return board.changeCount == pending.count ? .failed : .superseded
         }

@@ -15,19 +15,20 @@ func checkCompanions() throws {
         ]
     ]]]
     let report = try JSONSerialization.data(withJSONObject: input)
-    let levels = a.levels(in: report)
+    let levels = a.snapshot(in: report)!.levels
     precondition(levels == PodLevels(left: 75, right: 41, caseLevel: 0))
     precondition(levels.budLevel == 41 && levels.values.count == 3)
-    precondition(b.levels(in: report).combined == 96)
-    precondition(a.levels(in: Data()).values.isEmpty)
+    precondition(b.snapshot(in: report)?.levels.combined == 96)
+    precondition(a.snapshot(in: Data()) == nil)
     let ambiguous = BluetoothRoute(uid: "non-address", name: "Pods")
     let twins = Data(#"{"SPBluetoothDataType":[{"device_connected":[{"Pods":{"device_batteryLevelLeft":"34%"}},{"Pods":{"device_batteryLevelLeft":"71%"}}]}]}"#.utf8)
-    precondition(ambiguous.levels(in: twins).values.isEmpty)
+    precondition(ambiguous.snapshot(in: twins) == nil)
     let partial = Data(#"{"SPBluetoothDataType":[{"device_connected":[{"Pods":{"device_batteryLevelRight":"22%","device_batteryLevelCase":"Unknown"}}]}]}"#.utf8)
-    precondition(ambiguous.levels(in: partial) == PodLevels(right: 22))
+    precondition(ambiguous.snapshot(in: partial)?.levels == PodLevels(right: 22))
     for invalid: Any in ["", "—", "-1%", 101, 1.4, false, "1%1", "n/a"] {
         precondition(PodLevels.percent(invalid) == nil)
     }
+    try checkAirPodsConnection()
     var scans = 0
     let monitor = HeadphoneMonitor(outputs: { scans += 1; return BluetoothOutputs() }, registerListeners: false)
     let prefsID = "test.notchisland.pods." + UUID().uuidString
@@ -54,12 +55,12 @@ func checkCompanions() throws {
     precondition(session.update(.init()) && session.current == nil)
     precondition(session.update(.init(devices: [a])) && session.takeConnection())
     precondition(!session.update(attached) && !session.takeConnection())
-    session.apply(levels, to: a.uid)
+    session.apply(.init(route: a, levels: levels))
     precondition(session.current?.levels == levels && !session.takeConnection())
     precondition(session.update(.init(devices: [b], selected: b)))
-    session.apply(levels, to: a.uid)
+    session.apply(.init(route: a, levels: levels))
     precondition(session.current?.levels == PodLevels() && !session.takeConnection())
-    session.apply(.init(right: 30), to: b.uid)
+    session.apply(.init(route: b, levels: .init(right: 30)))
     precondition(session.takeConnection() && !session.takeConnection())
     print("Passed connected-only AirPods reports, missing readings, ambiguous names, startup, reconnect and stale callbacks.")
 
@@ -273,4 +274,134 @@ func checkCompanions() throws {
     precondition(reader.lastNotice == nil && reader.latest?.title == "18")
     reader.close()
     print("Passed 10–15 second answer timing, deferred display, hover, rereading, replacement, clearing and review notices.")
+}
+
+// Exercise the real monitor, including its asynchronous handoff and retry.
+// A session-only test cannot catch an early return before the Bluetooth read.
+private final class FixtureHeadphoneReport: HeadphoneReport {
+    let data: Data
+    init(_ data: Data) { self.data = data }
+    func read(_ route: BluetoothRoute) -> HeadphoneSnapshot? { route.snapshot(in: data) }
+    func cancel() {}
+}
+
+@MainActor func checkAirPodsConnection() throws {
+    let buds = BluetoothRoute(uid: "112233445566:output", name: "Daily")
+    let speaker = BluetoothRoute(uid: "speaker", name: "Studio")
+    let base = BluetoothOutputs(devices: [speaker], selected: speaker)
+    let available = BluetoothOutputs(devices: [speaker, buds], selected: speaker)
+    let playing = BluetoothOutputs(devices: [speaker, buds], selected: buds)
+    let address = "11:22:33:44:55:66"
+    func report(vendor: Any = "0x004C", product: Any = "0x2027", connected: Bool = true,
+                levels: [String: Any] = [:]) throws -> Data {
+        var device: [String: Any] = ["device_vendorID": vendor, "device_productID": product,
+                                    "device_address": address]
+        for (key, value) in levels { device["device_batteryLevel" + key] = value }
+        let key = connected ? "device_connected" : "device_not_connected"
+        return try JSONSerialization.data(withJSONObject: ["SPBluetoothDataType": [[key: [["Daily": device]]]]])
+    }
+    let identity = try report()
+    let complete = try report(levels: ["Left": "68%", "Right": 94, "Case": 0])
+    let offline = try report(connected: false, levels: ["Left": "68%"])
+    let foreign = try report(vendor: "0x1234", levels: ["Main": 41])
+    let other = try report(product: "0x2017", levels: ["Main": "44%"])
+    let max = try report(vendor: 76, product: 0x201f, levels: ["Main": "73%"])
+    let regular = try report(product: "0x2019")
+    precondition(buds.family == nil && buds.address == "112233445566")
+    precondition(buds.snapshot(in: identity)?.family == "AirPods Pro")
+    precondition(buds.snapshot(in: regular)?.family == "AirPods")
+    precondition(buds.snapshot(in: max)?.family == "AirPods Max" && buds.snapshot(in: max)?.needsBatteryUpdate == false)
+    precondition(buds.snapshot(in: offline) == nil && buds.snapshot(in: foreign)?.family == nil)
+    precondition(buds.snapshot(in: other)?.family == nil)
+    precondition(BluetoothRoute(uid: "77-22-33-44-55-66:output", name: "Daily").snapshot(in: complete) == nil)
+
+    var session = HeadphoneSession()
+    let reference = Date()
+    precondition(session.update(available) && !session.takeConnection())
+    precondition(session.update(playing) && session.pending)
+    session.apply(buds.snapshot(in: identity)!)
+    precondition(session.takeConnection(now: reference))
+    let left = try report(levels: ["Left": 82])
+    let rest = try report(levels: ["Right": "79%", "Case": "34%"])
+    session.apply(buds.snapshot(in: left)!)
+    session.apply(buds.snapshot(in: rest)!)
+    precondition(session.current?.levels == PodLevels(left: 82, right: 79, caseLevel: 34))
+    precondition(!session.takeConnection())
+    let notSelected = BluetoothOutputs(devices: [buds])
+    precondition(!session.update(notSelected) && !session.pending)
+    precondition(!session.update(playing, now: reference.addingTimeInterval(1)))
+    _ = session.update(notSelected)
+    precondition(session.update(playing, now: reference.addingTimeInterval(30)) && session.pending)
+    precondition(session.current?.levels == PodLevels(), "Do not reuse values on a new connection")
+
+    var outputs = base
+    let reports = [offline, identity, complete, complete, other]
+    var requests = 0
+    var popups = 0
+    let monitor = HeadphoneMonitor(outputs: { outputs }, registerListeners: false, makeReport: {
+        precondition(requests < reports.count, "Unexpected idle Bluetooth scan")
+        defer { requests += 1 }
+        return FixtureHeadphoneReport(reports[requests])
+    })
+    func wait(_ predicate: () -> Bool) {
+        let end = Date().addingTimeInterval(4)
+        while !predicate() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(predicate(), "The expected AirPods connection or battery refresh never arrived")
+    }
+    let domain = "Notcha.PodRouteTests." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: domain)!
+    defer { prefs.removePersistentDomain(forName: domain) }
+    prefs.set(false, forKey: "activities.updates")
+    let board = IslandActivities(prefs: prefs)
+    monitor.start { value, announce in
+        if announce { popups += 1 }
+        board.headphonesChanged(value, announce: announce)
+    }
+    defer { monitor.stop() }
+    precondition(requests == 0 && popups == 0)
+    outputs = available
+    monitor.tick(.distantFuture)
+    precondition(requests == 1 && board.current == nil)
+    wait { popups == 1 && board.current?.kind == .airPods }
+    precondition(board.current?.headphones?.family == "AirPods Pro" && requests == 2)
+    outputs = playing
+    monitor.tick(.distantFuture)
+    precondition(popups == 1 && requests == 2)
+    outputs = base
+    monitor.tick(.distantFuture)
+    precondition(board.current == nil && requests == 2, "Do not announce or probe the previous speaker on fallback")
+    outputs = playing
+    monitor.tick(.distantFuture)
+    wait { popups == 2 && board.current?.headphones?.levels.caseLevel == 0 }
+    precondition(requests == 3 && board.current?.headphones?.levels.left == 68)
+    outputs = base
+    monitor.tick(.distantFuture)
+    outputs = playing
+    monitor.tick(.distantFuture)
+    outputs = base
+    monitor.tick(.distantFuture)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    precondition(popups == 2 && board.current == nil && requests == 4)
+    outputs = playing
+    monitor.tick(.distantFuture)
+    wait { monitor.current?.levels.combined == 44 }
+    precondition(popups == 2 && board.current == nil && requests == 5)
+
+    // A model/name can arrive between the initial card and the battery callback.
+    var routeList = BluetoothOutputs()
+    let delayed = HeadphoneMonitor(outputs: { routeList }, registerListeners: false,
+                                   makeReport: { FixtureHeadphoneReport(complete) })
+    var count = 0
+    delayed.start { _, show in if show { count += 1 } }
+    let named = BluetoothRoute(uid: buds.uid, name: "AirPods Pro")
+    routeList = .init(devices: [named], selected: named)
+    delayed.tick(.distantFuture)
+    var updated = named
+    updated.model = "AirPods Pro"
+    routeList = .init(devices: [updated], selected: updated)
+    delayed.tick(.distantFuture)
+    wait { delayed.current?.levels.left == 68 }
+    precondition(count == 1 && delayed.current?.route == updated)
+    delayed.stop()
+    print("PASS renamed AirPods, late Bluetooth report, audio handoff, selection, reconnect and unrelated speakers")
 }

@@ -16,7 +16,7 @@ verify_swift() {
     echo "PASS strict Swift code generation for $name"
 }
 verify_swift NotchIsland 15.0 "${host_sources[@]}"
-verify_swift Setup 15.0 -parse-as-library packaging/Setup.swift
+verify_swift Setup 15.0 -parse-as-library "${setup_sources[@]}"
 for tool in ClipboardHistory MarginStudy SnapPaste; do
     minimum=$(plutil -extract LSMinimumSystemVersion raw -o - "Suite/$tool/Info.plist")
     flags=(-D NOTCHISLAND_EMBEDDED)

@@ -7,6 +7,11 @@ import IOKit.ps
     checkTwoFingerSwipe()
     checkActivityPriority()
     try checkDownloadEvents()
+    try checkBrowserProgress()
+    try checkLiveDownloadFolder()
+    checkPersistentDownloads()
+    checkBatteryPresentation()
+    checkMeterMotion()
     try checkFolderRecovery()
     checkReleaseVersions()
     checkActivityTransitions()
@@ -173,10 +178,9 @@ private func checkPowerEvents() {
         alerts.observe(IslandPower(percent: level, connected: plugged, charging: charging, charged: charged),
                        limit: limit, now: origin.addingTimeInterval(offset))
     }
-    precondition(step(20, 0) == nil)
-    precondition(step(19, 1) == .low)
-    precondition(step(20, 2) == nil && step(19, 3) == nil)
-    precondition(step(2, 4) == .critical && step(1, 5) == nil)
+    precondition(step(21, -1) == nil && step(20, 0) == .low)
+    precondition(step(20, 1) == nil && step(19, 2) == nil && step(18, 3) == nil)
+    precondition(step(3, 3.5) == nil && step(2, 4) == .critical && step(1, 5) == nil)
     precondition(step(1, 6, plugged: true) == .pluggedIn)
     precondition(step(2, 7, plugged: true, charging: true) == .charging)
     precondition(step(79, 8, plugged: true, charging: true, limit: 80) == nil)
@@ -199,7 +203,22 @@ private func checkPowerEvents() {
     precondition(step(92, 5, plugged: true, charging: true) == .charging)
     precondition(step(100, 20, plugged: true, charged: true) == .full)
     precondition(step(100, 40, plugged: true, charged: true) == nil)
-    print("Passed internal battery, charge limits, AC transitions, sleep jumps, 19% and 2% alerts.")
+    alerts = PowerAlerts()
+    precondition(step(22, 0) == nil && step(18, 90) == .low)
+    precondition(step(21, 91) == nil && step(20, 92) == nil)
+    precondition(step(21, 93, plugged: true) == .pluggedIn && step(20, 94) == .low)
+    precondition(step(1, 95) == .critical && step(2, 96) == nil)
+    precondition(step(3, 97, plugged: true) == .pluggedIn && step(2, 98) == .critical)
+    alerts = PowerAlerts()
+    precondition(step(20, 0, plugged: true) == nil && step(2, 1, plugged: true) == nil)
+    precondition(step(2, 2) == .critical && step(0, 3) == nil)
+    alerts = PowerAlerts()
+    var events = [(Int, PowerAlerts.Event)]()
+    for level in (0...100).reversed() {
+        if let event = step(level, Double(100 - level)) { events.append((level, event)) }
+    }
+    precondition(events.count == 2 && events[0] == (20, .low) && events[1] == (2, .critical))
+    print("PASS 100 to 0, exactly one warning each at 20% and 2%, charge cycles, skipped levels, limits and AC")
 }
 
 private func checkTwoFingerSwipe() {
@@ -333,21 +352,21 @@ private func checkDownloadEvents() throws {
     let old = directory.appendingPathComponent("stale.part")
     try Data([1]).write(to: old)
     let baseline = try tracker.scan(directory, now: date)
-    precondition(baseline.isEmpty)
+    precondition(baseline == DownloadSnapshot())
     try fm.removeItem(at: old)
     let partial = directory.appendingPathComponent("sample.zip.crdownload")
     try Data(count: 2048).write(to: partial)
     let changes = try tracker.scan(directory, now: date)
-    guard case .showing(let initial) = changes.first else { preconditionFailure("No download activity") }
+    guard let initial = changes.card else { preconditionFailure("No download activity") }
     precondition(initial.title == "sample.zip" && initial.progress == nil)
     try Data(count: 4096).write(to: partial)
     let growth = try tracker.scan(directory, now: date, namesChanged: false)
-    guard case .refreshing(let updated) = growth.first else { preconditionFailure("No byte update") }
+    guard let updated = growth.card else { preconditionFailure("No byte update") }
     precondition(updated.reading != initial.reading)
     let final = partial.deletingPathExtension()
     try fm.moveItem(at: partial, to: final)
     let done = try tracker.scan(directory, now: date)
-    guard case .showing(let completed) = done.first else { preconditionFailure("No completion") }
+    guard let completed = done.completion, done.card == nil else { preconditionFailure("No completion") }
     precondition(completed.kind == .downloaded && completed.action == .reveal(final))
     precondition(initial.presentationID == updated.presentationID && updated.presentationID == completed.presentationID)
 
@@ -355,16 +374,270 @@ private func checkDownloadEvents() throws {
     _ = try tracker.scan(directory, now: date)
     try fm.removeItem(at: old)
     let cancelled = try tracker.scan(directory, now: date)
-    precondition(cancelled == [.cancelled("stale.part")])
+    precondition(cancelled == DownloadSnapshot())
     let safari = directory.appendingPathComponent("Photo.png.download", isDirectory: true)
     try fm.createDirectory(at: safari, withIntermediateDirectories: true)
     let info = ["DownloadEntryProgressBytesSoFar": 240, "DownloadEntryProgressTotalToLoad": 600]
     try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
         .write(to: safari.appendingPathComponent("Info.plist"))
     let package = try tracker.scan(directory, now: date)
-    guard case .showing(let file) = package.first else { preconditionFailure("No Safari progress") }
+    guard let file = package.card else { preconditionFailure("No Safari progress") }
     precondition(file.title == "Photo.png" && file.reading == "40%" && file.progress == 0.4)
-    print("Passed temporary download start, progress, rename, cancellation, abandoned file and Safari package checks.")
+    let payload = safari.appendingPathComponent("Photo.png")
+    try Data(count: 360).write(to: payload)
+    let recent = try tracker.scan(directory, now: date.addingTimeInterval(62), namesChanged: false)
+    precondition(recent.card?.progress == 0.6 && recent.card?.reading == "60%")
+    try Data(count: 1024).write(to: partial)
+    let simultaneous = try tracker.scan(directory, now: date.addingTimeInterval(63))
+    precondition(simultaneous.active.count == 2 && simultaneous.card?.progress == nil)
+    precondition(simultaneous.card?.title == "2 downloads")
+    let destination = directory.appendingPathComponent("Photo.png")
+    try fm.moveItem(at: payload, to: destination)
+    try fm.removeItem(at: safari)
+    let oneLeft = try tracker.scan(directory, now: date.addingTimeInterval(64), namesChanged: false)
+    precondition(oneLeft.completion?.action == .reveal(destination) && oneLeft.active.count == 1)
+    precondition(oneLeft.card?.title == "sample.zip" && oneLeft.card?.progress == nil)
+    try fm.removeItem(at: partial)
+    let abandoned = try tracker.scan(directory, now: date.addingTimeInterval(65))
+    precondition(abandoned == DownloadSnapshot(), "A prior destination is not a new completion")
+    let placeholder = directory.appendingPathComponent("notes.pdf")
+    let firefox = placeholder.appendingPathExtension("part")
+    try Data().write(to: placeholder)
+    try Data(count: 16).write(to: firefox)
+    _ = try tracker.scan(directory, now: date)
+    try Data(count: 128).write(to: placeholder)
+    try fm.removeItem(at: firefox)
+    let copied = try tracker.scan(directory, now: date)
+    precondition(copied.completion?.action == .reveal(placeholder) && copied.card == nil)
+    let unconfirmed = directory.appendingPathComponent("Unconfirmed 1.crdownload")
+    try Data(count: 22).write(to: unconfirmed)
+    _ = try tracker.scan(directory, now: date)
+    let renamed = directory.appendingPathComponent("renamed.dat")
+    try fm.moveItem(at: unconfirmed, to: renamed)
+    let realName = try tracker.scan(directory, now: date)
+    precondition(realName.completion?.action == .reveal(renamed) && realName.card == nil)
+    for bytes in [0, 20] {
+        let final = directory.appendingPathComponent("cancelled-\(bytes).bin")
+        let part = final.appendingPathExtension("part")
+        try Data(count: 1024).write(to: part)
+        _ = try tracker.scan(directory, now: date)
+        try Data(count: bytes).write(to: final)
+        try fm.removeItem(at: part)
+        let cancelled = try tracker.scan(directory, now: date)
+        precondition(cancelled == DownloadSnapshot(), "A placeholder is not a completed transfer")
+    }
+    let expected = directory.appendingPathComponent("file.txt")
+    let actual = directory.appendingPathComponent("file (1).txt")
+    let part = expected.appendingPathExtension("part")
+    try Data(count: 16).write(to: part)
+    _ = try tracker.scan(directory, now: date)
+    try Data(count: 32).write(to: expected)
+    try fm.moveItem(at: part, to: actual)
+    let conflict = try tracker.scan(directory, now: date)
+    precondition(conflict.completion?.action == .reveal(actual))
+    let reused = directory.appendingPathComponent("retry.bin.part")
+    try Data(count: 16).write(to: reused)
+    _ = try tracker.scan(directory, now: date)
+    try Data(count: 32).write(to: reused.deletingPathExtension())
+    try Data(count: 10).write(to: reused, options: .atomic)
+    let replacement = try tracker.scan(directory, now: date)
+    precondition(replacement.active.count == 1 && replacement.completion == nil)
+    try fm.removeItem(at: reused)
+    let canceledRetry = try tracker.scan(directory, now: date)
+    precondition(canceledRetry == DownloadSnapshot(), "Reusing a partial must reset the destination baseline")
+    print("PASS canceled transfers ignore empty and short placeholders, exact renames win filename collisions")
+    print("PASS download baseline, Safari progress, mixed downloads, missed rename, cancellation, placeholder and changed filename")
+}
+
+private func checkBrowserProgress() throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+    let partial = folder.appendingPathComponent("Example.zip.crdownload")
+    let reading = Progress(totalUnitCount: 1000)
+    reading.kind = .file
+    reading.completedUnitCount = 290
+    reading.fileURL = partial
+    reading.fileOperationKind = .copying
+    precondition(PublishedDownload(reading, in: folder) == nil)
+    reading.fileOperationKind = .downloading
+    precondition(PublishedDownload(reading, in: folder.deletingLastPathComponent()) == nil)
+    let status = PublishedDownload(reading, in: folder)!
+    var tracker = DownloadTracker()
+    let start = Date()
+    try Data(count: 1000).write(to: partial)
+    let existing = try tracker.scan(folder, now: start, published: [status.name: status])
+    precondition(existing.card?.reading == "29%", "Active browser metadata must win over preallocated bytes")
+    reading.completedUnitCount = 720
+    let later = PublishedDownload(reading, in: folder)!
+    let update = try tracker.scan(folder, now: start.addingTimeInterval(2), namesChanged: false,
+                                  published: [later.name: later])
+    precondition(update.card?.progress == 0.72)
+    let finalizing = try tracker.scan(folder, now: start.addingTimeInterval(3), namesChanged: false)
+    precondition(finalizing.active.count == 1 && finalizing.completion == nil)
+    precondition(finalizing.card?.progress == 0.72, "Preallocation must not imply 99% when the publisher goes away")
+    let stalled = try tracker.scan(folder, now: start.addingTimeInterval(48), namesChanged: false)
+    precondition(stalled.quiet && stalled.card != nil)
+    let file = partial.deletingPathExtension()
+    try fm.moveItem(at: partial, to: file)
+    let ended = try tracker.scan(folder, now: start.addingTimeInterval(49))
+    precondition(ended.completion?.action == .reveal(file) && !ended.quiet)
+    reading.cancel()
+    precondition(PublishedDownload(reading, in: folder) == nil)
+    try Data(count: 60).write(to: partial)
+    let new = try tracker.scan(folder, now: start.addingTimeInterval(50))
+    precondition(new.card?.progress == nil, "Reusing a filename must not reuse a previous total")
+    print("PASS browser progress, correct folder, preallocation, stalled motion, rename and filename reuse")
+}
+
+@MainActor private func checkLiveDownloadFolder() throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+    var events: [DownloadSnapshot] = []
+    let observer = DownloadFolderObserver(folder: folder) { if let value = $0 { events.append(value) } }
+    observer.start()
+    defer { observer.setPaused(true) }
+    func wait(_ label: String, until ready: () -> Bool) {
+        let deadline = Date().addingTimeInterval(4)
+        repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) } while !ready() && Date() < deadline
+        precondition(ready(), "Missing download event: \(label)")
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+    let file = folder.appendingPathComponent("Test.dmg.crdownload")
+    try Data(count: 512).write(to: file)
+    wait("start") { events.last?.active.first?.bytes == 512 }
+    try Data(count: 2048).write(to: file)
+    wait("growth") { events.last?.active.first?.bytes == 2048 }
+    observer.setPaused(true)
+    try fm.moveItem(at: file, to: file.deletingPathExtension())
+    observer.setPaused(false)
+    wait("finish on wake") { events.last?.completion?.kind == .downloaded }
+    precondition(events.last?.card == nil && events.compactMap(\.completion).count == 1)
+    try Data(count: 128).write(to: file)
+    wait("second start") { events.last?.active.first?.bytes == 128 }
+    try fm.removeItem(at: file)
+    wait("cancel") { events.last == DownloadSnapshot() }
+    precondition(events.compactMap(\.completion).count == 1)
+    print("PASS actual directory watcher start, growing bytes, sleep/wake, rename, restart and cancellation")
+}
+
+@MainActor private func checkPersistentDownloads() {
+    let domain = "Notcha.Downloads." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: domain)!
+    defer { prefs.removePersistentDomain(forName: domain) }
+    prefs.set(false, forKey: "activities.updates")
+    prefs.set(false, forKey: "activities.airPods")
+    let controller = IslandActivities(prefs: prefs)
+    let origin = Date()
+    func at(_ d: Double) -> Date { origin.addingTimeInterval(d) }
+    func sample(_ name: String, _ bytes: Int64, _ total: Int64?) -> DownloadSample {
+        DownloadSample(path: URL(fileURLWithPath: "/example/\(name).part"), bytes: bytes, total: total, inode: 1)
+    }
+    let g = Geo(notchH: 32, notchW: 190)
+    func rail(_ expanded: Bool = false, visible: Bool = true) -> DownloadRailLayout? {
+        let card = controller.current ?? (expanded ? controller.transfer : nil)
+        return DownloadRailLayout(transfer: controller.transfer, card: card, visible: visible, expanded: expanded,
+                                  width: expanded ? g.ow : card.map { ActivityLayout($0, in: g).width } ?? g.cw, geometry: g)
+    }
+    controller.downloadsChanged(.init(active: [sample("Example", 40, 200)]), now: origin)
+    precondition(controller.current?.label == "Downloading" && rail()?.fraction == 0.2 && rail()?.compact == false)
+    for tick in [4.0, 8.0, 45.0, 60.0, 120.0, 3599.0] {
+        controller.tick(power: nil, now: at(tick))
+        precondition(controller.current == nil && rail()?.compact == true)
+        precondition(rail()?.fraction == 0.2 && rail()?.width == 125 && rail()?.offset == 6)
+        precondition(rail(true)?.compact == false && rail(true)?.offset == -7)
+        precondition(rail(visible: false) == nil)
+    }
+    controller.downloadsChanged(.init(active: [sample("Example", 110, 200)]), now: at(3600))
+    precondition(controller.current == nil && rail()?.fraction == 0.55, "Growth must not replay the large card")
+    controller.downloadsChanged(.init(active: [sample("Example", 110, 200), sample("B", 40, 100)]), now: at(3601))
+    precondition(rail()?.fraction == 0.5 && controller.transfer?.title == "2 downloads")
+    controller.tick(power: .init(percent: 20, connected: false, charging: false), now: at(3602))
+    precondition(controller.current?.kind == .power(.low) && rail()?.compact == true)
+    let complete = IslandActivity(kind: .downloaded, id: "finished", title: "B", reading: "Done", progress: 1)
+    controller.downloadsChanged(.init(active: [sample("Example", 200, 200)], completion: complete), now: at(3603))
+    precondition(rail()?.fraction == 0.99 && rail()?.complete == false)
+    controller.tick(power: nil, now: at(3610))
+    precondition(controller.current == complete && rail()?.compact == true && rail()?.complete == false)
+    controller.tick(power: nil, now: at(3616))
+    precondition(controller.current == nil && rail()?.compact == true)
+    controller.sessionChanged(Notification(name: NSWorkspace.willSleepNotification))
+    precondition(controller.inactive && controller.current == nil)
+    controller.sessionChanged(Notification(name: NSWorkspace.didWakeNotification))
+    precondition(!controller.inactive && controller.transfer?.progress == 0.99)
+    controller.downloadsChanged(.init(completion: complete), now: at(3617))
+    precondition(controller.transfer == nil && rail()?.complete == true && rail()?.fraction == 1)
+    controller.tick(power: nil, now: at(3623))
+    precondition(rail() == nil && controller.current == nil)
+    controller.downloadsChanged(.init(active: [sample("Partial", 120, nil)]), now: at(3624))
+    controller.tick(power: nil, now: at(3630))
+    precondition(rail() != nil && rail()?.fraction == nil && rail()?.compact == true)
+    controller.downloadsChanged(nil, now: at(3631))
+    precondition(controller.current?.id == "folder-missing" && rail() == nil)
+    controller.downloadsChanged(.init(), now: at(3632))
+    precondition(rail() == nil && controller.current == nil)
+    print("PASS one-hour persistent bar, hover details, concurrent files, low power, hidden mode, wake, completion and lost folder")
+}
+
+@MainActor private func checkBatteryPresentation() {
+    let domain = "Notcha.Battery." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: domain)!
+    defer { prefs.removePersistentDomain(forName: domain) }
+    prefs.set(false, forKey: "activities.updates")
+    prefs.set(false, forKey: "activities.airPods")
+    let controller = IslandActivities(prefs: prefs)
+    let date = Date()
+    func send(_ level: Int, _ instant: Double, ac: Bool = false) {
+        controller.tick(power: .init(percent: level, connected: ac, charging: false), now: date.addingTimeInterval(instant))
+    }
+    send(21, 0)
+    send(20, 1)
+    precondition(controller.current?.kind == .power(.low) && controller.current?.reading == "20%")
+    send(19, 8)
+    send(18, 15)
+    precondition(controller.current == nil)
+    controller.setActivityVisibility(false, now: date.addingTimeInterval(16))
+    send(2, 20)
+    controller.sessionChanged(Notification(name: NSWorkspace.willSleepNotification))
+    controller.sessionChanged(Notification(name: NSWorkspace.didWakeNotification))
+    send(2, 120)
+    controller.setActivityVisibility(true, now: date.addingTimeInterval(121))
+    precondition(controller.current?.kind == .power(.critical) && controller.current?.reading == "2%")
+    send(2, 130)
+    precondition(controller.current?.kind == .power(.critical))
+    send(1, 132)
+    precondition(controller.current == nil)
+    send(40, 150, ac: true)
+    controller.setActivityVisibility(false, now: date.addingTimeInterval(159))
+    send(20, 160)
+    send(18, 161)
+    send(18, 162, ac: true)
+    precondition(controller.current?.kind == .power(.pluggedIn))
+    controller.setActivityVisibility(true, now: date.addingTimeInterval(170))
+    precondition(controller.current == nil)
+    send(35, 180, ac: true)
+    controller.setActivityVisibility(false, now: date.addingTimeInterval(181))
+    send(20, 182)
+    send(22, 183)
+    controller.setActivityVisibility(true, now: date.addingTimeInterval(184))
+    precondition(controller.current == nil)
+    print("PASS 20% card, no repeat at 18%, hidden critical warning across sleep, recovery clears stale alerts")
+}
+
+@MainActor private func checkMeterMotion() {
+    let meter = MeterBars.Meter(frame: NSRect(x: 0, y: 0, width: 12.5, height: 16))
+    meter.update(.init(tint: .blue, compact: true, contrast: false, animating: true))
+    precondition(meter.bars.count == 4 && meter.bars.allSatisfy { $0.animation(forKey: "meter") != nil })
+    let colors = meter.bars[0].colors as! [CGColor]
+    precondition(colors.count == 2 && colors[0] != NSColor.white.cgColor)
+    meter.update(.init(tint: .red, compact: true, contrast: true, animating: false))
+    precondition(meter.bars.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
+    let updated = meter.bars[0].colors as! [CGColor]
+    precondition(updated != colors)
+    print("PASS album color, four compositor animations, paused and Reduce Motion behavior")
 }
 
 private final class ReleaseFixture: URLProtocol {
@@ -385,7 +658,6 @@ private final class ReleaseFixture: URLProtocol {
 
 @MainActor private func checkReleaseVersions() {
     precondition(IslandRelease.endpoint.absoluteString == "https://api.github.com/repos/William168899/Notcha/releases/latest")
-    precondition(IslandRelease.page.absoluteString == "https://github.com/William168899/Notcha/releases/latest")
     precondition(IslandRelease.newer("v1.10.0", than: "1.9.99"))
     precondition(!IslandRelease.newer("v1.1.10", than: "1.2.0"))
     precondition(!IslandRelease.newer("v1.2.0", than: "1.2.0"))
@@ -398,14 +670,14 @@ private final class ReleaseFixture: URLProtocol {
     var passed = false
     let operation = Task {
         defer { transport.invalidateAndCancel() }
-        let newer = try await IslandRelease.check(installed: "1.9.99", session: transport)
-        let same = try await IslandRelease.check(installed: "1.10.0", session: transport)
-        passed = newer == "v1.10.0" && same == nil
+        let newer = try await IslandRelease.latest(installed: "1.9.99", session: transport)
+        let same = try await IslandRelease.latest(installed: "1.10.0", session: transport)
+        passed = newer?.tag_name == "v1.10.0" && same == nil
     }
     let timeout = Date().addingTimeInterval(4)
     while !passed && Date() < timeout { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
     operation.cancel()
-    precondition(passed && IslandRelease.page.host == "github.com")
+    precondition(passed)
     print("Passed numerical GitHub version checks and an anonymous update query using an offline response.")
 }
 
@@ -447,7 +719,10 @@ private final class ReleaseFixture: URLProtocol {
             precondition(layout.width <= geo.ow && layout.width - geo.notchW >= 184)
             precondition(layout.twoRows == (sample == event || sample == file))
             let view = LiveActivityView(card: sample, geometry: geo, expanded: false, perform: {})
-                .background(ActivityBackdrop(layout: layout, geometry: geo))
+                .background {
+                    AlbumGlass(shape: .init(bottomLeadingRadius: layout.radius, bottomTrailingRadius: layout.radius),
+                               palette: .graphite, showWave: false, motionTime: 0, levels: BeatLevels())
+                }
             let image = ImageRenderer(content: view).cgImage
             precondition(image?.width == Int(layout.width) && image?.height == Int(layout.height))
             let size = CGSize(width: layout.width, height: layout.height)

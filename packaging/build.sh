@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 declared=$(plutil -extract CFBundleShortVersionString raw -o - packaging/Player.plist)
 VERSION="${1:-$declared}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.0.5" >&2; exit 1; }
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.1.0" >&2; exit 1; }
 if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize && "${2:-}" != --personal ]]; then
     echo "Usage: bash packaging/build.sh [version] [--personal | --notarize]" >&2
     exit 2
@@ -45,6 +45,10 @@ if [[ "$mode" == --personal ]]; then
     destination="Release/personal/$VERSION"
     mkdir -p "$destination"
 fi
+if [[ -e "$destination/Notcha-Setup.zip.sig" ]]; then
+    echo "This release is already signed. Use a new version." >&2
+    exit 1
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/NotchIsland.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 app="$work/Notcha Setup.app"
@@ -64,7 +68,7 @@ source packaging/sources.sh
 for arch in arm64 x86_64; do
     swiftc -O "${strict_flags[@]}" -target "$arch-apple-macosx15.0" "${host_sources[@]}" \
         -o "$work/NotchIsland-$arch"
-    swiftc -O "${strict_flags[@]}" -parse-as-library -target "$arch-apple-macosx15.0" packaging/Setup.swift -o "$work/Setup-$arch"
+    swiftc -O "${strict_flags[@]}" -parse-as-library -target "$arch-apple-macosx15.0" "${setup_sources[@]}" -o "$work/Setup-$arch"
 done
 swift packaging/Icon.swift "$work/Notcha.iconset"
 iconutil -c icns "$work/Notcha.iconset" -o "$contents/Resources/Notcha.icns"
@@ -106,6 +110,7 @@ mkdir "$work/final"
 ditto -c -k --keepParent "$app" "$work/final/$archive"
 (cd "$work/final" && shasum -a 256 "$archive" > "$archive.sha256")
 if [[ "$mode" == --notarize ]]; then
+    bash packaging/sign-update.sh --sign "$work/final"
     bash packaging/test.sh "$work/final" --notarized
     mkdir -p Release/notarized
     mv "$work/final" "$destination"

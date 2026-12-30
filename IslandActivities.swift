@@ -40,6 +40,8 @@ struct PowerAlerts {
     enum Event: Equatable {
         case pluggedIn, charging, full, limit, stopped, low, critical
     }
+    static let lowLevel = 20
+    static let criticalLevel = 2
     private(set) var previous: IslandPower?
     private var stoppedAt: Date?
     private var announcedFull = false
@@ -51,17 +53,17 @@ struct PowerAlerts {
         defer { previous = power }
         let level = power.percent
         // Re-arm only after a recovery, not on a one-point fluctuation.
-        if level >= 22 { announcedLow = false }
-        if level >= 5 { announcedCritical = false }
+        if level >= Self.lowLevel + 2 || (power.connected && level > Self.lowLevel) { announcedLow = false }
+        if level >= Self.criticalLevel + 3 || (power.connected && level > Self.criticalLevel) { announcedCritical = false }
         guard power.connected else {
             stoppedAt = nil
             announcedFull = false
-            if level <= 2 && !announcedCritical {
+            if level <= Self.criticalLevel && !announcedCritical {
                 announcedLow = true
                 announcedCritical = true
                 return .critical
             }
-            if level < 20 && !announcedLow {
+            if level <= Self.lowLevel && !announcedLow {
                 announcedLow = true
                 return .low
             }
@@ -158,6 +160,7 @@ struct IslandActivity: Identifiable, Equatable {
     // A charge target can be complete while the battery itself is only 80% full.
     var battery: IslandPower? = nil
     var headphones: HeadphoneSnapshot? = nil
+    var quietTransfer = false
 
     var channel: Channel {
         switch kind {
@@ -169,6 +172,8 @@ struct IslandActivity: Identifiable, Equatable {
         case .update: return .update
         }
     }
+
+    var isBatteryWarning: Bool { kind == .power(.low) || kind == .power(.critical) }
 
     var priority: Int {
         switch kind {
@@ -188,11 +193,12 @@ struct IslandActivity: Identifiable, Equatable {
     var duration: TimeInterval {
         switch kind {
         case .power(.critical): return 10
-        case .power(.low), .timerDone, .calendar, .downloaded: return 6
+        case .power(.low), .timerDone, .calendar: return 6
+        case .downloaded: return 4.5
         case .update: return 9
         case .power: return 3.6
-        case .airPods: return 6.5
-        case .download: return 7
+        case .airPods: return HeadphoneSession.announcementDuration
+        case .download: return 3
         case .timer: return 3
         }
     }
@@ -249,8 +255,12 @@ struct ActivityBoard {
             }
             return
         }
-        let maxDelay: TimeInterval = (card.kind == .timer || card.kind == .download) ? life : 60
-        entries.append(Entry(card: card, duration: life, expires: nil, discardAfter: now.addingTimeInterval(maxDelay)))
+        let brief = card.kind == .timer || card.kind == .download || card.channel == .power
+        let maxDelay: TimeInterval = brief ? life : 60
+        // A low charge can be reached while a full-screen movie is hiding
+        // the island. Keep the warning eligible until visible or reconnected.
+        let expiry = card.isBatteryWarning ? Date.distantFuture : now.addingTimeInterval(maxDelay)
+        entries.append(Entry(card: card, duration: life, expires: nil, discardAfter: expiry))
     }
 
     private func index(of card: IslandActivity) -> Int? {
@@ -280,8 +290,17 @@ struct ActivityBoard {
         entries.removeAll { $0.card.channel == .download && $0.card.id == id }
     }
 
+    mutating func suspend() {
+        entries.removeAll { !$0.card.isBatteryWarning || $0.expires != nil }
+    }
+
     mutating func refreshPower(_ reading: IslandPower, limit: Int?) {
         guard case .power(let event) = entries.first(where: { $0.card.channel == .power })?.card.kind else { return }
+        if (event == .low && reading.percent > PowerAlerts.lowLevel) ||
+            (event == .critical && reading.percent > PowerAlerts.criticalLevel) {
+            clear(.power)
+            return
+        }
         let state: PowerAlerts.Event = event == .charging && !reading.charging ? .pluggedIn : event
         refresh(.power(state, reading, limit: limit))
     }
@@ -296,10 +315,10 @@ struct ActivityBoard {
         entries.contains { $0.card.kind == .timerDone && $0.active(now) }
     }
 
-    mutating func visible(at date: Date) -> IslandActivity? {
+    mutating func visible(at date: Date, canDisplay: Bool = true) -> IslandActivity? {
         entries.removeAll { !$0.active(date) }
         guard let best = entries.indices.max(by: { entries[$0].card.priority < entries[$1].card.priority }) else { return nil }
-        if entries[best].expires == nil {
+        if canDisplay && entries[best].expires == nil {
             let duration = entries[best].duration
             entries[best].expires = date.addingTimeInterval(duration)
         }
@@ -354,6 +373,10 @@ extension IslandCalendar: ActivityCalendar {}
 @MainActor
 final class IslandActivities: NSObject, ObservableObject {
     @Published private(set) var current: IslandActivity?
+    // The announcement expires, but this state lives until the watch folder
+    // reports completion, cancellation or loss of access.
+    @Published private(set) var transfer: IslandActivity?
+    private var canDisplay = true
     @Published private(set) var sweepStart: Date?
     @Published private(set) var swipeFeedback: TrackSwipe.Direction?
     private var swipeReset: DispatchWorkItem?
@@ -380,6 +403,16 @@ final class IslandActivities: NSObject, ObservableObject {
     private let headphones: HeadphoneMonitor
     private let prefs: UserDefaults
     private var updateTask: Task<Void, Never>?
+    private var manualCheck = false
+    private lazy var updateWindow = UpdateWindow(installed: installed, cancelCheck: { [weak self] in
+        guard let self, self.manualCheck else { return }
+        self.manualCheck = false
+        self.updateTask?.cancel()
+        self.updateTask = nil
+        self.updateLabels()
+    }) { [weak self] in
+        self?.checkRelease(manual: true)
+    }
     private var nextCheck: Date
     private let installed: String
     private var available: String?
@@ -481,7 +514,7 @@ final class IslandActivities: NSObject, ObservableObject {
             headphones.sleep()
             current = nil
             sweepStart = nil
-            board = ActivityBoard()
+            board.suspend()
             appointments = []
             calendarGeneration += 1
         } else {
@@ -547,8 +580,14 @@ final class IslandActivities: NSObject, ObservableObject {
         publish(now)
     }
 
+    func setActivityVisibility(_ visible: Bool, now: Date = Date()) {
+        guard canDisplay != visible else { return }
+        canDisplay = visible
+        publish(now)
+    }
+
     private func publish(_ now: Date = Date()) {
-        let next = inactive ? nil : board.visible(at: now)
+        let next = inactive ? nil : board.visible(at: now, canDisplay: canDisplay)
         if next != current { current = next }
     }
 
@@ -647,40 +686,46 @@ final class IslandActivities: NSObject, ObservableObject {
         }
     }
 
+    func downloadsChanged(_ snapshot: DownloadSnapshot?, now: Date = Date()) {
+        let wasActive = transfer != nil
+        let latest = snapshot?.card
+        if latest != transfer { transfer = latest }
+        if let latest {
+            if wasActive {
+                board.refresh(latest)
+            } else if !inactive {
+                board.put(latest, now: now)
+            }
+        } else {
+            board.cancelDownload(id: "transfers")
+        }
+        if let finish = snapshot?.completion, !inactive { board.put(finish, now: now) }
+        if downloadUnavailable != (snapshot == nil) {
+            downloadUnavailable = snapshot == nil
+            updateLabels()
+        }
+        if snapshot == nil {
+            board.put(IslandActivity(kind: .download, id: "folder-missing",
+                                     title: "Waiting for downloads folder", reading: "Retrying"), now: now)
+        } else {
+            board.cancelDownload(id: "folder-missing")
+        }
+        publish(now)
+    }
+
     private func observe(folder: URL?) {
         downloadUnavailable = false
         downloadGeneration += 1
         let generation = downloadGeneration
         downloads = nil
+        transfer = nil
         board.clear(.download)
         publish()
         prefs.set(folder, forKey: Option.folder.key)
         if let folder {
-            let observer = DownloadFolderObserver(folder: folder) { [weak self] changes in
+            let observer = DownloadFolderObserver(folder: folder) { [weak self] snapshot in
                 guard let self, generation == self.downloadGeneration else { return }
-                guard let changes else {
-                    self.downloadUnavailable = true
-                    self.updateLabels()
-                    let date = Date()
-                    self.board.put(IslandActivity(kind: .download, id: "folder-missing",
-                                                  title: "Waiting for downloads folder", reading: "Retrying"), now: date)
-                    self.publish(date)
-                    return
-                }
-                if self.downloadUnavailable {
-                    self.downloadUnavailable = false
-                    self.board.cancelDownload(id: "folder-missing")
-                    self.updateLabels()
-                }
-                let date = Date()
-                for change in changes {
-                    switch change {
-                    case .showing(let card): self.board.put(card, now: date)
-                    case .refreshing(let card): self.board.refresh(card)
-                    case .cancelled(let id): self.board.cancelDownload(id: id)
-                    }
-                }
-                self.publish(date)
+                self.downloadsChanged(snapshot)
             }
             downloads = observer
             observer.start()
@@ -707,28 +752,36 @@ final class IslandActivities: NSObject, ObservableObject {
         if panel.runModal() == .OK, let url = panel.url { observe(folder: url) }
     }
 
-    // MARK: GitHub notifications, never an unattended app replacement.
-
+    // Background checks only refresh the notice. A menu or island click
+    // opens the same in-app window and revalidates any cached version.
     @objc private func checkNow() { checkRelease(manual: true) }
-    @objc func openRelease() { NSWorkspace.shared.open(IslandRelease.page) }
+    @objc func showUpdate() { checkRelease(manual: true) }
 
     private func checkRelease(manual: Bool) {
-        guard updateTask == nil, IslandVersion(installed) != nil else { return }
+        if manual {
+            guard updateWindow.begin() else { return }
+            manualCheck = true
+        }
+        guard IslandVersion(installed) != nil else {
+            if manual { updateWindow.failed(UpdateFailure.owner); manualCheck = false }
+            return
+        }
+        guard updateTask == nil else { return }
         updateTask = Task { [weak self, installed] in
-            let session = URLSession(configuration: .ephemeral)
+            guard !Task.isCancelled else { return }
+            let session = UpdatePackage.session()
             defer { session.finishTasksAndInvalidate() }
             do {
-                let version = try await IslandRelease.check(installed: installed, session: session)
+                let release = try await IslandRelease.latest(installed: installed, session: session)
                 guard let self, !Task.isCancelled else { return }
-                self.receivedRelease(version, manual: manual, now: Date())
+                if self.manualCheck { self.updateWindow.receive(release) }
+                self.receivedRelease(release?.tag_name, manual: self.manualCheck, now: Date())
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.nextCheck = Date().addingTimeInterval(60 * 60)
-                if manual {
-                    self.board.put(IslandActivity(kind: .update, id: "offline",
-                                                  title: "Couldn’t check for updates", reading: "Retry later"), now: Date())
-                }
+                if self.manualCheck { self.updateWindow.failed(error) }
             }
+            self?.manualCheck = false
             self?.updateTask = nil
             self?.updateLabels()
             self?.publish()
@@ -742,12 +795,10 @@ final class IslandActivities: NSObject, ObservableObject {
         prefs.set(tag, forKey: Option.availableTag.key)
         prefs.set(now, forKey: Option.lastCheck.key)
         nextCheck = now.addingTimeInterval(24 * 60 * 60)
-        if let tag, changed || manual {
+        if manual || tag == nil { board.clear(.update) }
+        if let tag, changed && !manual {
             board.put(IslandActivity(kind: .update, id: "release-" + tag, title: "Notcha update",
                                      reading: tag, action: .release), now: now)
-        } else if tag == nil && manual {
-            board.put(IslandActivity(kind: .update, id: "current", title: "You’re up to date",
-                                     reading: installed), now: now, duration: 4)
         }
     }
 
@@ -785,7 +836,7 @@ final class IslandActivities: NSObject, ObservableObject {
         menu.addItem(withTitle: live.title, action: nil, keyEquivalent: "").submenu = live
         toggle(.swipes, title: "Swipe to Change Tracks", in: menu)
         menu.addItem(.separator())
-        updateItem = add("View Release on GitHub", menu, #selector(openRelease))
+        updateItem = add("Update Notcha…", menu, #selector(showUpdate))
         checkItem = add("Check for Updates…", menu, #selector(checkNow))
         toggle(.updates, title: "Automatically Check for Updates", in: menu)
         updateLabels()
@@ -800,7 +851,7 @@ final class IslandActivities: NSObject, ObservableObject {
         calendarItem?.title = events ? "Upcoming Events" : "Upcoming Events…"
         calendarItem?.isEnabled = !calendarPending
         updateItem?.isHidden = available == nil
-        if let available { updateItem?.title = "View \(available) on GitHub ↗" }
+        if let available { updateItem?.title = "Update to \(available)…" }
         checkItem?.title = updateTask == nil ? "Check for Updates…" : "Checking for Updates…"
     }
 
@@ -832,8 +883,10 @@ final class IslandActivities: NSObject, ObservableObject {
             if on {
                 checkRelease(manual: false)
             } else {
-                updateTask?.cancel()
-                updateTask = nil
+                if !manualCheck {
+                    updateTask?.cancel()
+                    updateTask = nil
+                }
                 board.clear(.update)
                 updateLabels()
             }

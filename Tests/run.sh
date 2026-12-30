@@ -14,6 +14,17 @@ if [[ "${1:-}" == --mirror-window ]]; then
     "$work/mirror-window"
     exit 0
 fi
+if [[ "${1:-}" == --update-launch ]]; then
+    swiftc "${strict_flags[@]}" -parse-as-library UpdateHandoff.swift Tests/UpdateLaunchChecks.swift -o "$work/launch-check"
+    "$work/launch-check"
+    exit 0
+fi
+if [[ "${1:-}" == --activity-window ]]; then
+    swiftc -D ISLAND_CHECKS "${host_sources[@]}" Tests/ActivityWindow.swift -o "$work/activity-window"
+    "$work/activity-window"
+    "$work/activity-window" --dark --wide
+    exit 0
+fi
 if [[ "${1:-}" == --fullscreen-window ]]; then
     swiftc -D ISLAND_CHECKS "${host_sources[@]}" Tests/FullScreenWindow.swift -o "$work/fullscreen-window"
     "$work/fullscreen-window"
@@ -55,11 +66,13 @@ if [[ "${1:-}" == --study-window || "${1:-}" == --study-view ]]; then
     exit 0
 fi
 swiftc -D ISLAND_CHECKS "${host_sources[@]}" \
-    Tests/Checks.swift Tests/ActivityChecks.swift Tests/CompanionChecks.swift Tests/GuideChecks.swift Tests/StartupChecks.swift Tests/FullScreenChecks.swift -o "$work/checks"
+    Tests/Checks.swift Tests/PlayerChecks.swift Tests/ActivityChecks.swift Tests/CompanionChecks.swift Tests/GuideChecks.swift Tests/StartupChecks.swift Tests/FullScreenChecks.swift -o "$work/checks"
 "$work/checks" "$@"
 if [[ $# -eq 0 ]]; then
-    swiftc "${strict_flags[@]}" -parse-as-library -D SETUP_CHECKS packaging/Setup.swift Tests/SetupChecks.swift -o "$work/setup-checks"
+    swiftc "${strict_flags[@]}" -parse-as-library -D SETUP_CHECKS "${setup_sources[@]}" Tests/SetupChecks.swift -o "$work/setup-checks"
     "$work/setup-checks"
+    swiftc "${strict_flags[@]}" -parse-as-library UpdateTrust.swift UpdateHandoff.swift UpdatePackage.swift Tests/UpdateChecks.swift -o "$work/update-checks"
+    "$work/update-checks"
     swiftc -swift-version 5 -warnings-as-errors Suite/SnapPaste/{Capture,Watcher}.swift \
         Tests/SnapPaste/main.swift -o "$work/snap-checks"
     "$work/snap-checks"

@@ -14,8 +14,10 @@ struct ActivityLayout {
     let width: CGFloat
     let height: CGFloat
     let twoRows: Bool
+    let barInset: CGFloat
 
     init(_ card: IslandActivity, in g: Geo) {
+        barInset = card.showsDownloadProgress ? 9 : 0
         if card.channel == .airPods {
             width = Self.airPodsWidth(in: g)
             height = g.notchH + Self.airPodsBody
@@ -25,27 +27,28 @@ struct ActivityLayout {
         let wing: CGFloat
         switch card.channel {
         case .power: wing = 112
+        case .download: wing = 128
         case .timer: wing = card.kind == .timerDone ? 112 : 98
         default: wing = 112
         }
         twoRows = card.channel != .power && card.channel != .timer
         width = ceil(g.notchW / 2) * 2 + wing * 2
-        height = g.notchH + (twoRows ? 32 : 6)
+        height = g.notchH + (twoRows ? 32 : 6) + barInset
     }
 
     var radius: CGFloat { min(25, height / 2) }
 
     func actionRect(at top: CGPoint) -> CGRect {
         let size = Self.actionSize
-        let bottom = twoRows ? 10 : (height - size.height) / 2
+        let bottom = twoRows ? 10 + barInset : (height - size.height) / 2
         return CGRect(x: top.x + width / 2 - Self.inset - size.width,
                       y: top.y - height + bottom, width: size.width, height: size.height)
     }
 }
 
 enum ActivityMotion {
-    static let open = Animation.spring(response: 0.39, dampingFraction: 0.75)
-    static let close = Animation.spring(response: 0.32, dampingFraction: 0.87).delay(0.085)
+    static let open = Animation.spring(response: 0.405, dampingFraction: 0.86)
+    static let close = Animation.spring(response: 0.365, dampingFraction: 0.91).delay(0.06)
 
     // Keep the shell pinned to the screen edge. Only the contents come into focus.
     static var content: AnyTransition {
@@ -59,35 +62,110 @@ enum ActivityMotion {
         func body(content: Content) -> some View {
             content
                 .opacity(hidden ? 0 : 1)
-                .blur(radius: hidden ? 3 : 0)
-                .scaleEffect(hidden ? 0.93 : 1, anchor: .top)
+                .blur(radius: hidden ? 1.8 : 0)
+                .scaleEffect(hidden ? 0.965 : 1, anchor: .top)
                 .offset(y: hidden ? -3 : 0)
         }
     }
 }
 
-// Kept outside the changing card identity so that one activity can morph directly
-// into another. The separate frame starts at the cutout, inside the idle wings.
-struct ActivityBackdrop: View {
-    let layout: ActivityLayout?
-    let geometry: Geo
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+// Keep the rail mounted when the card retracts and the album and time return.
+struct DownloadRailLayout: Equatable {
+    let width: CGFloat
+    let offset: CGFloat
+    let fraction: Double?
+    let complete: Bool
+    let quiet: Bool
+    let compact: Bool
+    let description: String
+
+    init?(transfer: IslandActivity?, card: IslandActivity?, visible: Bool,
+          expanded: Bool, width: CGFloat, geometry: Geo) {
+        guard visible else { return nil }
+        let finished = card?.kind == .downloaded
+        guard let source = transfer ?? (finished ? card : nil) else { return nil }
+        complete = finished && transfer == nil
+        quiet = source.quietTransfer
+        compact = card?.kind != .download && !complete
+        fraction = complete ? 1 : source.progress
+        self.width = compact ? min(144, max(84, floor(geometry.notchW * 0.66))) : max(1, width - 48)
+        offset = compact ? 6 : expanded ? -7 : -9
+        description = complete ? "Download complete" : "Downloading, \(source.title), \(source.reading)"
+    }
+}
+
+struct DownloadRail: View {
+    let layout: DownloadRailLayout
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        Color.black
-            .frame(width: layout?.width ?? geometry.notchW, height: layout?.height ?? geometry.notchH)
-            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: layout?.radius ?? 12,
-                                               bottomTrailingRadius: layout?.radius ?? 12))
-            .animation(reduceMotion ? nil : .linear(duration: 0.04).delay(layout == nil ? 0.26 : 0)) {
-                $0.opacity(layout == nil ? 0 : 1)
+        let blue = Color(red: 0.035, green: 0.43, blue: 1)
+        let sky = Color(red: 0.26, green: 0.79, blue: 1)
+        let ink = layout.complete ? Color(red: 0.12, green: 0.78, blue: 0.50) : blue
+        let light = layout.complete ? Color(red: 0.40, green: 0.96, blue: 0.72) : sky
+        let height: CGFloat = contrast == .increased ? 4.5 : 3.5
+        return ZStack(alignment: .leading) {
+            Capsule().fill(Color(red: 0.11, green: 0.20, blue: 0.33))
+            if let fraction = layout.fraction {
+                Capsule()
+                    .fill(LinearGradient(colors: [ink, light], startPoint: .leading, endPoint: .trailing))
+                    .frame(width: max(height, layout.width * fraction))
+                    .animation(reduced ? nil : .easeInOut(duration: 0.34), value: fraction)
+            } else {
+                let segment = layout.width * 0.43
+                if reduced || layout.quiet {
+                    Capsule().fill(ink).frame(width: segment).offset(x: (layout.width - segment) / 2)
+                } else {
+                    Capsule()
+                        .fill(LinearGradient(colors: [ink, light, ink], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: segment)
+                        .phaseAnimator([false, true]) { content, right in
+                            content.offset(x: right ? layout.width - segment : 0)
+                        } animation: { _ in .easeInOut(duration: 1.18) }
+                }
             }
-            .allowsHitTesting(false)
+        }
+        .frame(width: layout.width, height: height, alignment: .leading)
+        .overlay(alignment: .leading) {
+            if layout.complete && !reduced { DownloadFinishLight(width: layout.width) }
+        }
+        .clipShape(Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.21), lineWidth: 0.5))
+        .padding(layout.compact ? 1 : 0)
+        .background(Capsule().fill(.black.opacity(layout.compact ? 0.89 : 0)))
+        .shadow(color: ink.opacity(layout.compact ? 0.22 : 0.32), radius: 2, y: 0.5)
+        .offset(y: layout.offset)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(layout.description)
+        .accessibilityHidden(!layout.compact)
+    }
+}
+
+// One pass, timed to finish just after the checkmark settles.
+private struct DownloadFinishLight: View {
+    let width: CGFloat
+    @LyricState private var arrived = false
+
+    var body: some View {
+        LinearGradient(colors: [.clear, .white.opacity(0.82), .clear],
+                       startPoint: .leading, endPoint: .trailing)
+            .frame(width: width * 0.32)
+            .offset(x: arrived ? width : -width * 0.32)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.65).delay(0.18)) { arrived = true }
+            }
     }
 }
 
 extension IslandActivity {
     // A completion changes the controls in place, without closing the island
     // between the last second or byte and the finished state.
+    var showsDownloadProgress: Bool {
+        kind == .downloaded || (kind == .download && id != "folder-missing")
+    }
+
     var presentationID: String {
         if case .timer(let timer) = action { return "timer-\(timer)" }
         if channel == .download { return "download-\(title)" }
@@ -95,7 +173,7 @@ extension IslandActivity {
     }
 }
 
-private extension IslandActivity {
+extension IslandActivity {
     var label: String {
         switch kind {
         case .power(.full): return "Fully Charged"
@@ -106,7 +184,8 @@ private extension IslandActivity {
         case .power: return battery?.charging == true ? "Charging" : "Connected"
         case .timer: return "Timer"
         case .timerDone: return "Time’s up"
-        case .download, .downloaded: return "Download"
+        case .download: return showsDownloadProgress ? "Downloading" : "Downloads"
+        case .downloaded: return "Downloaded"
         case .calendar: return "Up Next"
         case .update: return "Update"
         case .airPods: return "Connected"
@@ -119,7 +198,7 @@ private extension IslandActivity {
         case .downloaded: return "checkmark.circle.fill"
         case .timer: return "timer"
         case .timerDone: return "bell.fill"
-        case .download: return "arrow.down"
+        case .download: return showsDownloadProgress ? "arrow.down.to.line" : "folder"
         case .calendar: return "calendar"
         case .update: return "arrow.down.app.fill"
         case .airPods: return "airpods"
@@ -142,7 +221,7 @@ private extension IslandActivity {
     var actionLabel: String? {
         switch action {
         case .reveal: return "Show"
-        case .release: return "GitHub"
+        case .release: return "Update"
         case .calendar: return trailing
         case .timer: return kind == .timerDone ? "Dismiss" : "Timers"
         case nil: return nil
@@ -171,12 +250,12 @@ struct LiveActivityView: View {
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(card.title), \(card.reading)")
+        .accessibilityLabel("\(card.label), \(card.title), \(card.reading)")
         .onAppear { arrived = true }
     }
 
     private var icon: some View {
-        let ring = card.kind == .download || (card.kind == .timer && card.progress != nil)
+        let ring = card.kind == .timer && card.progress != nil
         return ZStack {
             if ring {
                 Circle().stroke(card.tint.opacity(0.25), lineWidth: 2)
@@ -204,6 +283,7 @@ struct LiveActivityView: View {
                     .font(.system(size: ring ? 10 : 16, weight: ring ? .bold : .semibold))
                     .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                     .symbolEffect(.bounce, value: pop)
+                    .symbolEffect(.bounce, value: !reduceMotion && card.kind == .downloaded)
                     .symbolEffect(.wiggle, options: .repeat(2), isActive: !reduceMotion && card.kind == .timerDone)
                     .foregroundStyle(card.tint)
             }
@@ -224,7 +304,8 @@ struct LiveActivityView: View {
 
     private var title: some View {
         Text(card.title)
-            .font(.system(size: expanded ? 13 : 14, weight: .medium))
+            .font(.system(size: expanded ? 12 : 13, weight: .medium))
+            .foregroundStyle(.white.opacity(card.showsDownloadProgress ? 0.78 : 0.95))
             .truncationMode(card.channel == .download ? .middle : .tail)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -253,7 +334,7 @@ struct LiveActivityView: View {
                     accessory
                 }
                 .frame(height: ActivityLayout.actionSize.height)
-                .padding(.bottom, 10)
+                .padding(.bottom, 10 + layout.barInset)
             }
         }
         .padding(.horizontal, ActivityLayout.inset)
@@ -317,31 +398,37 @@ struct LiveActivityView: View {
     private var strip: some View {
         HStack(spacing: 9) {
             if card.channel != .power { icon }
+            if card.showsDownloadProgress {
+                Text(card.label).font(.system(size: 12, weight: .semibold)).fixedSize()
+            }
             title
             reading.layoutPriority(1)
             if card.channel == .power { battery }
             accessory
         }
-        .padding(.horizontal, 19)
+        .padding(.horizontal, 22)
         .frame(height: geometry.activityStrip)
-        .background(.black.opacity(0.52))
+        .offset(y: card.showsDownloadProgress ? -5 : 0)
     }
 
     @ViewBuilder private var accessory: some View {
         if let label = card.actionLabel {
             Button(action: perform) {
                 HStack(spacing: 4) {
-                    Text(label)
-                    if card.action == .release {
-                        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold))
+                    if case .reveal = card.action {
+                        Image(systemName: "folder").font(.system(size: 10, weight: .semibold))
                     }
+                    Text(label)
                 }
                 .font(.system(size: 12, weight: .semibold))
                 .minimumScaleFactor(0.78)
                 .foregroundStyle(card.tint)
                 .padding(.horizontal, 10)
                 .frame(height: ActivityLayout.actionSize.height)
-                .background(Capsule().fill(card.tint.opacity(0.16)))
+                .background {
+                    Capsule().fill(card.tint.opacity(0.17))
+                    IslandInset(shape: Capsule())
+                }
                 .frame(width: ActivityLayout.actionSize.width, alignment: .trailing)
                 .contentShape(Rectangle())
             }

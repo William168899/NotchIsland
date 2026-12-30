@@ -1,32 +1,35 @@
-## [Download Notcha for Mac ↓](https://github.com/William168899/Notcha/releases/download/v@VERSION@/Notcha-Setup.zip)
+## [Download Notcha @VERSION@ for Mac ↓](https://github.com/William168899/Notcha/releases/download/v@VERSION@/Notcha-Setup.zip)
 
-**Notcha @VERSION@** · macOS 15 or later · Apple silicon and Intel
+**macOS 15 or later** · Apple silicon and Intel · [Illustrated guide](https://github.com/William168899/Notcha/blob/v@VERSION@/docs/Guide.md)
 
-<img src="https://raw.githubusercontent.com/William168899/Notcha/v@VERSION@/Notcha-Titanium.png" width="96" alt="Notcha Titanium icon">
-
-## What’s new in @VERSION@
-
-Setup now checks Downloads for leftover installers regardless of where you opened it. After Notcha starts successfully, Setup lists eligible duplicates in the shared Applications folder. Choose **Move to Trash** to keep just your personal installation, or **Keep Shared Copies** if another account needs them.
-
-Setup keeps the active installation at `~/Applications/Notcha.app`. It skips newer versions, other running copies and apps owned by another user. If you already have one working copy of 2.0.4, you can skip this installer-only update.
-
-@SIGNING@
+![Notcha showing the music player and a sample timed lyric](https://raw.githubusercontent.com/William168899/Notcha/v@VERSION@/docs/notcha.png)
 
 ## Install or update
 
-1. Open **Notcha-Setup.zip** and double-click **Notcha Setup**.
-2. Choose **Install**. If you’re updating, save temporary clipboard entries, shelf items and chat first. Restarting also stops timers. Leave **Open setup guide after updating** checked and choose **Update and Restart**.
-3. In **Built-in tools**, choose the features you want. **Finish Later** saves the page. **Done** on the last page completes setup. You can reopen it from the N in the menu bar → **Set Up Features…**.
-4. Move your pointer to the very top center of the display and pause. The island opens even with music closed.
+1. Open **Notcha-Setup.zip** and double-click **Notcha Setup**. The ZIP is the only file you need.
+2. Choose **Install** or **Update and Restart**. Save temporary clipboard items, shelf entries and chat first. Restarting also stops timers.
+3. Hover at the top center of your display to open Notcha. Use **N → Set Up Features…** to enable tools or review permissions.
 
-<img src="https://raw.githubusercontent.com/William168899/Notcha/v@VERSION@/docs/setup.png" width="420" alt="Set up Notcha with three optional tools">
+**Upgrading from the public 2.0.5 release or earlier?** Run Setup once for this release. Future signed updates are available through **N → Check for Updates…**. Automatic checks leave downloading and restarting up to you.
 
-## Check each tool
+@SIGNING@
 
-- **Clipboard History** — Click **Enable**, copy a word with **⌘C** and approve clipboard access if asked. Open **Clipboard → History**, choose the word and press **⌘V** in Notes.
-- **SnapPaste** — Click **Enable**. Press **⇧⌘5**, choose **Options → Save to** and select a folder. Press Escape, take a small screenshot with **⇧⌘4** and wait for it to save. Press **⌘V** in Notes. SnapPaste keeps the original and uses the normal Mac paste command.
-- **Margin Study** — Choose an answer provider under **Study answers**. For area selection, approve the requested screen recording permission. Press **⌃⌥R**, then drag around a practice question. Click the book to reread the answer.
+## What’s new in @VERSION@
 
-[Read the illustrated setup guide and troubleshooting steps](https://github.com/William168899/Notcha#install)
+- **Music gestures.** Swipe right for the next track or left for the previous one. Start over the timeline to scrub and lift your fingers to seek. Scroll vertically over playback controls to change volume.
+- **Lyrics.** Notcha checks artist credits and song lengths to find a closer match. Scroll for a clear view of the surrounding lines. Tap **T** to time words yourself.
+- **Downloads.** Watch progress below the notch, hover for details and click **Show** when a file is ready. Canceled downloads and preallocated files get more accurate status checks.
+- **Live Activities.** Home follows the album colors during playback. AirPods can show battery readings even with a custom name. Battery alerts have separate 20% and 2% warnings.
 
-If an installation is incomplete, **Back Up and Repair** saves a ZIP in `~/Library/Application Support/NotchIsland/Repairs`. An update checks that the island is visible and both built-in services answer. It restores the previous installation if startup fails.
+| Full-screen lyrics | Compact layout |
+| --- | --- |
+| <img src="https://raw.githubusercontent.com/William168899/Notcha/v@VERSION@/docs/fullscreen.png" width="412" alt="Full-screen lyrics with highlighted words"> | <img src="https://raw.githubusercontent.com/William168899/Notcha/v@VERSION@/docs/lyrics-compact.png" width="412" alt="Lyrics and playback controls in a smaller window"> |
+
+## Fixes
+
+- Clipboard History waits for delayed items and skips incomplete selections. Margin Study checks the whole selection for concealed or transient content.
+- SnapPaste checks that the file is still the same screenshot before copying it.
+- Finishing one timer no longer dismisses another. Canceled drags release the file shelf.
+- Setup restores the previous installation after an interrupted upgrade. Canceling an update leaves the window ready for another check.
+
+The release includes a SHA-256 checksum and a detached Notcha update signature. This signature is separate from Apple notarization. [Update verification](https://github.com/William168899/Notcha/blob/v@VERSION@/docs/Updates.md)

@@ -2,6 +2,7 @@
 // Build and register the local study reader: bash install.sh
 import SwiftUI
 import AppKit
+import Combine
 import CryptoKit
 import CoreAudio
 import AudioToolbox
@@ -62,10 +63,14 @@ struct AlbumPalette: Equatable {
     let wash: Color
     let edge: Color
     let accent: Color
+    // Compact bars sit directly on the menu bar, where the bright text
+    // accent and a white highlight used to wash out almost all album color.
+    var meter: Color = Color(white: 0.71)
 
     static let graphite = Self(wash: Color(red: 0.30, green: 0.35, blue: 0.43),
                                edge: Color(red: 0.29, green: 0.33, blue: 0.41),
-                               accent: Color(red: 0.87, green: 0.92, blue: 1))
+                               accent: Color(red: 0.87, green: 0.92, blue: 1),
+                               meter: Color(red: 0.45, green: 0.59, blue: 0.76))
     static let silver = Self(wash: Color(white: 0.37), edge: Color(white: 0.48), accent: .white)
 
     // Keep distinct artwork colors separate. Averaging opposite hues can give
@@ -99,7 +104,11 @@ struct AlbumPalette: Equatable {
         }.max(by: { $0.weight < $1.weight })
         let color = primary.color
         let accent = Color(hue: color.hueComponent, saturation: color.saturationComponent * 0.38, brightness: 1)
-        return Self(wash: primary.tint, edge: (secondary ?? primary).tint, accent: accent)
+        let lightness = 0.21 * color.redComponent + 0.72 * color.greenComponent + 0.07 * color.blueComponent
+        let meter = Color(hue: color.hueComponent,
+                          saturation: min(0.74, max(0.36, color.saturationComponent * 0.88)),
+                          brightness: 0.91 - 0.22 * lightness / max(0.01, color.brightnessComponent))
+        return Self(wash: primary.tint, edge: (secondary ?? primary).tint, accent: accent, meter: meter)
     }
 
     private struct Swatch {
@@ -209,18 +218,22 @@ struct LyricLine: Equatable {
     fileprivate static func tokens(_ text: String) -> [String] {
         var words: [String] = []
         var start = text.startIndex
+        // Keep spaces and punctuation attached to the preceding cue. A
+        // space between two Chinese phrases mustn't turn each into one word.
         var hasWord = false
+        var afterIdeograph = false
         for i in text.indices where !text[i].isWhitespace {
-            if hasWord && text[text.index(before: i)].isWhitespace {
+            let character = text[i]
+            let ideograph = character.unicodeScalars.contains { $0.properties.isIdeographic }
+            if hasWord && (text[text.index(before: i)].isWhitespace ||
+                           (ideograph || afterIdeograph) && !character.isPunctuation) {
                 words.append(String(text[start..<i]))
                 start = i
             }
+            if !character.isPunctuation { afterIdeograph = ideograph }
             hasWord = true
         }
         if start < text.endIndex { words.append(String(text[start...])) }
-        if words.count == 1 && text.contains(where: { $0.unicodeScalars.contains { $0.properties.isIdeographic } }) {
-            return text.map(String.init)
-        }
         return words
     }
 
@@ -414,6 +427,12 @@ struct Track {
     }
     @Published var startingPlayer = false
     let clock = PlaybackClock()
+    // Home borrows the player's existing colors without starting audio analysis.
+    func glassPalette(studyOpen: Bool) -> AlbumPalette {
+        let playingOnHome = page == .home && !studyOpen && playing && hasTrack
+        return showsNowPlaying || playingOnHome ? palette : .graphite
+    }
+
     // Only the expanded island player needs live audio for its background.
     fileprivate let beatMeter = BeatMeter()
     var lastAudioSignal: Date { beatMeter.lastSignal }
@@ -440,6 +459,11 @@ struct Track {
     var onShowSettings: (() -> Void)?
     var onShowMenu: (() -> Void)?
     var receivingFiles: Bool { dropOn || fileDrag || airDropOn }
+    func endFileDrag() {
+        if fileDrag { fileDrag = false }
+        if dropOn { dropOn = false }
+        if airDropOn { airDropOn = false }
+    }
     @Published var title = ""
     @Published var artist = ""
     @Published var playing = false
@@ -447,11 +471,22 @@ struct Track {
     @Published var dur: Double = 0
     @Published private var scrub: (owner: UUID, progress: Double)?
     var scrubProgress: Double? { scrub?.progress }
+    func ownsScrub(_ owner: UUID) -> Bool { scrub?.owner == owner }
+
+    func displayedPosition(at date: Date) -> Double {
+        // Round the preview to milliseconds before formatting whole seconds.
+        // For example, (55 / 150) * 150 would otherwise display as 0:54.
+        if let scrubProgress { return min(dur, (scrubProgress * dur * 1000).rounded() / 1000) }
+        if let pendingPosition { return max(0, min(dur, pendingPosition.target)) }
+        return livePos(at: date)
+    }
     @Published var art: NSImage?
     @Published var palette = AlbumPalette.graphite
     @Published private(set) var power: IslandPower?
     var onShowTimer: (() -> Void)?
-    @Published var now = Date()
+    // Activity deadlines need a one-second signal. The clock text only
+    // changes once a minute and shouldn't invalidate the entire island.
+    let tickDates = CurrentValueSubject<Date, Never>(Date())
     @Published var shelf: [URL] = []
     @Published var dropOn = false
     @Published var fullScreen = false
@@ -506,6 +541,11 @@ struct Track {
 
     func hasCorrection(_ index: Int) -> Bool { timing?.saved[index] != nil }
 
+    // A menu or click can outlive the recording or an import on the same track.
+    func stillShowing(_ line: LyricLine, at index: Int, track: String) -> Bool {
+        track == lyricsKey && lyrics.indices.contains(index) && lyrics[index] == line
+    }
+
     func resetTiming(_ index: Int) {
         take = nil
         if let original = timing?.update(index, times: nil) { lyrics[index] = original }
@@ -539,11 +579,11 @@ struct Track {
     // Keep only the fields that affect a paused view. A late cover or explicit
     // seek still gets processed, even when the previous position is unchanged.
     private struct PausedSample: Equatable {
-        let player: String, key: String, title: String, artist: String, id: String
+        let player: String, key: String, title: String, artist: String, album: String, id: String
         let position: Double, duration: Double
         init(_ t: Track) {
             player = t.app; key = t.key; title = t.title; artist = t.artist
-            id = t.resumeID; position = t.pos; duration = t.dur
+            album = t.album; id = t.resumeID; position = t.pos; duration = t.dur
         }
     }
     private var pausedSample: PausedSample?
@@ -554,6 +594,8 @@ struct Track {
     @Published private(set) var activeApp = ""
     private var ticks = 0
     private var playerObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var ticker: Timer?
     private var powerSource: CFRunLoopSource?
     private var busy = false
     var settingUp = InstallGuide.pending()
@@ -562,6 +604,7 @@ struct Track {
 
     init() {
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        ticker = t
         RunLoop.main.add(t, forMode: .common)
         readBattery()
         // React to cable changes immediately. The periodic read below also
@@ -589,7 +632,7 @@ struct Track {
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                      NSWorkspace.didActivateApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
-            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+            let token = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                       let id = app.bundleIdentifier,
                       id == "com.spotify.client" || id == "com.apple.Music" ||
@@ -598,18 +641,23 @@ struct Track {
                 if id.hasPrefix("com.apple.Safari.WebApp."), !YouTubeMusicApp.isMusicApp(app.bundleURL) { return }
                 MainActor.assumeIsolated { self.refreshMusicAppState(); self.readMusic() }
             }
+            workspaceObservers.append(token)
         }
         for name in [NSWorkspace.sessionDidBecomeActiveNotification,
                      NSWorkspace.screensDidWakeNotification,
                      NSWorkspace.didWakeNotification] {
-            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let token = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.readBattery(); self?.readMusic() }
             }
+            workspaceObservers.append(token)
         }
     }
 
     isolated deinit {
+        ticker?.invalidate()
+        for token in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(token) }
         for token in playerObservers { DistributedNotificationCenter.default().removeObserver(token) }
+        lyricsTask?.cancel()
         spotifyCoverTask?.cancel()
         coverTask?.cancel()
         coverTimeout?.cancel()
@@ -621,8 +669,14 @@ struct Track {
     func tick() {
         ticks += 1
         refreshMusicAppState()
-        if powerSource == nil || ticks % 15 == 0 { readBattery() }
-        now = Date()
+        // IOKit notifications are primary. Tighten the fallback near either
+        // warning so a coalesced event doesn't cost a full 15 seconds.
+        let nearAlert = power.map {
+            !$0.connected && ((1...2).contains($0.percent - PowerAlerts.lowLevel) ||
+                              (1...2).contains($0.percent - PowerAlerts.criticalLevel))
+        } ?? false
+        if powerSource == nil || ticks % (nearAlert ? 3 : 15) == 0 { readBattery() }
+        tickDates.send(Date())
         if expanded || fullScreen || musicAppOpen || (youtubeApp != nil && !youtubeNeedsAccess)
             || activeApp == MusicPlayer.youtube.rawValue || ticks % 3 == 0 { readMusic() }
     }
@@ -758,7 +812,7 @@ struct Track {
     }
 
     #if ISLAND_CHECKS
-    init(forLyricsCheck: Void) {}
+    init(forLyricsCheck: Void, lyricSession: URLSession = LyricSearch.session) { self.lyricSession = lyricSession }
     init(coverLoader: @escaping @MainActor (YouTubeCover) async throws -> NSImage) { loadCover = { CoverAsset(try await coverLoader($0)) } }
     func applyForLyricsCheck(_ track: Track?) { apply(track) }
     #endif
@@ -801,23 +855,31 @@ struct Track {
         if playing && !t.playing && t.key == lyricsKey && abs(t.pos - livePos(at: t.sampledAt)) <= 1.5 {
             pausedLyricPosition = min(t.dur, max(t.pos, lyricPosition(at: t.sampledAt)))
         }
+        let updatedMetadata = t.artist != artist || t.title != title || (t.album != lyricAlbum && !t.album.isEmpty)
         if title != t.title { title = t.title }
         if artist != t.artist { artist = t.artist }
         if playing != t.playing { playing = t.playing }
         if pos != t.pos { pos = t.pos }
+        let receivedDuration = dur <= 0 && t.dur > 0
         if dur != t.dur { dur = t.dur }
         if activeApp != t.app { activeApp = t.app }
         posStamp = t.sampledAt
-        clock.sync(remaining: dur - pos, at: posStamp, playing: playing, force: t.key != lyricsKey)
+        if let take, !isCurrentTake(take, at: .now) { self.take = nil }
+        clock.sync(remaining: dur - livePos(at: posStamp), at: posStamp, playing: playing, force: t.key != lyricsKey)
         let newTrack = t.key != lyricsKey
         if newTrack {
             youtubeCalibration = nil
             lyricsKey = t.key
+            lyricAlbum = t.album
             if t.musicLyrics.isEmpty || !useLocalLyrics(t.musicLyrics) {
                 setLyrics([])
                 plainLyrics = t.musicLyrics
                 fetchLyrics(title: t.title, artist: t.artist, album: t.album, dur: t.dur, key: t.key)
             }
+        } else if (receivedDuration || updatedMetadata) && lyrics.isEmpty {
+            // Some players provide the artist, release or duration only after buffering.
+            if !t.album.isEmpty { lyricAlbum = t.album }
+            fetchLyrics(title: t.title, artist: t.artist, album: lyricAlbum, dur: t.dur, key: t.key)
         }
         if t.app == MusicPlayer.youtube.rawValue {
             updateYouTubeCover(t, newTrack: newTrack)
@@ -947,67 +1009,31 @@ struct Track {
         return result
     }
 
-    // Lyrics come from LRCLIB (free community database, no account needed).
+    private var lyricAlbum = ""
+    private var lyricSession = LyricSearch.session
     private var lyricsTask: Task<Void, Never>?
 
     nonisolated static func lyricQueries(title: String, artist: String) -> [[URLQueryItem]] {
-        let original = "\(artist) \(title)"
-        let lead = artist.components(separatedBy: CharacterSet(charactersIn: ",&;")).first ?? artist
-        func clean(_ value: String) -> String {
-            value.replacingOccurrences(of: #"(?i)\s*[(\[]?\b(?:feat\.?|ft\.?|featuring)\s+.*$"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespaces)
-        }
-        let alternate = "\(clean(lead)) \(clean(title))"
-        var queries = [[URLQueryItem(name: "track_name", value: title),
-                        URLQueryItem(name: "artist_name", value: artist)],
+        let rawTitle = LyricMatch.tidy(title), rawArtist = LyricMatch.tidy(artist)
+        guard !rawTitle.isEmpty, !rawArtist.isEmpty else { return [] }
+        let original = "\(rawArtist) \(rawTitle)"
+        let lead = LyricMatch.artists(rawArtist).first ?? rawArtist
+        let alternate = "\(lead) \(LyricMatch.titleBase(rawTitle))"
+        var queries = [[URLQueryItem(name: "track_name", value: rawTitle),
+                        URLQueryItem(name: "artist_name", value: rawArtist)],
                        [URLQueryItem(name: "q", value: original)]]
-        if alternate != original && !clean(lead).isEmpty && !clean(title).isEmpty {
-            queries.append([URLQueryItem(name: "q", value: alternate)])
-        }
+        if alternate != original { queries.append([URLQueryItem(name: "q", value: alternate)]) }
         return queries
     }
 
     nonisolated static func broadLyricQuery(title: String, artist: String) -> [URLQueryItem]? {
-        let lone = (title.components(separatedBy: " (").first ?? title).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard lone.count >= 4, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return [URLQueryItem(name: "q", value: lone)]
+        let lone = LyricMatch.titleBase(title)
+        guard !lone.isEmpty, !LyricMatch.tidy(artist).isEmpty else { return nil }
+        return [URLQueryItem(name: "track_name", value: lone)]
     }
 
-    // A title-only query is broad: require matching title, artist tokens and recording length.
     nonisolated static func confidentLyricsMatch(_ row: [String: Any], title: String, artist: String, duration: Double) -> Bool {
-        func norm(_ value: String) -> String {
-            value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-                .lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
-        }
-        guard duration > 0, let length = row["duration"] as? Double, length > 0, abs(length - duration) <= 3 else { return false }
-        let wantedTitle = norm(title), foundTitle = norm(row["trackName"] as? String ?? "")
-        guard !wantedTitle.isEmpty, !foundTitle.isEmpty else { return false }
-        if wantedTitle != foundTitle {
-            let versions: Set<String> = ["live", "demo", "mix", "remix", "acoustic", "karaoke", "instrumental",
-                                         "cover", "slowed", "sped", "edit", "version", "reprise", "unplugged"]
-            func version(_ v: String) -> Set<String> {
-                Set(v.split(separator: " ").map(String.init)).intersection(versions)
-            }
-            let short = wantedTitle.count <= foundTitle.count ? wantedTitle : foundTitle
-            let long = wantedTitle.count <= foundTitle.count ? foundTitle : wantedTitle
-            guard short.count >= 4, (" " + long + " ").contains(" " + short + " "),
-                  version(wantedTitle) == version(foundTitle) else { return false }
-            // Permit translated titles and release metadata, not an arbitrary
-            // longer song title containing the same words.
-            let extras = long.split(separator: " ").filter { !short.split(separator: " ").contains($0) }
-            guard extras.allSatisfy({ !$0.allSatisfy(\.isASCII) || $0.allSatisfy(\.isNumber)
-                || ["remastered", "remaster", "feat", "ft", "featuring"].contains(String($0)) })
-                || long.contains(" feat ") || long.contains(" ft ") || long.contains(" featuring ") else { return false }
-        }
-        let wantedArtist = norm(artist), foundArtist = norm(row["artistName"] as? String ?? "")
-        guard !wantedArtist.isEmpty, !foundArtist.isEmpty else { return false }
-        if wantedArtist == foundArtist { return true }
-        let stop: Set<String> = ["the", "and", "feat", "ft", "featuring"]
-        func tokens(_ value: String) -> Set<String> {
-            Set(value.split(separator: " ").map(String.init).filter { $0.count >= 2 && !stop.contains($0) })
-        }
-        let expected = tokens(wantedArtist), actual = tokens(foundArtist)
-        return !expected.isEmpty && expected.intersection(actual).count >= min(2, expected.count)
+        LyricMatch.matches(row, title: title, artist: artist, duration: duration)
     }
 
     nonisolated static func confidentPlainLyrics(_ row: [String: Any], title: String, artist: String, duration: Double) -> String? {
@@ -1040,52 +1066,22 @@ struct Track {
     private func fetchLyrics(title: String, artist: String, album: String, dur: Double, key: String) {
         lyricsTask?.cancel()
         lyricsStatus = "Searching lyrics…"
-        lyricsTask = Task { @MainActor [weak self] in
-            var failed = false
-            var fallbackPlain: String?
-            let ordinary = Model.lyricQueries(title: title, artist: artist)
-            var queries = ordinary
-            if let broad = Model.broadLyricQuery(title: title, artist: artist) { queries.append(broad) }
-            for query in queries {
-                var c = URLComponents(string: "https://lrclib.net/api/search")!
-                c.queryItems = query
-                guard let url = c.url else { continue }
-                var req = URLRequest(url: url)
-                req.setValue("Notcha/2.0", forHTTPHeaderField: "User-Agent")
-                req.timeoutInterval = 8
-                do {
-                    let (data, response) = try await URLSession.shared.data(for: req)
-                    guard let self, self.lyricsKey == key, self.lyrics.isEmpty, !Task.isCancelled else { return }
-                    guard (response as? HTTPURLResponse)?.statusCode == 200,
-                          let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-                    else { failed = true; continue }
-                    let sorted = Model.rankedLyrics(rows, title: title, artist: artist, album: album, duration: dur)
-                    for row in sorted {
-                        if fallbackPlain == nil { fallbackPlain = Model.confidentPlainLyrics(row, title: title, artist: artist, duration: dur) }
-                        guard let source = row["syncedLyrics"] as? String else { continue }
-                        let lines = Model.parseLRC(source, duration: dur)
-                        guard lines.contains(where: { !$0.text.isEmpty }) else { continue }
-                        let matched = !source.contains("<") && lines.count > 1
-                            ? await Task.detached(priority: .userInitiated) {
-                                Model.includeBreaks(lines, alternatives: sorted, duration: dur)
-                            }.value : lines
-                        guard !Task.isCancelled, self.lyricsKey == key, self.lyrics.isEmpty else { return }
-                        self.setLyrics(matched)
-                        self.lyricsStatus = ""
-                        return
-                    }
-                } catch {
-                    if Task.isCancelled { return }
-                    failed = true
-                    break
-                }
-            }
-            guard let self, self.lyricsKey == key, self.lyrics.isEmpty, !Task.isCancelled else { return }
-            if self.plainLyrics.isEmpty, let plain = fallbackPlain {
-                self.plainLyrics = plain
-                self.lyricsStatus = ""
-            } else {
-                self.lyricsStatus = failed ? "Lyrics service unavailable" : "No lyrics found on LRCLIB"
+        let search = LyricSearch(title: title, artist: artist, album: album, duration: dur)
+        let hasLocalText = !plainLyrics.isEmpty
+        lyricsTask = Task { @MainActor [weak self, lyricSession] in
+            let result = await search.lookup(using: lyricSession, hasLocalText: hasLocalText)
+            guard !Task.isCancelled, let self, self.lyricsKey == key, self.lyrics.isEmpty else { return }
+            self.lyricsStatus = ""
+            switch result {
+            case .timed(let lines):
+                self.plainLyrics = ""
+                self.setLyrics(lines)
+            case .plain(let text):
+                if !hasLocalText { self.plainLyrics = text }
+            case .missing:
+                if !hasLocalText { self.lyricsStatus = "No lyrics found" }
+            case .unavailable:
+                if !hasLocalText { self.lyricsStatus = "Lyrics unavailable right now" }
             }
         }
     }
@@ -1211,7 +1207,14 @@ struct Track {
     }
 
     func livePos(at date: Date) -> Double {
-        playing ? min(dur, pos + date.timeIntervalSince(posStamp)) : pos
+        let elapsed = playing ? max(0, date.timeIntervalSince(posStamp)) : 0
+        return max(0, min(dur, pos + elapsed))
+    }
+
+    private func isCurrentTake(_ take: Take, at date: Date) -> Bool {
+        // An external seek can move to another line, or back before a tap.
+        // Allow small player sampling differences at a word boundary.
+        lineIndex(at: date) == take.index && (take.times.last ?? 0) <= livePos(at: date) + 1.5
     }
 
     // The full player and island can both have a seek bar on screen.
@@ -1489,47 +1492,25 @@ struct SeekBar: View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
                                 paused: !model.playing && model.scrubProgress == nil && model.pendingPosition == nil)) { timeline in
             GeometryReader { geo in
-                let actual = model.dur > 0 ? model.livePos(at: timeline.date) / model.dur : 0
-                let fraction = CGFloat(max(0, min(1, model.scrubProgress ?? actual)))
+                let progress = model.dur > 0 ? model.displayedPosition(at: timeline.date) / model.dur : 0
+                let fraction = CGFloat(max(0, min(1, progress)))
                 let engaged = hovered || model.scrubProgress != nil
-                let knob = height + 4
+                let pending = model.pendingPosition != nil && model.scrubProgress == nil
                 let accent = model.palette.accent
 
+                // Clip the whole rail once. A square leading edge at the
+                // playhead stays precise even in the first second of a song.
                 ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.white.opacity(engaged ? 0.25 : 0.17))
-                        .overlay(Capsule().strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
-                        .frame(height: height)
-                    Capsule()
-                        .fill(LinearGradient(colors: [accent, .white], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: geo.size.width * fraction, height: height)
-                        .shadow(color: accent.opacity(0.26), radius: 2)
-                    // A delayed, noninteractive ring marks the requested time.
-                    // Keep the real playhead and the current lyrics in sync.
-                    if let pending = model.pendingPosition, model.scrubProgress == nil, model.dur > 0 {
-                        let age = pending.age(at: ProcessInfo.processInfo.systemUptime)
-                        let x = geo.size.width * CGFloat(pending.target / model.dur)
-                        let diameter = knob + 3
-                        Circle()
-                            .trim(from: 0, to: reduceMotion ? 1 : 0.72)
-                            .stroke(.white.opacity(0.83), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                            .frame(width: diameter, height: diameter)
-                            .rotationEffect(.degrees(reduceMotion ? 0 : age * 315))
-                            .offset(x: max(0, min(geo.size.width - diameter, x - diameter / 2)))
-                            .opacity(min(1, max(0, (age - 0.32) / 0.12)))
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                    Circle()
-                        .fill(LinearGradient(colors: [.white, .white, accent], startPoint: .top, endPoint: .bottom))
-                        .frame(width: knob, height: knob)
-                        .shadow(color: .black.opacity(0.32), radius: 1, y: 0.5)
-                        .shadow(color: accent.opacity(engaged ? 0.68 : 0.22), radius: engaged ? 5 : 2)
-                        .scaleEffect(engaged ? 1.32 : 1)
-                        .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.84), value: engaged)
-                        .offset(x: max(0, min(geo.size.width - knob,
-                                             geo.size.width * fraction - knob / 2)))
+                    Color.white.opacity(engaged ? 0.26 : 0.18)
+                    LinearGradient(colors: [accent.opacity(engaged ? 1 : 0.86), .white.opacity(engaged ? 1 : 0.91)],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(width: geo.size.width * fraction)
+                        .opacity(pending ? 0.64 : 1)
                 }
+                .frame(width: geo.size.width, height: height + (engaged ? 2 : 0))
+                .clipShape(Capsule())
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: engaged)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.32), value: accent)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onHover { hovered = $0 && model.dur > 0 }
@@ -1552,48 +1533,114 @@ struct SeekBar: View {
             model.previewScrub(value, owner: owner, track: track)
         }
         .onDisappear { model.previewScrub(nil, owner: owner, track: track) }
-        .frame(height: height + 8)
+        .frame(height: max(20, height + 8))
+        .background { PlaybackRegion().allowsHitTesting(false).accessibilityHidden(true) }
+        .accessibilityHint("Swipe left or right with two fingers, click, or drag to seek")
         .accessibilityLabel("Song position")
+        .accessibilityValue(fmt(Int(model.displayedPosition(at: .now))) + " of " + fmt(Int(model.dur)))
+        .accessibilityAdjustableAction { direction in
+            let by: Double = direction == .increment ? 5 : -5
+            model.seek(to: model.displayedPosition(at: .now) + by)
+        }
     }
 }
 
 struct EQ: View {
     let tint: Color
+    var compact = false
+    var active = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private func level(_ i: Int, _ time: Double) -> CGFloat {
-        if reduceMotion { return [7, 14, 10, 6][i] }
-        let phase = Double(i) * 1.85
-        let pulse = sin(time * 6.8 + phase)
-        let swell = sin(time * (3.3 + Double(i) * 0.41) - phase)
-        return 9 + 3.6 * pulse + 2.4 * swell
-    }
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .center, spacing: 1.5) {
-                ForEach(0..<4, id: \.self) { i in
-                    Capsule().fill(LinearGradient(colors: [.white, tint], startPoint: .top, endPoint: .bottom))
-                        .frame(width: 2, height: level(i, t))
-                }
+        MeterBars(tint: tint, compact: compact, contrast: contrast == .increased,
+                  animating: active && !reduceMotion)
+            .frame(width: 12.5, height: 16)
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+    }
+}
+
+// Four independent height animations run in the compositor. No 30 Hz
+// SwiftUI clock, layout or drawing callback while the notch is closed.
+struct MeterBars: NSViewRepresentable {
+    let tint: Color
+    let compact: Bool
+    let contrast: Bool
+    let animating: Bool
+
+    final class Meter: NSView {
+        let bars = (0..<4).map { _ in CAGradientLayer() }
+        private var lastTint: Color?
+        private var wasCompact = false
+        private var highContrast = false
+        private var moving = false
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            for (index, bar) in bars.enumerated() {
+                bar.bounds = CGRect(x: 0, y: 0, width: 2, height: [7, 14, 10, 6][index])
+                bar.position = CGPoint(x: 1 + 3.5 * Double(index), y: 8)
+                bar.cornerRadius = 1
+                bar.startPoint = CGPoint(x: 0.5, y: 1)
+                bar.endPoint = CGPoint(x: 0.5, y: 0)
+                layer?.addSublayer(bar)
             }
-            .frame(height: 16)
+        }
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func update(_ style: MeterBars) {
+            if lastTint != style.tint || wasCompact != style.compact || highContrast != style.contrast {
+                let color = NSColor(style.tint).usingColorSpace(.sRGB) ?? .lightGray
+                let amount = style.contrast ? 0.44 : 0.14
+                let highlight = style.compact ? (color.blended(withFraction: amount, of: .white) ?? color) : .white
+                let base = style.compact ? (color.blended(withFraction: 0.10, of: .black) ?? color) : color
+                CATransaction.begin()
+                CATransaction.setDisableActions(lastTint == nil || !style.animating)
+                CATransaction.setAnimationDuration(0.28)
+                for bar in bars { bar.colors = [highlight.cgColor, base.cgColor] }
+                CATransaction.commit()
+                lastTint = style.tint
+                wasCompact = style.compact
+                highContrast = style.contrast
+            }
+            guard moving != style.animating else { return }
+            moving = style.animating
+            for (index, bar) in bars.enumerated() {
+                guard moving else { bar.removeAnimation(forKey: "meter"); continue }
+                let cycle = CAKeyframeAnimation(keyPath: "bounds.size.height")
+                let levels = [[7, 12, 5, 9, 4, 13, 7], [14, 6, 11, 5, 15, 9, 14],
+                              [10, 4, 13, 8, 11, 6, 10], [6, 10, 4, 12, 5, 8, 6]]
+                cycle.values = levels[index]
+                cycle.duration = [1.54, 1.39, 1.68, 1.46][index]
+                cycle.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 6)
+                cycle.repeatCount = .infinity
+                bar.add(cycle, forKey: "meter")
+            }
         }
     }
+
+    func makeNSView(context: Context) -> Meter { Meter(frame: NSRect(x: 0, y: 0, width: 12.5, height: 16)) }
+    func updateNSView(_ view: Meter, context: Context) { view.update(self) }
 }
 
 struct KaraokeText: View, Equatable {
     let line: LyricLine
     let active: Int?
     var unsungOpacity = 0.46
+    var sungOpacity = 1.0
+    var reduceMotion = false
 
     // The sung prefix stays bright until the scroller switches lines.
     var highlighted: AttributedString {
         var result = AttributedString()
         for (index, cue) in line.cues.enumerated() where !cue.text.isEmpty {
             var part = AttributedString(cue.text)
-            part[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.white.opacity(index <= (active ?? -1) ? 1 : unsungOpacity)
+            let current = active ?? -1
+            let opacity = index == current ? 1 : index < current ? sungOpacity : unsungOpacity
+            part[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.white.opacity(opacity)
             result.append(part)
         }
         return result
@@ -1607,13 +1654,17 @@ struct KaraokeText: View, Equatable {
                 Text(highlighted)
             }
         }
-        .shadow(color: .white.opacity(0.15), radius: 3)
+        .contentTransition(reduceMotion ? .identity : .interpolate)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.085), value: active)
+        .shadow(color: .white.opacity(0.12), radius: 2)
     }
 }
 
 typealias LyricState<Value> = SwiftUI.State<Value>
 
 struct LyricsView: View {
+    // Part of the full-screen top margin is reserved for the return button.
+    static let header: CGFloat = 42
     @ObservedObject var m: Model
     var full = false
 
@@ -1662,7 +1713,32 @@ struct LyricsView: View {
                     .id(m.lyricsKey)
             }
         }
+        .padding(.top, full && m.lyrics.isEmpty ? Self.header : 0)
         .frame(height: full ? nil : 42)
+    }
+}
+
+// A focused row never changes the layout of adjacent text. In reading
+// mode every row stays sharp, including during inertial scrolling.
+struct LyricFocus: Equatable {
+    let blur: CGFloat
+    let opacity: Double
+
+    init(distance: Int, following: Bool, full: Bool, size: CGFloat, clear: Bool) {
+        if distance == 0 {
+            blur = 0
+            opacity = 1
+        } else if !following || clear {
+            blur = 0
+            opacity = clear ? 0.92 : 0.85
+        } else if full {
+            let depth = CGFloat(min(distance - 1, 3))
+            blur = min(4.6, size * (0.042 + depth * 0.026))
+            opacity = 0.68 - Double(depth) * 0.085
+        } else {
+            blur = 0.55
+            opacity = 0.58
+        }
     }
 }
 
@@ -1675,18 +1751,27 @@ private struct LyricScroller: View {
     @LyricState private var hovered: Int?
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    private var clearText: Bool { contrast == .increased || opaque }
     private var anchor: UnitPoint { full ? .center : .top }
+    private var following: Bool { mode == .following && active >= 0 }
+    private var focusAnimation: Animation? {
+        reduceMotion ? nil : .easeOut(duration: following ? (full ? 0.27 : 0.17) : 0.09)
+    }
 
     var body: some View {
         GeometryReader { bounds in
-            let fontSize = full ? min(54, max(21, min(bounds.size.width / 15.8, bounds.size.height / 15))) : 17
-            let padding = full ? bounds.size.height / 2 : 0
+            let header = full ? LyricsView.header : 0
+            let height = max(0, bounds.size.height - header)
+            let fontSize = full ? min(54, max(21, min(bounds.size.width / 15.8, height / 15))) : 17
+            let padding = full ? height / 2 : 0
             let lines = m.lyrics
+            let track = m.lyricsKey
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: 0) {
                         ForEach(lines.indices, id: \.self) { i in
-                            line(lines[i], index: i, size: fontSize).id(i)
+                            line(lines[i], index: i, size: fontSize, track: track).id(i)
                         }
                     }
                     .padding(.top, padding)
@@ -1699,6 +1784,8 @@ private struct LyricScroller: View {
                                                .init(color: .white, location: 0.80),
                                                .init(color: .clear, location: 1)],
                                        startPoint: .top, endPoint: .bottom)
+                            .background(Color.white.opacity(following && !clearText ? 0 : 1))
+                            .animation(focusAnimation, value: following)
                     } else { Color.white }
                 }
                 .overlay(alignment: .bottom) {
@@ -1708,15 +1795,22 @@ private struct LyricScroller: View {
                             .padding(.horizontal, 16).padding(.vertical, 9)
                             .modifier(LyricGlass(palette: m.palette))
                             .allowsHitTesting(false)
-                    } else if full && mode != .following {
+                    }
+                }
+                // Keep the return control in the header, outside the rows.
+                // Reserve the same hit area in both modes so nothing shifts.
+                .padding(.top, header)
+                .overlay(alignment: .topLeading) {
+                    if full && mode != .following && m.take == nil {
                         Button { mode = .following } label: {
                             Label("Follow lyrics", systemImage: "waveform")
                                 .font(.system(size: 14, weight: .semibold))
-                                .padding(.horizontal, 17).padding(.vertical, 10)
+                                .padding(.horizontal, 15).frame(height: 32)
                                 .modifier(LyricGlass(palette: m.palette))
                         }
                         .buttonStyle(PressStyle())
-                        .padding(.bottom, 6)
+                        .padding(.leading, fontSize * 0.36)
+                        .transition(.opacity)
                     }
                 }
                 .onScrollPhaseChange { _, phase in
@@ -1735,7 +1829,7 @@ private struct LyricScroller: View {
                 }
                 .onChange(of: mode == .following ? max(0, active) : nil) { _, target in
                     guard let target else { return }
-                    withAnimation(reduceMotion ? nil : .spring(response: full ? 0.34 : 0.22, dampingFraction: 0.93)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: full ? 0.40 : 0.235, dampingFraction: 0.94)) {
                         proxy.scrollTo(target, anchor: anchor)
                     }
                 }
@@ -1769,11 +1863,12 @@ private struct LyricScroller: View {
         }
     }
 
-    private func line(_ lyric: LyricLine, index i: Int, size: CGFloat) -> some View {
+    private func line(_ lyric: LyricLine, index i: Int, size: CGFloat, track: String) -> some View {
         let text = lyric.text.isEmpty ? "♪" : lyric.text
-        let dim = contrast == .increased ? 0.72 : full ? (abs(i - active) <= 1 ? 0.65 : 0.50) : 0.59
-        let unsung = contrast == .increased ? 0.63 : full ? 0.56 : 0.46
+        let focus = LyricFocus(distance: abs(i - active), following: following, full: full, size: size, clear: clearText)
+        let unsung = clearText || !following ? 0.78 : full ? 0.49 : 0.47
         return Button {
+            guard m.stillShowing(lyric, at: i, track: track) else { return }
             m.seek(to: lyric.time)
             if m.activeApp != MusicPlayer.youtube.rawValue { mode = .following }
         } label: {
@@ -1785,12 +1880,12 @@ private struct LyricScroller: View {
                 } else if i == active {
                     TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !m.playing)) { tl in
                         KaraokeText(line: lyric, active: lyric.activeCue(at: m.lyricPosition(at: tl.date)),
-                                    unsungOpacity: unsung)
+                                    unsungOpacity: unsung, sungOpacity: clearText ? 1 : 0.92, reduceMotion: reduceMotion)
                             .equatable()
                     }
                 } else {
-                    Text(text)
-                        .foregroundColor(.white.opacity(hovered == i ? 0.96 : mode == .following ? dim : 0.8))
+                    Text(verbatim: text)
+                        .foregroundColor(.white)
                 }
             }
             .font(.system(size: full || i == active ? size : 13,
@@ -1801,13 +1896,17 @@ private struct LyricScroller: View {
             .fixedSize(horizontal: false, vertical: full)
             .frame(maxWidth: .infinity, alignment: full ? .leading : .center)
             .frame(height: full ? nil : 21)
-            .padding(.vertical, full ? size * 0.38 : 0)
+            .padding(.vertical, full ? size * 0.42 : 0)
             .padding(.horizontal, full ? size * 0.36 : 0)
+            .opacity(hovered == i && !following ? 1 : focus.opacity)
+            .blur(radius: focus.blur)
+            .animation(focusAnimation, value: focus)
             .background {
-                if full && hovered == i {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white.opacity(0.085))
+                if full && !following && hovered == i {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(m.palette.accent.opacity(0.095))
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: hovered == i)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1818,7 +1917,10 @@ private struct LyricScroller: View {
         }
         .contextMenu {
             if m.hasCorrection(i) {
-                Button("Reset Word Timing") { m.resetTiming(i) }
+                Button("Reset Word Timing") {
+                    guard m.stillShowing(lyric, at: i, track: track) else { return }
+                    m.resetTiming(i)
+                }
             } else if full {
                 Text("Tap T on each word as it starts to save timing.")
             }
@@ -1858,7 +1960,13 @@ struct IslandCountdown: Identifiable, Equatable {
     var running: Bool { current?.running ?? false }
     var completed: Bool { timers.contains { $0.completed } }
 
-    init() {
+    private func updateTicker() {
+        guard timers.contains(where: \.running) else {
+            ticker?.invalidate()
+            ticker = nil
+            return
+        }
+        guard ticker == nil else { return }
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.update() }
         }
@@ -1868,6 +1976,10 @@ struct IslandCountdown: Identifiable, Equatable {
 
     isolated deinit { ticker?.invalidate() }
 
+    #if ISLAND_CHECKS
+    var ticking: Bool { ticker?.isValid == true }
+    #endif
+
     func start(seconds: Int, label: String = "Timer") {
         guard seconds > 0 else { return }
         timers.append(IslandCountdown(label: label, remaining: seconds,
@@ -1875,6 +1987,7 @@ struct IslandCountdown: Identifiable, Equatable {
         selected = timers.count - 1
         adding = false
         resetDuration()
+        updateTicker()
     }
 
     func scrollMinutes(_ change: Int, now: Date = Date()) {
@@ -1915,13 +2028,24 @@ struct IslandCountdown: Identifiable, Equatable {
             timers[selected].pausedDuration = nil
             timers[selected].deadline = now.addingTimeInterval(left)
         }
+        updateTicker()
     }
 
     func removeCurrent() {
         guard timers.indices.contains(selected) else { return }
-        timers.remove(at: selected)
-        selected = max(0, min(selected, timers.count - 1))
-        if timers.isEmpty { adding = true; resetDuration() }
+        remove(at: selected)
+    }
+
+    func dismissFinished(_ id: UUID) {
+        guard let index = timers.firstIndex(where: { $0.id == id && $0.completed }) else { return }
+        remove(at: index)
+    }
+
+    private func remove(at index: Int) {
+        timers.remove(at: index)
+        selected = max(0, min(index < selected ? selected - 1 : selected, timers.count - 1))
+        if timers.isEmpty && !adding { adding = true; resetDuration() }
+        updateTicker()
     }
 
     func select(_ delta: Int) {
@@ -1936,7 +2060,7 @@ struct IslandCountdown: Identifiable, Equatable {
         return true
     }
 
-    func update(at now: Date = Date()) {
+    func update(at now: Date = Date(), notify: () -> Void = { NSSound.beep() }) {
         var finished = false
         for index in timers.indices {
             guard let deadline = timers[index].deadline else { continue }
@@ -1945,13 +2069,14 @@ struct IslandCountdown: Identifiable, Equatable {
             if remaining == 0 {
                 timers[index].deadline = nil
                 timers[index].completed = true
-                adding = false
                 finished = true
             }
         }
         if finished {
-            selected = timers.firstIndex(where: \.completed) ?? selected
-            NSSound.beep()
+            // Don't interrupt a new duration being composed for a different timer.
+            if !adding { selected = timers.firstIndex(where: \.completed) ?? selected }
+            updateTicker()
+            notify()
         }
     }
 }
@@ -1964,7 +2089,7 @@ struct ControlScroll {
 
     mutating func change(inside: Bool, phase: NSEvent.Phase, momentum: Bool,
                          precise: Bool, x: CGFloat, y: CGFloat) -> Int {
-        guard inside, !momentum, phase.isDisjoint(with: [.mayBegin, .ended, .cancelled]) else {
+        guard inside, !momentum, x.isFinite, y.isFinite, phase.isDisjoint(with: [.mayBegin, .ended, .cancelled]) else {
             self = ControlScroll()
             return 0
         }
@@ -1976,9 +2101,9 @@ struct ControlScroll {
         guard precise else { return y > 0 ? 2 : -2 }
         if remainder * y < 0 { remainder = 0 }
         remainder += y
-        let steps = Int(remainder / 8)
+        let steps = Int(max(-2, min(2, remainder / 8)))
         remainder.formTruncatingRemainder(dividingBy: 8)
-        return max(-2, min(2, steps))
+        return steps
     }
 }
 
@@ -2072,15 +2197,28 @@ final class IslandSoundPanel: ObservableObject {
     @Published var pinned = false
     @Published private(set) var percent: Int?
     @Published private(set) var muted: Bool?
+    @Published private(set) var showingLevel = false
+    private var hideLevel: DispatchWorkItem?
+
+    @MainActor func scroll(by points: Int) {
+        adjust(by: points)
+        hideLevel?.cancel()
+        showingLevel = true
+        let hide = DispatchWorkItem { [weak self] in self?.showingLevel = false }
+        hideLevel = hide
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1, execute: hide)
+    }
     private var pending: (device: AudioDeviceID, level: Float32, time: TimeInterval)?
 
     func refresh() {
         let output = SystemOutput()
         let level: Float32? = output?.read(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
         let mute: UInt32? = output?.read(kAudioDevicePropertyMute)
-        muted = mute.map { $0 != 0 }
+        let newMute = mute.map { $0 != 0 }
+        if muted != newMute { muted = newMute }
         if let pending, output?.id == pending.device, ProcessInfo.processInfo.systemUptime - pending.time < 0.25 { return }
-        percent = level.flatMap { (0...1).contains($0) ? Int(($0 * 100).rounded()) : nil }
+        let newLevel = level.flatMap { (0...1).contains($0) ? Int(($0 * 100).rounded()) : nil }
+        if percent != newLevel { percent = newLevel }
     }
 
     func adjust(by points: Int) {
@@ -2610,21 +2748,22 @@ private final class BeatEngine: @unchecked Sendable {
 
 private struct BeatAlbumGlass: View {
     @ObservedObject var m: Model
+    let palette: AlbumPalette
     let shape: UnevenRoundedRectangle
     let showWave: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var enabled: Bool { m.playing && m.showsNowPlaying && m.page == .home && !reduceMotion }
+    let allowsMotion: Bool
+    private var enabled: Bool { allowsMotion && m.playing && m.showsNowPlaying && m.page == .home && !reduceMotion }
     var body: some View {
         let frameRate = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30.0 : 60.0
         TimelineView(.animation(minimumInterval: 1.0 / frameRate, paused: !enabled)) { tl in
-            AlbumGlass(shape: shape, palette: m.showsNowPlaying ? m.palette : .graphite,
-                       showWave: showWave && !reduceMotion,
+            AlbumGlass(shape: shape, palette: palette,
+                       showWave: enabled && showWave,
                        motionTime: enabled ? m.livePos(at: tl.date) : 0,
                        levels: enabled ? m.beatMeter.levels(at: tl.date).forGlass : BeatLevels())
         }
-        // A palette change belongs to a new cover. Home navigation inherits
-        // the outer shell's timing, including when a track is still playing.
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.48), value: m.palette)
+        // Crossfade the displayed colors on cover changes and Home pause/resume.
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.48), value: palette)
     }
 }
 
@@ -2699,7 +2838,7 @@ private struct AudioRibbon: View {
     }
 }
 
-private struct AlbumGlass: View {
+struct AlbumGlass: View {
     let shape: UnevenRoundedRectangle
     let palette: AlbumPalette
     let showWave: Bool
@@ -2850,7 +2989,7 @@ struct IslandView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var ns
     @ObservedObject var timer: IslandTimer
-    @StateObject private var sound = IslandSoundPanel()
+    @ObservedObject var sound = IslandSoundPanel()
     @ObservedObject var shelf: IslandShelfPanel
     let camera: IslandCamera
 
@@ -2865,10 +3004,18 @@ struct IslandView: View {
             && !sound.hovered && !sound.pinned
     }
     private var wide: Bool { m.page != .home || m.showsNowPlaying || study.page != nil }
+    private var canDisplayActivity: Bool {
+        m.page == .home && study.page == nil && study.preview == nil && !m.receivingFiles &&
+            !shelfVisible && !m.overlayHidden
+    }
     private var activity: IslandActivity? {
-        guard m.page == .home, study.page == nil, study.preview == nil, !m.receivingFiles,
-              !shelfVisible, m.expanded || !m.hidesIndicators else { return nil }
-        return activities.current
+        guard canDisplayActivity, !activities.inactive else { return nil }
+        return activities.current ?? (m.expanded ? activities.transfer : nil)
+    }
+    private var downloadRail: DownloadRailLayout? {
+        DownloadRailLayout(transfer: activities.transfer, card: activity,
+                           visible: canDisplayActivity && !activities.inactive,
+                           expanded: m.expanded, width: islandWidth, geometry: g)
     }
     private var activityLayout: ActivityLayout? { activity.map { ActivityLayout($0, in: g) } }
     private var expandedWidth: CGFloat {
@@ -2965,20 +3112,6 @@ struct IslandView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            if preview != nil || (m.expanded && study.page != nil) {
-                Color.black.zIndex(-2)
-            }
-            if m.expanded && study.page != nil {
-                LinearGradient(colors: [Color(red: 0.045, green: 0.14, blue: 0.115), .black],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .zIndex(-1)
-                    .transition(.opacity)
-            } else if preview != nil {
-                RadialGradient(colors: [Color(red: 0.05, green: 0.18, blue: 0.15), .black],
-                               center: .bottomLeading, startRadius: 0, endRadius: 240)
-                    .zIndex(-1)
-                    .transition(.opacity)
-            }
             if m.expanded && m.page == .camera {
                 CameraPage(camera: camera, notchHeight: g.notchH) { m.page = .home }
                     .frame(width: expandedWidth, height: expandedHeight)
@@ -3002,21 +3135,35 @@ struct IslandView: View {
         }
         .frame(width: islandWidth, height: islandHeight, alignment: .top)
         .background(alignment: .top) {
-            if m.expanded && study.page == nil && m.page != .camera {
-                BeatAlbumGlass(m: m, shape: silhouette, showWave: showWave)
-                    .transition(.opacity)
-            } else if !m.expanded && !m.hidesIndicators && preview == nil && !m.receivingFiles {
-                ActivityBackdrop(layout: activityLayout, geometry: g)
+            // Alerts and the player share one continuous glass surface. A
+            // closed alert borrows the same cover colors without an audio tap.
+            if m.page != .camera && (m.expanded || activity != nil || preview != nil) {
+                BeatAlbumGlass(m: m, palette: m.glassPalette(studyOpen: study.page != nil),
+                               shape: silhouette, showWave: showWave,
+                               allowsMotion: m.expanded && study.page == nil && !activities.inactive)
+                    .transition(reduceMotion ? .identity : .asymmetric(
+                        insertion: .opacity.animation(.easeOut(duration: 0.09)),
+                        removal: .opacity.animation(.easeOut(duration: 0.12).delay(0.13))))
             }
         }
         .overlay {
-            if let start = activities.sweepStart, activity != nil {
+            if let start = activities.sweepStart, activity?.channel == .power {
                 ChargingSweep(start: start, radius: cornerRadius)
             }
         }
         .clipShape(silhouette)
         .shadow(color: .black.opacity(m.expanded || preview != nil || activity != nil ? 0.34 : 0), radius: 14, y: 7)
         .shadow(color: .black.opacity(m.expanded ? 0.32 : 0), radius: 2, y: 1.5)
+        // Outside the notch clip so the narrow rail sits just below the camera.
+        // It doesn't enlarge the hover target or take clicks from other apps.
+        .overlay(alignment: .bottom) {
+            if let rail = downloadRail {
+                DownloadRail(layout: rail)
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.84)))
+            }
+        }
+        .animation(reduceMotion || !canDisplayActivity ? nil : .easeOut(duration: 0.16),
+                   value: activities.transfer != nil)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(reduceMotion ? nil : m.expanded ? openSpring : closeSpring, value: m.expanded)
         .animation(reduceMotion || m.receivingFiles ? nil : .easeOut(duration: 0.20), value: m.page)
@@ -3068,8 +3215,11 @@ struct IslandView: View {
             m.onPageChange?(page)
         }
         .onAppear { weather.start() }
+        .onChange(of: canDisplayActivity, initial: true) { _, visible in
+            activities.setActivityVisibility(visible)
+        }
         .onChange(of: m.power) { _, power in activities.tick(power: power, now: Date()) }
-        .onChange(of: m.now, initial: true) { _, date in
+        .onReceive(m.tickDates) { date in
             activities.tick(power: m.power, now: date)
             study.refreshPresentation()
         }
@@ -3141,19 +3291,18 @@ struct IslandView: View {
             case .reveal(let file):
                 NSWorkspace.shared.activateFileViewerSelecting([file])
             case .release:
-                activities.openRelease()
+                activities.showUpdate()
             case .calendar:
                 if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.iCal") {
                     NSWorkspace.shared.openApplication(at: app, configuration: .init())
                 }
             case .timer(let id):
-                if timer.focus(id) {
-                    if item.kind == .timerDone { timer.removeCurrent() }
-                    else {
-                        m.onShowTimer?()
-                        showTimerControls()
-                        timer.pinned = true
-                    }
+                if item.kind == .timerDone {
+                    timer.dismissFinished(id)
+                } else if timer.focus(id) {
+                    m.onShowTimer?()
+                    showTimerControls()
+                    timer.pinned = true
                 }
             case nil: break
             }
@@ -3196,9 +3345,9 @@ struct IslandView: View {
                     if let feedback = activities.swipeFeedback {
                         Image(systemName: feedback == .next ? "forward.fill" : "backward.fill")
                             .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(m.palette.accent)
+                            .foregroundStyle(m.palette.meter)
                     } else if m.playing {
-                        EQ(tint: m.palette.accent)
+                        EQ(tint: m.palette.meter, compact: true, active: !activities.inactive)
                     } else {
                         Image(systemName: "pause.fill")
                             .font(.system(size: 10, weight: .bold))
@@ -3252,19 +3401,24 @@ struct IslandView: View {
     }
 
     private var idleClock: some View {
-        let showTime = inlineAnswer == nil
-        let dateLabel = m.now.formatted(date: .complete, time: showTime ? .shortened : .omitted)
+        TimelineView(.everyMinute) { tick in
+            clockLabel(at: tick.date, showTime: inlineAnswer == nil)
+        }
+    }
+
+    private func clockLabel(at date: Date, showTime: Bool) -> some View {
+        let dateLabel = date.formatted(date: .complete, time: showTime ? .shortened : .omitted)
         return VStack(spacing: 1) {
             ViewThatFits(in: .horizontal) {
-                Text(m.now, format: .dateTime.weekday(.wide).month(.abbreviated).day())
+                Text(date, format: .dateTime.weekday(.wide).month(.abbreviated).day())
                     .fixedSize(horizontal: true, vertical: false)
-                Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                Text(date, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
                     .minimumScaleFactor(0.8)
             }
             .font(.system(size: 10.5, weight: .medium, design: .rounded))
             .foregroundStyle(.white.opacity(0.73))
             if showTime {
-                Text(m.now, style: .time)
+                Text(date, style: .time)
                     .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.92))
                     .minimumScaleFactor(0.8)
@@ -3337,8 +3491,10 @@ struct IslandView: View {
                         WeatherBadge(weather: weather, compact: !wide) { m.page = .weather }
                     }
                 } else {
-                    Text(m.now, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
-                        .foregroundStyle(.white.opacity(0.68))
+                    TimelineView(.everyMinute) { tick in
+                        Text(tick.date, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
                 }
             }
             .frame(width: wing, alignment: .trailing)
@@ -3429,8 +3585,10 @@ struct IslandView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .id([m.title, m.artist])
                         .transition(.opacity)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.21), value: m.lyricsKey)
                         playbackControls.fixedSize().padding(.horizontal, 6)
                     }
+                    .scrollForVolume()
                     Spacer(minLength: 4)
                     progress
                 }
@@ -3582,27 +3740,36 @@ struct IslandView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            .frame(height: 36)
+            .background {
+                if !timer.hovered && !timer.pinned {
+                    PlaybackRegion(kind: .volume).allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
 
             Button {
                 sound.pinned.toggle()
                 timer.pinned = false
                 timer.hovered = false
             } label: {
-                Image(systemName: "speaker.wave.2.fill")
+                Group {
+                    if sound.showingLevel && !sound.hovered && !sound.pinned {
+                        Text(sound.percent.map { "\($0)%" } ?? "—")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .foregroundStyle(.white)
+                    } else {
+                        Image(systemName: "speaker.wave.2.fill")
+                    }
+                }
                     .foregroundColor(.white.opacity(sound.hovered || sound.pinned ? 1 : 0.8))
                     .font(.system(size: 13, weight: .medium))
                     .frame(width: 30, height: 30)
                     .background { ControlBezel(active: sound.pinned || sound.hovered).padding(0.75) }
                     .contentShape(Rectangle())
             }
-            .background {
-                ControlScrollInput { points in
-                    guard m.expanded, study.page == nil else { return }
-                    showSoundControls()
-                    sound.adjust(by: points)
-                }
-                .allowsHitTesting(false)
-            }
+            .scrollForVolume()
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: sound.showingLevel)
             .help("Scroll to adjust volume · Click to pin sound controls")
             .accessibilityLabel("Sound controls")
             .accessibilityValue(sound.percent.map { "\($0)%" } ?? "")
@@ -3703,8 +3870,7 @@ struct IslandView: View {
             .help(sound.muted == true ? "Unmute system audio" : "Mute system audio")
             .accessibilityLabel(sound.muted == true ? "Unmute system audio" : "Mute system audio")
         }
-        .onAppear { sound.refresh() }
-        .onChange(of: m.now) { _, _ in sound.refresh() }
+        .onReceive(m.tickDates) { _ in sound.refresh() }
     }
 
     private func timerWheel(value: Int, unit: String, upperBound: Int,
@@ -3795,15 +3961,15 @@ struct IslandView: View {
     var progress: some View {
         HStack(spacing: 8) {
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                Text(fmt(Int(m.livePos(at: timeline.date))))
+                Text(fmt(Int(m.displayedPosition(at: timeline.date))))
             }
-            SeekBar(model: m, height: 4)
+            SeekBar(model: m, height: 4).padding(.vertical, -3)
             TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                Text(fmt(Int(max(m.dur - m.livePos(at: timeline.date), 0))))
+                Text(fmt(Int(max(m.dur - m.displayedPosition(at: timeline.date), 0))))
             }
         }
         .font(.system(size: 10, weight: .medium, design: .rounded).monospacedDigit())
-        .foregroundColor(.white.opacity(0.78))
+        .foregroundColor(m.scrubProgress != nil ? m.palette.accent : .white.opacity(0.73))
     }
 
     private func playButton(inPlayer: Bool) -> some View {
@@ -3934,6 +4100,8 @@ final class FullWindow: NSWindow {
 struct FullLyricsView: View {
     @ObservedObject var m: Model
     var topInset: CGFloat = 0
+    let activities: IslandActivities
+    var sound = IslandSoundPanel()
     let onClose: () -> Void
 
     var body: some View {
@@ -3946,20 +4114,22 @@ struct FullLyricsView: View {
                 if compact {
                     VStack(spacing: 14) {
                         LyricsView(m: m, full: true)
-                        FullPlayer(m: m, compact: true, width: size.width - 2 * margin)
+                        FullPlayer(m: m, activities: activities, sound: sound, compact: true, width: size.width - 2 * margin)
                     }
-                    .padding(.top, top + 38)
+                    .padding(.top, top + 38 - LyricsView.header)
                     .padding(.bottom, 26)
                     .padding(.horizontal, margin)
                 } else {
                     let width = min(464, size.width * 0.30, size.height * 0.47)
                     HStack(spacing: min(154, size.width * 0.078)) {
-                        FullPlayer(m: m, compact: false, width: width)
+                        FullPlayer(m: m, activities: activities, sound: sound, compact: false, width: width)
+                            .padding(.top, LyricsView.header)
                         LyricsView(m: m, full: true)
                     }
                     .padding(.leading, margin + size.width * 0.015)
                     .padding(.trailing, margin)
-                    .padding(.vertical, max(top + 32, size.height * 0.075))
+                    .padding(.top, max(top + 32, size.height * 0.075) - LyricsView.header)
+                    .padding(.bottom, max(top + 32, size.height * 0.075))
                 }
 
                 Button(action: onClose) {
@@ -4017,18 +4187,18 @@ struct AlbumBackdrop: View {
                     Image(nsImage: art).resizable().scaledToFill()
                         .frame(width: size.width, height: size.height)
                         .clipped()
-                        .saturation(1.30)
+                        .saturation(1.16)
                         .blur(radius: min(115, size.height * 0.12), opaque: true)
                         .scaleEffect(1.12)
                         .id(ObjectIdentifier(art)).transition(.opacity)
                 }
-                RadialGradient(colors: [palette.wash.opacity(0.70), .clear],
+                RadialGradient(colors: [palette.wash.opacity(0.62), .clear],
                                center: UnitPoint(x: 0.22, y: 0.32),
                                startRadius: 0, endRadius: size.width * 0.58)
-                RadialGradient(colors: [palette.edge.opacity(0.46), .clear],
+                RadialGradient(colors: [palette.edge.opacity(0.38), .clear],
                                center: UnitPoint(x: 0.88, y: 0.95),
                                startRadius: 0, endRadius: size.width * 0.62)
-                LinearGradient(colors: [.black.opacity(0.30), .black.opacity(0.59), .black.opacity(0.65)],
+                LinearGradient(colors: [.black.opacity(0.32), .black.opacity(0.54), .black.opacity(0.60)],
                                startPoint: .leading, endPoint: .trailing)
                 LinearGradient(colors: [.black.opacity(0.19), .clear, .black.opacity(0.53)],
                                startPoint: .top, endPoint: .bottom)
@@ -4043,15 +4213,42 @@ struct AlbumBackdrop: View {
             }
             .frame(width: size.width, height: size.height)
             .clipped()
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.58), value: art)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: art)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.55), value: palette)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }
 
+private struct VolumeReadout: View {
+    @ObservedObject var sound: IslandSoundPanel
+    let compact: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if sound.showingLevel {
+                HStack(spacing: 6) {
+                    if !compact { Image(systemName: sound.muted == true ? "speaker.slash.fill" : "speaker.wave.2.fill") }
+                    Text(sound.percent.map { "\($0)%" } ?? "—")
+                        .monospacedDigit()
+                }
+                .font(.system(size: compact ? 11 : 14, weight: .semibold, design: .rounded))
+                .padding(.horizontal, compact ? 5 : 12).padding(.vertical, compact ? 3 : 7)
+                .background(.black.opacity(0.72), in: Capsule())
+                .padding(.bottom, compact ? 4 : 16)
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: sound.showingLevel)
+    }
+}
+
 private struct FullPlayer: View {
     @ObservedObject var m: Model
+    @ObservedObject var activities: IslandActivities
+    let sound: IslandSoundPanel
     let compact: Bool
     let width: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -4093,6 +4290,9 @@ private struct FullPlayer: View {
             .shadow(color: .black.opacity(0.40), radius: side * 0.085, y: side * 0.052)
             .scaleEffect(compact || m.playing || reduceMotion ? 1 : 0.94)
             .animation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.84), value: m.playing)
+            .overlay(alignment: .bottom) {
+                VolumeReadout(sound: sound, compact: compact).allowsHitTesting(false)
+            }
     }
 
     private func trackInfo(size: CGFloat) -> some View {
@@ -4107,20 +4307,22 @@ private struct FullPlayer: View {
         }
         .lineLimit(1).minimumScaleFactor(0.78)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .contentTransition(.opacity)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: m.lyricsKey)
     }
 
     private var timeline: some View {
         VStack(spacing: 4) {
-            SeekBar(model: m, height: 5)
+            SeekBar(model: m, height: 5).padding(.vertical, -2)
             TimelineView(.periodic(from: .now, by: 1)) { tl in
-                let elapsed = m.scrubProgress.map { $0 * m.dur } ?? m.livePos(at: tl.date)
+                let elapsed = m.displayedPosition(at: tl.date)
                 HStack {
                     Text(fmt(Int(elapsed)))
                     Spacer()
                     Text("−" + fmt(Int(m.dur - elapsed)))
                 }
                 .font(.system(size: compact ? 11 : 13, weight: .medium, design: .rounded).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.72))
+                .foregroundStyle(m.scrubProgress != nil ? m.palette.accent : .white.opacity(0.72))
             }
         }
     }
@@ -4135,14 +4337,20 @@ private struct FullPlayer: View {
         }
         .buttonStyle(PressStyle())
         .frame(maxWidth: compact ? nil : .infinity)
+        .scrollForVolume()
     }
 
     private func transport(_ symbol: String, _ label: String, command: String, scale: CGFloat) -> some View {
-        Button { m.control(command) } label: {
+        let direction = activities.swipeFeedback
+        let lit = (direction == .next && command == "next track") || (direction == .previous && command == "previous track")
+        return Button { m.control(command) } label: {
             Image(systemName: symbol)
                 .font(.system(size: (command == "playpause" ? 31 : 23) * scale, weight: .semibold))
                 .frame(width: (command == "playpause" ? 64 : 48) * scale, height: (command == "playpause" ? 64 : 48) * scale)
+                .foregroundStyle(lit ? m.palette.accent : .white)
                 .offset(x: symbol == "play.fill" ? 1.5 * scale : 0)
+                .offset(x: lit && !reduceMotion ? (direction == .next ? 4 : -4) : 0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: lit)
                 .contentShape(Rectangle())
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
         }
@@ -4373,6 +4581,22 @@ final class NotchPanel: NSPanel {
     }
 }
 
+// The drag pasteboard outlives a drag. Checkpoint it at press/release,
+// keeping idle pointer events off the pasteboard service.
+struct FileDragSession {
+    private var lastChange: Int
+    private var wasPressed = false
+
+    init(change: Int) { lastChange = change }
+
+    mutating func hasFiles(pressed: Bool, began: Bool, targeting: Bool,
+                           change: @autoclosure () -> Int, hasFile: @autoclosure () -> Bool) -> Bool {
+        defer { wasPressed = pressed }
+        if began || (!pressed && wasPressed) { lastChange = change() }
+        return pressed && !began && targeting && change() != lastChange && hasFile()
+    }
+}
+
 enum IslandHover {
     static let delay: TimeInterval = 0.175
 
@@ -4425,7 +4649,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
     let activities = IslandActivities()
-    private var swipe = TrackSwipe()
+    private let playbackScroll = PlaybackScroll()
+    private let sound = IslandSoundPanel()
     private var collapsedSwipeArea = NSRect.zero
     private var expandedSwipeArea = NSRect.zero
     private var activityButtonArea: (IslandActivity) -> NSRect = { _ in .zero }
@@ -4473,8 +4698,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         collapsedRect = NSRect(x: mid - g.cw / 2, y: top - 1, width: g.cw, height: 2)
         dragRect = NSRect(x: mid - g.cw / 2, y: top - g.notchH - 4, width: g.cw, height: g.notchH + 6)
         collapsedSwipeArea = NSRect(x: mid - g.cw / 2, y: top - g.notchH, width: g.cw, height: g.notchH + 1)
-        // Keep horizontal gestures out of the bottom row of scroll controls.
-        let playerHeight = g.notchH + 122   // cover, lyrics and their top padding
+        // Vertical adjustments are handled independently by the utility controls.
+        let playerHeight = g.oh
         expandedSwipeArea = NSRect(x: mid - g.ow / 2, y: top - playerHeight, width: g.ow, height: playerHeight + 1)
         activityButtonArea = { ActivityLayout($0, in: g).actionRect(at: CGPoint(x: mid, y: top)) }
         let idleWidth = min(g.notchW, 100)
@@ -4533,7 +4758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configureStudy()
         study.start()
         panel.contentView = NSHostingView(rootView: IslandView(m: model, study: study, activities: activities, companions: companions,
-                                                              g: g, timer: countdown, shelf: shelf, camera: camera, weather: weather))
+                                                              g: g, timer: countdown, sound: sound, shelf: shelf, camera: camera, weather: weather))
         panel.orderFrontRegardless()
         observeFullScreen()
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
@@ -4592,7 +4817,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             SnapPasteTool.screenshot()
         }
         NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard let self, event.window === self.panel else { return event }
+            guard let self, let window = event.window,
+                  window === self.panel || window === self.fullWindow else { return event }
             return self.handleSwipe(event) ? nil : event
         }
         // The collapsed island is normally click-through. Observe only the
@@ -4667,24 +4893,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleSwipe(_ event: NSEvent) -> Bool {
-        let point = NSEvent.mouseLocation
+        let window = event.window
+        let full = fullWindow != nil && window === fullWindow
         let area = model.expanded ? expandedSwipeArea : collapsedSwipeArea
-        let overPlayer = area.contains(point) && model.musicAppOpen && model.hasTrack
-            && model.page == .home && study.page == nil && study.preview == nil
-            && !model.receivingFiles && model.scrubProgress == nil
-            && (model.expanded ? model.showsNowPlaying : !model.hidesIndicators && activities.current == nil)
-            && NSEvent.pressedMouseButtons == 0 && event.modifierFlags.isDisjoint(with: [.control, .option, .command, .shift])
-            && activities.swipesEnabled
-        let wasCaptured = swipe.capturesScroll
-        if let direction = swipe.consume(inside: overPlayer, phase: event.phase,
-                                         momentum: !event.momentumPhase.isEmpty,
-                                         precise: event.hasPreciseScrollingDeltas,
-                                         inverted: event.isDirectionInvertedFromDevice,
-                                         x: event.scrollingDeltaX, y: event.scrollingDeltaY) {
+        let overIsland = area.contains(NSEvent.mouseLocation) && model.page == .home
+            && study.page == nil && !model.receivingFiles
+            && (model.expanded ? model.showsNowPlaying : !model.hidesIndicators && activities.current == nil && study.preview == nil)
+        let canPlay = model.hasTrack && model.musicAppOpen && (full ? !closingLyrics : overIsland)
+        let localControls = full ? !closingLyrics : window === panel && model.expanded
+            && model.page == .home && study.page == nil && !model.receivingFiles
+        let allowed = (canPlay || localControls) && NSEvent.pressedMouseButtons == 0
+            && event.modifierFlags.isDisjoint(with: [.control, .option, .command, .shift])
+        var region: PlaybackRegion.Marker?
+        if allowed, localControls, let window, !window.ignoresMouseEvents,
+           event.phase.contains(.began) || event.phase.isEmpty {
+            region = PlaybackRegion.Marker.at(event.locationInWindow, in: window)
+        }
+        let action = playbackScroll.route(model: model, bar: region, canSkip: canPlay && activities.swipesEnabled,
+            allowed: allowed, phase: event.phase, momentum: !event.momentumPhase.isEmpty,
+            precise: event.hasPreciseScrollingDeltas, inverted: event.isDirectionInvertedFromDevice,
+            x: event.scrollingDeltaX, y: event.scrollingDeltaY)
+        switch action {
+        case .pass: return false
+        case .handled: break
+        case .seek(let seconds): model.seek(to: seconds)
+        case .volume(let points): sound.scroll(by: points)
+        case .skip(let direction):
             model.control(direction == .next ? "next track" : "previous track")
             activities.showSwipe(direction)
         }
-        return swipe.capturesScroll || (overPlayer && wasCaptured && !event.phase.contains(.began))
+        return true
     }
 
     @objc private func closePrivatePage() {
@@ -4809,7 +5047,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.hasShadow = false
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         w.onClose = { [weak self] in self?.closeFull() }
-        let view = FullLyricsView(m: model, topInset: s.safeAreaInsets.top, onClose: { [weak self] in self?.closeFull() })
+        let view = FullLyricsView(m: model, topInset: s.safeAreaInsets.top, activities: activities, sound: sound, onClose: { [weak self] in self?.closeFull() })
         let host = NSHostingView(rootView: view)
         host.sizingOptions = []
         w.contentView = host
@@ -4831,6 +5069,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func closeFull() {
         guard let w = fullWindow, !closingLyrics else { return }
         closingLyrics = true
+        playbackScroll.cancel()
         model.cancelTaps()
         setOpen(false)
         let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.0 : 0.22
@@ -4853,7 +5092,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private var lastDragChange = NSPasteboard(name: .drag).changeCount
+    private let dragBoard = NSPasteboard(name: .drag)
+    private lazy var dragSession = FileDragSession(change: dragBoard.changeCount)
 
     func update(at p: NSPoint = NSEvent.mouseLocation, event: NSEvent.EventType? = nil,
                 buttons: Int = NSEvent.pressedMouseButtons, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -4861,10 +5101,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The drag pasteboard retains old file URLs after mouse-up.
         // Only wake the collapsed panel for a new drag. SwiftUI handles
         // actual drop targeting when the panel is already open.
-        let board = NSPasteboard(name: .drag)
-        if buttons & 1 == 0 || event == .leftMouseDown { lastDragChange = board.changeCount }
-        let dragging = buttons & 1 != 0 && (model.fileDrag || (!model.expanded && dragRect.contains(p)))
-            && board.changeCount != lastDragChange && board.types?.contains(.fileURL) == true
+        if buttons & 1 == 0 || event == .leftMouseDown {
+            // SwiftUI can remove a drop target without delivering drag exit.
+            if model.receivingFiles { model.endFileDrag() }
+        }
+        let dragging = dragSession.hasFiles(pressed: buttons & 1 != 0, began: event == .leftMouseDown,
+            targeting: model.fileDrag || (!model.expanded && dragRect.contains(p)),
+            change: dragBoard.changeCount, hasFile: dragBoard.types?.contains(.fileURL) == true)
         if model.fileDrag != dragging { model.fileDrag = dragging }
 
         let musicAppOpen = model.musicAppOpen
@@ -4944,8 +5187,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             camera.stop()
             if study.page != nil { study.close() } else { study.hoverPreview(false) }
             model.page = .home
-            model.fileDrag = false
+            model.endFileDrag()
         }
+        if model.expanded != open { playbackScroll.cancel() }
         model.expanded = open
         panel.setOverlayHidden(model.overlayHidden)
         panel.ignoresMouseEvents = !open

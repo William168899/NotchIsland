@@ -95,21 +95,43 @@ if [[ "$repair" == yes && "${NOTCHISLAND_REPAIR:-0}" != 1 ]]; then
     fail "This installation needs repair. Open Notcha Setup and choose Back Up and Repair."
 fi
 
+# Building from source and verifying a ZIP can take time. A Finder move or
+# another app can change one of these paths after the initial checks.
+installation_entries() {
+    local entry
+    for entry in "$APP" "$DEST" "$OLD" "$PLIST"; do
+        if exists "$entry"; then stat -f '%d:%i' "$entry" || return 1
+        else echo missing; fi
+    done
+}
+original_entries="$(installation_entries)"
+
+place_new() {
+    # mv -n can succeed without moving anything. Check the source as well.
+    ! exists "$2" && mv -n "$1" "$2" && ! exists "$1"
+}
+
 stop_installed() {
     local state loaded=no
+    [[ "$(installation_entries)" == "$original_entries" ]] || conflict
     # Loaded jobs can outlive their on-disk plist. Check the actual owner
     # before asking any app to quit, including when the plist still exists.
     if state="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)"; then
         [[ "$(awk '/^[[:space:]]*program = / { sub(/^[[:space:]]*/, ""); print; exit }' <<< "$state")" == "program = ${previous:-$BIN}" ]] ||
             fail "Quit the current Notcha session, then run Setup again."
         loaded=yes
+        resume_job=yes
     fi
     if [[ -n "$staged_owner" && -x "$staged_owner" && -x "$BIN" ]]; then
         "$staged_owner" --request-setup-quit || true
     fi
     if [[ "$loaded" == yes ]]; then
-        launchctl bootout "$DOMAIN/$LABEL" ||
+        if ! launchctl bootout "$DOMAIN/$LABEL"; then
+            # The owner may already have honored the graceful quit request.
+            # Kickstart without -k leaves a still-running session alone.
+            launchctl kickstart "$DOMAIN/$LABEL" 2>/dev/null || true
             fail "Couldn’t unload the Notcha login item. Log out and back in, then run Setup again."
+        fi
     fi
     if ! stop_helpers; then
         if [[ -f "$PLIST" ]]; then launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || true; fi
@@ -173,6 +195,14 @@ codesign --verify --deep --strict "$bundle"
 staged_owner="$bundle/Contents/MacOS/NotchIsland"
 new_version=$(plutil -extract CFBundleShortVersionString raw -o - "$bundle/Contents/Info.plist")
 valid_version "$new_version" || fail "The new app version could not be verified."
+# A confirmed in-app update is valid only for the pair the user saw.
+# Recheck under the installer lock before asking the running app to stop.
+if [[ -n "${NOTCHA_UPDATE_FROM:-}" || -n "${NOTCHA_UPDATE_TO:-}" ]]; then
+    [[ "$mode" == --prebuilt && "$fresh" == no && "$repair" == no && "$APP" == "$DEST" &&
+       -n "$installed_version" && "$installed_version" == "${NOTCHA_UPDATE_FROM:-}" &&
+       "$new_version" == "${NOTCHA_UPDATE_TO:-}" ]] && newer_version "$new_version" "$installed_version" ||
+        fail "The installed version changed. Check for updates again."
+fi
 if [[ -n "$installed_version" ]] && newer_version "$installed_version" "$new_version"; then
     [[ "${NOTCHISLAND_DOWNGRADE_FROM:-}" == "$installed_version" ]] ||
         fail "Version $installed_version is newer than $new_version. Use the latest Setup or explicitly confirm the downgrade."
@@ -233,29 +263,46 @@ fi
 # Move each original independently. Rollback also handles a missing job
 # or executable, and a failure between any two moves.
 moved=no
+committed=no
+resume_job=no
 rollback() {
-    local code=$?
+    local code=$? blocked=no
     trap - EXIT
-    if [[ "$code" -ne 0 ]]; then
+    trap '' HUP INT TERM
+    # Bash can report the last successful command's status to EXIT when
+    # interrupted during a move. Only the readiness handshake commits an update.
+    if [[ "$committed" != yes ]]; then
+        if [[ "$code" == 0 ]]; then code=1; fi
         if [[ "$moved" == yes ]]; then
-            if exists "$PLIST"; then
+            if ! exists "$STAGING/job.plist" && exists "$PLIST"; then
                 launchctl bootout "$DOMAIN" "$PLIST" 2>/dev/null || true
                 APP="$DEST" BIN="$DEST/Contents/MacOS/NotchIsland" stop_helpers || true
                 mv "$PLIST" "$STAGING/failed.plist"
             fi
-            if exists "$OLD"; then mv "$OLD" "$STAGING/failed-link"; fi
-            if exists "$DEST"; then mv "$DEST" "$STAGING/failed.app"; fi
+            if ! exists "$STAGING/NotchIsland" && exists "$OLD"; then mv "$OLD" "$STAGING/failed-link"; fi
+            if ! exists "$bundle" && exists "$DEST"; then mv "$DEST" "$STAGING/failed.app"; fi
         fi
-        if exists "$STAGING/old.app"; then mv "$STAGING/old.app" "$APP"; fi
-        if exists "$STAGING/old-link"; then mv "$STAGING/old-link" "$OLD"; fi
-        if exists "$STAGING/old.plist"; then mv "$STAGING/old.plist" "$PLIST"; fi
-        if exists "$PLIST"; then launchctl bootstrap "$DOMAIN" "$PLIST" || true; fi
+        if exists "$STAGING/old.app"; then place_new "$STAGING/old.app" "$APP" || blocked=yes; fi
+        if exists "$STAGING/old-link"; then place_new "$STAGING/old-link" "$OLD" || blocked=yes; fi
+        if exists "$STAGING/old.plist"; then place_new "$STAGING/old.plist" "$PLIST" || blocked=yes; fi
+        if [[ "$blocked" == yes ]]; then
+            echo "A destination changed during Setup. Unrestored originals are safe in $STAGING." >&2
+            rm -f -- "$lock"
+            exit "$code"
+        fi
+        if [[ "$resume_job" == yes ]] && exists "$PLIST"; then
+            launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || launchctl kickstart "$DOMAIN/$LABEL" 2>/dev/null || true
+        fi
     fi
     rm -rf -- "$STAGING"
     rm -f -- "$lock"
     exit "$code"
 }
 
+trap rollback EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [[ "$fresh" == no ]]; then
     if [[ "${NOTCHISLAND_REVIEW_AFTER_UPDATE:-0}" == 1 || "$repair" == yes ]]; then
         plutil -insert EnvironmentVariables.NOTCHISLAND_REVIEW_ID -string "$(/usr/bin/uuidgen)" "$STAGING/job.plist"
@@ -267,7 +314,7 @@ else
     fi
     plutil -insert EnvironmentVariables.NOTCHISLAND_SETUP_ID -string "$(/usr/bin/uuidgen)" "$STAGING/job.plist"
 fi
-trap rollback EXIT
+[[ "$(installation_entries)" == "$original_entries" ]] || conflict
 if [[ "$fresh" == no ]]; then
     if exists "$OLD"; then mv "$OLD" "$STAGING/old-link"; fi
     if exists "$APP"; then mv "$APP" "$STAGING/old.app"; fi
@@ -275,9 +322,9 @@ if [[ "$fresh" == no ]]; then
 fi
 if exists "$DEST"; then conflict; fi
 moved=yes
-mv "$bundle" "$DEST"
-mv "$STAGING/NotchIsland" "$OLD"
-mv "$STAGING/job.plist" "$PLIST"
+place_new "$bundle" "$DEST" || conflict
+place_new "$STAGING/NotchIsland" "$OLD" || conflict
+place_new "$STAGING/job.plist" "$PLIST" || conflict
 launchctl bootstrap "$DOMAIN" "$PLIST" || fail "Allow Notcha under System Settings → General → Login Items & Extensions, then run Setup again."
 # Require the live PID to acknowledge a mounted island AND both XPC services.
 # The random staging path exists only during this particular installation.
@@ -288,6 +335,7 @@ for ((attempt=0; attempt<45; ++attempt)); do
     if [[ -n "$pid" && "$pid" == "$previous_pid" && -f "$STAGING/ready" && ! -L "$STAGING/ready" &&
           "$(cat "$STAGING/ready")" == "$pid" ]]; then
         plutil -remove EnvironmentVariables.NOTCHISLAND_READY_ID "$PLIST"
+        committed=yes
         echo "Notcha is running and will start at login."
         exit 0
     fi

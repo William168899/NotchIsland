@@ -15,6 +15,9 @@ if ! (cd "$release" && shasum -a 256 Notcha-Setup.zip | cmp -s - Notcha-Setup.zi
     exit 1
 fi
 echo "PASS Notcha-Setup.zip checksum."
+if [[ "${2:-}" == --notarized || -e "$release/Notcha-Setup.zip.sig" ]]; then
+    bash packaging/sign-update.sh --verify "$release"
+fi
 verify_distribution() {
     local details
     details=$(codesign -dvvv "$1" 2>&1)
@@ -33,6 +36,9 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/NotchTest.XXXXXXXX")"
 # from a temporary test folder. On macOS /var can point to /private/var.
 work="$(cd "$work" && pwd -P)"
 trap 'rm -rf -- "$work"' EXIT
+source packaging/sources.sh
+swiftc "${strict_flags[@]}" -parse-as-library UpdateTrust.swift UpdateHandoff.swift UpdatePackage.swift Tests/UpdateChecks.swift -o "$work/update-checks"
+"$work/update-checks" --package "$release/Notcha-Setup.zip" "$version"
 export HOME="$work/Space & Test"
 export PATH="$work:/usr/bin:/bin:/usr/sbin:/sbin"
 mkdir "$HOME"
@@ -159,6 +165,18 @@ grep -q 'still loaded' "$work/expected"
 [[ -e "$HOME/active" && ! -e "$installed" && ! -e "$job" ]]
 rm "$HOME/active"
 echo "PASS a fresh install leaves an existing login job alone."
+# Simulate a Finder move after validation, between the app and link moves.
+if bash -c '
+    mv() {
+        command mv "$@" || return
+        if [[ "${!#}" == "$DEST" ]]; then echo preserve > "$OLD"; fi
+    }
+    source "$0" --prebuilt "$1"
+' "$script" "$payload" 2>"$work/expected"; then exit 1; fi
+grep -q 'unrecognized file' "$work/expected"
+[[ ! -L "$legacy" && "$(cat "$legacy")" == preserve && ! -e "$installed" && ! -e "$job" ]]
+rm "$legacy"
+echo "PASS late destination collision keeps the unrelated file and rolls back only Setup's moves."
 touch "$HOME/fail-next"
 if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
 [[ ! -e "$HOME/fail-next" && ! -e "$installed" && ! -e "$HOME/Library/Caches/com.local.notchisland.setup.lock" ]]
@@ -211,6 +229,34 @@ if plutil -extract EnvironmentVariables.NOTCHISLAND_SETUP_ID raw -o - "$job" >/d
     exit 1
 fi
 echo "PASS first install opens the guide, upgrades preserve preferences."
+# Reproduce interruption after each of the three original moves and three
+# replacements. Only the isolated installer subprocess signals itself.
+cp "$job" "$work/before-interrupt.plist"
+before_app="$(stat -f %i "$installed")"
+before_link="$(stat -f %i "$legacy")"
+for step in 1 2 3 4 5 6; do
+    if bash -c '
+        step=$2
+        moves=0
+        mv() {
+            command mv "$@" || return
+            moves=$((moves + 1))
+            if [[ "$moves" == "$step" ]]; then
+                touch "$HOME/interrupted"
+                kill -TERM "$$"
+            fi
+        }
+        source "$0" --prebuilt "$1"
+    ' "$script" "$payload" "$step" 2>"$work/expected"; then exit 1; fi
+    [[ -f "$HOME/interrupted" && -e "$HOME/active" && ! -e "$lock" ]]
+    rm "$HOME/interrupted"
+    [[ "$(stat -f %i "$installed")" == "$before_app" && "$(stat -f %i "$legacy")" == "$before_link" ]]
+    [[ -L "$legacy" && "$legacy" -ef "$bin" ]]
+    cmp "$job" "$work/before-interrupt.plist"
+    cmp "$player" "$bin"
+    check_standalone
+done
+echo "PASS interrupted upgrades restore the previous app, link and login job at all six moves."
 touch "$HOME/wrong-job"
 if bash "$script" remove 2>"$work/expected"; then exit 1; fi
 grep -q 'Quit the current Notcha session' "$work/expected"
@@ -274,6 +320,24 @@ echo "PASS NotchIsland to Notcha rename, collision protection, rollback and logi
     done
 )
 echo "PASS both macOS temporary paths for every helper, mismatches and standalone exclusions."
+# Exercise the one-click version guard under the setup lock.
+for previous in "$version" "0.0.1"; do
+    if NOTCHA_UPDATE_FROM="$previous" NOTCHA_UPDATE_TO="$version" bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+    grep -q 'installed version changed' "$work/expected"
+    [[ -e "$HOME/active" ]]
+    cmp "$player" "$bin"
+done
+plutil -replace CFBundleShortVersionString -string 0.0.1 "$installed/Contents/Info.plist"
+touch "$HOME/fail-next"
+if NOTCHA_UPDATE_FROM=0.0.1 NOTCHA_UPDATE_TO="$version" bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi
+[[ -e "$HOME/active" && "$(plutil -extract CFBundleShortVersionString raw -o - "$installed/Contents/Info.plist")" == 0.0.1 ]]
+NOTCHA_UPDATE_FROM=0.0.1 NOTCHA_UPDATE_TO="$version" bash "$script" --prebuilt "$payload"
+cmp "$player" "$bin"
+for marker in NOTCHISLAND_SETUP_ID NOTCHISLAND_REVIEW_ID; do
+    if plutil -type "EnvironmentVariables.$marker" "$job" >/dev/null 2>&1; then exit 1; fi
+done
+check_standalone
+echo "PASS in-app version guard, failed update rollback and retry without setup prompts."
 # A failed upgrade must leave the prior bundle, job and link together.
 touch "$HOME/no-reply"
 if bash "$script" --prebuilt "$payload" 2>"$work/expected"; then exit 1; fi

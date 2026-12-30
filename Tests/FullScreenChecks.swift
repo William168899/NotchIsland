@@ -95,6 +95,26 @@ import AppKit
     precondition(!state.active && !state.confirmingExit)
     print("PASS native, video, raised player, tiled, maximized desktop, secondary display and Space transitions")
 
+    var fileDrag = FileDragSession(change: 12)
+    var checks = 0, types = 0, sequence = 12
+    func checkSequence() -> Int { checks += 1; return sequence }
+    func checkTypes() -> Bool { types += 1; return true }
+    func receivesFile(_ pressed: Bool, began: Bool = false, over: Bool = true) -> Bool {
+        fileDrag.hasFiles(pressed: pressed, began: began, targeting: over,
+                          change: checkSequence(), hasFile: checkTypes())
+    }
+    for _ in 0..<500 { precondition(!receivesFile(false)) }
+    precondition(checks == 0 && types == 0)
+    precondition(!receivesFile(true, began: true, over: false))
+    precondition(!receivesFile(true) && types == 0)
+    sequence += 1
+    precondition(!receivesFile(true, over: false))
+    precondition(receivesFile(true) && types == 1)
+    precondition(!receivesFile(false))
+    precondition(!receivesFile(true) && types == 1)
+    precondition(!receivesFile(false))
+    print("PASS 500 idle polls without pasteboard requests, new file drag and stale file rejection")
+
     var hover = IslandHover.idle
     let zone = NSRect(x: 612, y: 981, width: 288, height: 2)
     let drag = NSRect(x: 612, y: 946, width: 288, height: 38)

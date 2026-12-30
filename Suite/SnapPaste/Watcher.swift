@@ -77,6 +77,8 @@ final class ScreenshotWatcher: @unchecked Sendable {
 
     private func fail(_ code: Int32) {
         detach()
+        for id in pending.keys { emit(.expired(id)) }
+        pending.removeAll()
         if code != lastFailure { emit(.unavailable(code)) }
         lastFailure = code
     }

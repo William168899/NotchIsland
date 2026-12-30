@@ -163,6 +163,10 @@ import OSLog
             log.info("Screenshot copied")
         case .superseded:
             log.info("Kept newer clipboard")
+        case .expired:
+            if failedShot == shot { failedShot = nil; failure = nil }
+            if lastShot == shot { lastShot = nil; lastCopy = nil }
+            log.info("Skipped changed or unavailable screenshot")
         case .failed:
             failedShot = shot
             failure = "Couldn’t copy the screenshot"

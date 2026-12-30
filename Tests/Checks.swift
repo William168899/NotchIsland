@@ -14,10 +14,12 @@ import AVFoundation
         checkDisplayFit()
         checkFullScreenDisplay()
         checkPlayerPriority()
+        checkPlayerDetails()
         checkYouTubeMusic()
         checkYouTubeSeeking()
         checkCoverChanges()
         checkMusicRepairs()
+        checkPlaybackBoundaries()
         checkCamera()
         checkArtworkPalette()
         checkLargeCovers()
@@ -99,7 +101,8 @@ import AVFoundation
         precondition(queries.last?.first?.value == "Artist Song")
         precondition(Model.lyricQueries(title: "Song", artist: "Artist").count == 2)
         precondition(Model.broadLyricQuery(title: "Norwegian Forest (Remastered)", artist: "Wu Bai & China Blue")?.first?.value == "Norwegian Forest")
-        precondition(Model.broadLyricQuery(title: "Hi", artist: "Artist") == nil)
+        precondition(Model.broadLyricQuery(title: "Hi", artist: "Artist")?.first?.value == "Hi")
+        precondition(Model.broadLyricQuery(title: "雨", artist: "歌手")?.first?.value == "雨")
         precondition(Model.broadLyricQuery(title: "Song", artist: "") == nil)
         var candidate: [String: Any] = ["trackName": "挪威的森林 Norwegian Forest", "artistName": "伍佰 & China Blue", "duration": 390.138, "plainLyrics": "plain", "syncedLyrics": "[00:01.00]line"]
         let good = Model.confidentLyricsMatch(candidate, title: "Norwegian Forest", artist: "Wu Bai & China Blue", duration: 390)
@@ -128,6 +131,7 @@ import AVFoundation
             precondition((geometry.idleWidth - width) / 2 - 15 >= 68)
         }
         let timer = IslandTimer()
+        precondition(!timer.ticking)
         precondition(timer.customMinutes == 0 && timer.customSeconds == 0 && timer.displayTimer == nil)
         timer.start(seconds: 0)
         precondition(timer.timers.isEmpty)
@@ -140,6 +144,7 @@ import AVFoundation
         timer.resetDuration()
         precondition(timer.customMinutes == 0 && timer.customSeconds == 0)
         timer.start(seconds: 95)
+        precondition(timer.ticking)
         precondition(timer.displayTimer?.previewLabel == "1:35 left")
         timer.adding = true
         timer.customSeconds = 23
@@ -149,6 +154,7 @@ import AVFoundation
         timer.scrollMinutes(1)
         precondition(abs(timer.current!.deadline!.timeIntervalSince(before) - 60) < 0.001)
         timer.toggle()
+        precondition(!timer.ticking)
         timer.scrollMinutes(-1)
         precondition(!timer.running && timer.remaining == 95 && timer.displayTimer?.previewLabel == "Paused at 1:35")
         timer.scrollMinutes(-20)
@@ -188,7 +194,35 @@ import AVFoundation
         }
         precondition(abs(precision.current!.deadline!.timeIntervalSince(originalDeadline)) < 0.001)
         precision.removeCurrent()
+        precondition(!precision.ticking)
         print("PASS repeated pause and resume preserve fractional time")
+        let parallel = IslandTimer()
+        parallel.start(seconds: 3)
+        let firstTimer = parallel.current!
+        parallel.start(seconds: 60)
+        let otherTimer = parallel.current!
+        parallel.adding = true
+        parallel.customSeconds = 42
+        var alarms = 0
+        parallel.update(at: firstTimer.deadline!) { alarms += 1 }
+        precondition(alarms == 1 && parallel.adding && parallel.customSeconds == 42 && parallel.ticking)
+        parallel.dismissFinished(otherTimer.id)
+        precondition(parallel.timers.count == 2)
+        parallel.dismissFinished(firstTimer.id)
+        precondition(parallel.current?.id == otherTimer.id && parallel.adding && parallel.customSeconds == 42)
+        parallel.update(at: otherTimer.deadline!) { alarms += 1 }
+        parallel.dismissFinished(otherTimer.id)
+        precondition(!parallel.ticking && parallel.adding && parallel.customSeconds == 42 && alarms == 2)
+        print("PASS countdown ticker stops while idle and finishing a timer preserves the new duration")
+        let idle = Model(forLyricsCheck: ())
+        var rootChanges = 0, pulses = 0
+        let rootSubscription = idle.objectWillChange.sink { rootChanges += 1 }
+        let tickSubscription = idle.tickDates.dropFirst().sink { _ in pulses += 1 }
+        for i in 1...60 { idle.tickDates.send(Date(timeIntervalSinceReferenceDate: Double(i))) }
+        precondition(pulses == 60 && rootChanges == 0)
+        rootSubscription.cancel()
+        tickSubscription.cancel()
+        print("PASS 60 activity ticks without invalidating the entire model")
         let clock = PlaybackClock()
         let start = Date()
         var ticks = [Int]()
@@ -715,6 +749,39 @@ private func checkYouTubeLanding() {
     print("PASS distinct recordings, translated controls, seek evidence, LRC, cover retry, read grace, pause and zero duplicate player notifications")
 }
 
+@MainActor private func checkPlaybackBoundaries() {
+    let model = Model(forLyricsCheck: ())
+    var sample = Track(app: "Fixture", title: "Test", artist: "", playing: true, pos: 0, dur: 12,
+                       key: "first", musicLyrics: "[00:00]one two\n[00:08]next line")
+    model.applyForLyricsCheck(sample)
+    precondition(model.displayedPosition(at: sample.sampledAt.addingTimeInterval(-10)) == 0)
+    let line = model.lyrics[0]
+    precondition(model.stillShowing(line, at: 0, track: sample.key))
+    model.tapWord(at: sample.sampledAt.addingTimeInterval(0.5))
+    precondition(model.take != nil)
+    sample.pos = 1
+    model.applyForLyricsCheck(sample)
+    precondition(model.take != nil)
+    sample.pos = 9
+    model.applyForLyricsCheck(sample)
+    precondition(model.take == nil)
+    sample.playing = false
+    sample.pos = 39
+    model.applyForLyricsCheck(sample)
+    precondition(model.displayedPosition(at: .now) == sample.dur && model.clock.remaining == 0)
+    sample.pos = -3
+    model.applyForLyricsCheck(sample)
+    precondition(model.displayedPosition(at: .now) == 0 && model.clock.remaining == 12)
+    sample.key = "second"
+    model.applyForLyricsCheck(sample)
+    precondition(!model.stillShowing(line, at: 0, track: "first"))
+    precondition(model.stillShowing(line, at: 0, track: sample.key))
+    precondition(model.useLocalLyrics("[00:00]replacement"))
+    precondition(!model.stillShowing(line, at: 0, track: sample.key))
+    precondition(!model.stillShowing(line, at: 1, track: sample.key))
+    print("PASS bounded playback positions, external seek during timing and stale line actions")
+}
+
 @MainActor private func checkCoverChanges() {
     // Complete requests out of order, including one after the player quits.
     var pending: [CheckedContinuation<NSImage, Never>] = []
@@ -890,6 +957,19 @@ private func checkBeatRoutes() {
             model.beatSource(studyOpen: study, reduceMotion: reduced)
         }
         precondition(source() == player && source(true) == nil)
+        let cover = AlbumPalette(wash: .purple, edge: .teal, accent: .white)
+        model.palette = cover
+        model.showNormalNotch()
+        precondition(model.glassPalette(studyOpen: false) == cover && source() == nil)
+        precondition(model.glassPalette(studyOpen: true) == .graphite)
+        model.page = .clipboard
+        precondition(model.glassPalette(studyOpen: false) == .graphite)
+        model.page = .home
+        model.playing = false
+        precondition(model.glassPalette(studyOpen: false) == .graphite)
+        model.openNowPlaying()
+        precondition(model.glassPalette(studyOpen: false) == cover && source() == nil)
+        model.playing = true
         model.fullScreen = true
         model.expanded = false
         precondition(source() == nil)
@@ -1092,7 +1172,11 @@ private func checkArtworkPalette() {
     precondition(palette(blue, blue).wash == palette(blue, blue).edge)
     let accent = NSColor(two.accent).usingColorSpace(.sRGB)!
     precondition(accent.blueComponent > 0.98 && accent.redComponent > 0.58 && accent.redComponent < 0.91)
-    print("Passed artwork palette, complementary colors, transparency and monochrome checks.")
+    let meter = NSColor(two.meter).usingColorSpace(.sRGB)!
+    precondition(meter.brightnessComponent < accent.brightnessComponent && meter.blueComponent > 0.65)
+    precondition(abs(meter.hueComponent - accent.hueComponent) < 0.02 && meter.saturationComponent > accent.saturationComponent)
+    precondition(mono.meter != .white && palette(yellow, yellow).meter != two.meter)
+    print("Passed artwork palette, darker matching meter, complementary colors, transparency and monochrome checks.")
 }
 
 @MainActor private func checkChat() throws {

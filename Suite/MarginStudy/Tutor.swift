@@ -487,6 +487,13 @@ private struct ArithmeticLesson {
         }
         if let c = next, "√∛∜".contains(c), let op = Operation(rawValue: c) {
             position += 1
+            // Keep a bare sign inside the radical, without consuming an
+            // exponent or the next term. Even roots still reject negatives.
+            if let sign = next, sign == "-" || sign == "+" {
+                position += 1
+                let argument = try parseAtom()
+                return .unary(op, sign == "-" ? .negative(argument) : argument)
+            }
             return .unary(op, try parseAtom())
         }
         let start = position

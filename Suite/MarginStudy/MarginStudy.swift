@@ -620,9 +620,12 @@ private final class StudySession: ObservableObject {
     }
 
     func pasteImage() {
-        let pasteboard = NSPasteboard.general
         let imageTypes: [NSPasteboard.PasteboardType] = [.png, .tiff, .init(UTType.jpeg.identifier)]
-        guard let type = pasteboard.availableType(from: imageTypes), let data = pasteboard.data(forType: type) else {
+        let copy: Data? = ClipboardPrivacy.read(from: .general) { board in
+            guard let type = board.availableType(from: imageTypes) else { return nil }
+            return board.data(forType: type)
+        }
+        guard let data = copy else {
             invalidateReply()
             issue = "Copy an image first, then choose Paste Image."
             return
@@ -657,11 +660,8 @@ private final class StudySession: ObservableObject {
     @discardableResult
     func reviewCopiedQuestion() -> Bool {
         onAsk?()
-        let pasteboard = NSPasteboard.general
-        let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
-        guard pasteboard.types?.contains(concealed) != true,
-              let text = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty else {
+        let copy = ClipboardPrivacy.read(from: .general) { $0.string(forType: .string) }
+        guard let text = copy?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
             invalidateReply()
             issue = "Copy the practice question first, or paste it directly into the Question field."
             return false

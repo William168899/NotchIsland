@@ -67,17 +67,42 @@ struct BluetoothRoute: Equatable {
     // Match an address, when supplied, without retaining Bluetooth reports or
     // using a similarly named device's readings.
     var address: String? {
-        guard let match = uid.firstMatch(of: #/(?i)(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}/#) else { return nil }
-        return Self.normalize(String(match.output))
+        if let match = uid.firstMatch(of: #/(?i)(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}/#) {
+            return Self.normalize(String(match.output))
+        }
+        // Some routes use a compact address followed by ":output".
+        let prefix = uid.prefix(while: { $0.isHexDigit })
+        guard prefix.count == 12, uid.count == 12 || uid.dropFirst(12).first == ":" else { return nil }
+        return prefix.lowercased()
     }
 
     static func normalize(_ text: String) -> String {
         text.lowercased().filter { $0.isHexDigit }
     }
 
-    func levels(in json: Data) -> PodLevels {
+    // Renaming a pair can remove "AirPods" from both Core Audio identifiers.
+    // Use Apple Bluetooth product IDs only on a uniquely matched, connected
+    // device. A single battery percentage alone could also be a speaker.
+    private static func productFamily(_ properties: [String: Any]) -> String? {
+        func code(_ key: String) -> Int? {
+            if let n = properties[key] as? NSNumber { return n.intValue }
+            guard let text = (properties[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() else { return nil }
+            return text.hasPrefix("0x") ? Int(text.dropFirst(2), radix: 16) : Int(text)
+        }
+        guard let vendor = code("device_vendorID"), vendor == 0x004c || vendor == 0x05ac,
+              let product = code("device_productID") else { return nil }
+        switch product {
+        case 0x2002, 0x200f, 0x2013, 0x2019, 0x201b: return "AirPods"
+        case 0x200e, 0x2014, 0x2024, 0x2027: return "AirPods Pro"
+        case 0x200a, 0x201f, 0x202d: return "AirPods Max"
+        default: return nil
+        }
+    }
+
+    func snapshot(in json: Data) -> HeadphoneSnapshot? {
         guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
-              let radios = root["SPBluetoothDataType"] as? [[String: Any]] else { return PodLevels() }
+              let radios = root["SPBluetoothDataType"] as? [[String: Any]] else { return nil }
         var byName: [[String: Any]] = []
         var byAddress: [[String: Any]] = []
         let target = address
@@ -96,20 +121,26 @@ struct BluetoothRoute: Equatable {
             }
         }
         let matches = byAddress.isEmpty ? byName : byAddress
-        guard matches.count == 1, let device = matches.first else { return PodLevels() }
+        guard matches.count == 1, let device = matches.first else { return nil }
         func value(_ suffix: String) -> Int? { PodLevels.percent(device["device_batteryLevel" + suffix]) }
-        return PodLevels(left: value("Left"), right: value("Right"), caseLevel: value("Case"),
-                         combined: value("Main") ?? value("Single") ?? value(""))
+        let levels = PodLevels(left: value("Left"), right: value("Right"), caseLevel: value("Case"),
+                               combined: value("Main") ?? value("Single") ?? value(""))
+        return HeadphoneSnapshot(route: self, levels: levels, reportedFamily: Self.productFamily(device))
     }
 }
 
 struct HeadphoneSnapshot: Equatable {
     let route: BluetoothRoute
     var levels = PodLevels()
+    var reportedFamily: String?
     var family: String? {
-        if let family = route.family { return family }
+        if let family = reportedFamily ?? route.family { return family }
         if levels.left != nil || levels.right != nil || levels.caseLevel != nil { return "Earbuds" }
         return nil
+    }
+    var needsBatteryUpdate: Bool {
+        if family == "AirPods Max" { return levels.budLevel == nil }
+        return levels.left == nil || levels.right == nil || levels.caseLevel == nil
     }
     var symbol: String {
         switch family {
@@ -172,41 +203,91 @@ struct BluetoothOutputs: Equatable {
 // The output device may appear before it becomes the default, or before the
 // case posts a reading. Keep one presentation across these separate events.
 struct HeadphoneSession {
+    static let announcementDuration: TimeInterval = 6.5
     private(set) var outputs: BluetoothOutputs?
     private(set) var current: HeadphoneSnapshot?
     private(set) var pending = false
 
-    mutating func update(_ next: BluetoothOutputs) -> Bool {
+    private var lastAnnouncement: (uid: String, date: Date)?
+
+    mutating func update(_ next: BluetoothOutputs, now: Date = Date()) -> Bool {
         guard next != outputs else { return false }
         let old = outputs
         outputs = next
+        if let last = lastAnnouncement, !next.devices.contains(where: { $0.uid == last.uid }) {
+            lastAnnouncement = nil
+        }
         let added = next.devices.filter { device in
             old?.devices.contains(where: { $0.uid == device.uid }) != true
         }
-        let target = added.first(where: { $0.family != nil }) ?? next.selected
+        // If the selected device disappeared, macOS automatically routes
+        // audio back to a previously connected device. That is not a new pair.
+        let fallback = old?.selected.map { prior in
+            !next.devices.contains { $0.uid == prior.uid }
+        } ?? false
+        let selected = next.selected.flatMap { $0.uid != old?.selected?.uid && !fallback ? $0 : nil }
+        // Check a new, possibly renamed pair even if a speaker is still default.
+        // Keep that candidate through unrelated route reordering.
+        let newDevice = added.first(where: { $0.family != nil }) ?? added.first
+        let retained = next.devices.first { $0.uid == current?.route.uid }
+        let target = selected ?? newDevice ?? retained ?? next.selected
             ?? next.devices.first(where: { $0.family != nil }) ?? next.devices.first
-        guard current?.route != target else { return false }
-        pending = old != nil && target != nil && (added.contains { $0.uid == target?.uid }
-            || (next.selected != nil && old?.selected?.uid != next.selected?.uid))
-        current = target.map { HeadphoneSnapshot(route: $0) }
+        guard let target else {
+            let changed = current != nil
+            pending = false
+            current = nil
+            return changed
+        }
+        let attached = added.contains { $0.uid == target.uid }
+        // Core Audio may list a device first and make it the default a moment
+        // later. Coalesce those callbacks, but allow a later selection even if
+        // the device never disappeared from the list (automatic switching).
+        let recent = lastAnnouncement.map {
+            $0.uid == target.uid && now.timeIntervalSince($0.date) < Self.announcementDuration
+        } ?? false
+        let activating = old != nil && (attached || (selected != nil && !recent))
+        let same = current?.route.uid == target.uid
+        guard current?.route != target || (activating && !pending) else { return false }
+        pending = activating || (same && pending)
+        if same, !activating, let prior = current {
+            current = HeadphoneSnapshot(route: target, levels: prior.levels, reportedFamily: prior.reportedFamily)
+        } else {
+            current = HeadphoneSnapshot(route: target)
+        }
         return true
     }
 
-    mutating func apply(_ levels: PodLevels, to uid: String) {
-        guard current?.route.uid == uid else { return }
-        current?.levels = levels
+    mutating func apply(_ snapshot: HeadphoneSnapshot) {
+        guard var updated = current, updated.route.uid == snapshot.route.uid else { return }
+        // The case and earbuds can report at different times. Preserve earlier
+        // values only for the current connection.
+        updated.reportedFamily = snapshot.reportedFamily ?? updated.reportedFamily
+        let previous = updated.levels
+        updated.levels = PodLevels(left: snapshot.levels.left ?? previous.left,
+                                   right: snapshot.levels.right ?? previous.right,
+                                   caseLevel: snapshot.levels.caseLevel ?? previous.caseLevel,
+                                   combined: snapshot.levels.combined ?? previous.combined)
+        current = updated
     }
 
-    mutating func takeConnection() -> Bool {
-        guard pending, current?.family != nil else { return false }
+    mutating func finishLookup() { pending = false }
+
+    mutating func takeConnection(now: Date = Date()) -> Bool {
+        guard pending, let current, current.family != nil else { return false }
+        lastAnnouncement = (current.route.uid, now)
         pending = false
         return true
     }
 }
 
+protocol HeadphoneReport: AnyObject, Sendable {
+    func read(_ route: BluetoothRoute) -> HeadphoneSnapshot?
+    func cancel()
+}
+
 // Launch happens off the UI thread. Cancellation can race with launch, so
 // check it both before and immediately after starting the report.
-private final class HeadphoneReadings: @unchecked Sendable {
+private final class HeadphoneReadings: HeadphoneReport, @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var running: Process?
@@ -219,10 +300,10 @@ private final class HeadphoneReadings: @unchecked Sendable {
         if let task, task.isRunning { task.terminate() }
     }
 
-    func read(_ route: BluetoothRoute) -> PodLevels {
-        guard !lock.withLock({ cancelled }) else { return PodLevels() }
+    func read(_ route: BluetoothRoute) -> HeadphoneSnapshot? {
+        guard !lock.withLock({ cancelled }) else { return nil }
         defer { lock.withLock { running = nil } }
-        var levels = PodLevels()
+        var snapshot: HeadphoneSnapshot?
         let task = Process()
         let pipe = Pipe()
         task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
@@ -234,12 +315,14 @@ private final class HeadphoneReadings: @unchecked Sendable {
             if stop && task.isRunning { task.terminate() }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
-            guard !lock.withLock({ cancelled }) else { return PodLevels() }
-            if task.terminationStatus == 0 { levels = route.levels(in: data) }
+            guard !lock.withLock({ cancelled }) else { return nil }
+            if task.terminationStatus == 0 { snapshot = route.snapshot(in: data) }
         }
         // Fall back to the power service for devices with one combined battery.
-        guard levels.budLevel == nil, let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return levels }
+        var result = snapshot ?? HeadphoneSnapshot(route: route)
+        guard result.family != nil, result.levels.budLevel == nil,
+              let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return snapshot }
         for source in sources {
             guard let properties = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
                   let name = properties[kIOPSNameKey] as? String,
@@ -247,10 +330,10 @@ private final class HeadphoneReadings: @unchecked Sendable {
                   properties[kIOPSTypeKey] as? String != kIOPSInternalBatteryType,
                   let now = properties[kIOPSCurrentCapacityKey] as? Int,
                   let max = properties[kIOPSMaxCapacityKey] as? Int, max > 0, (0...max).contains(now) else { continue }
-            levels.combined = Int((Double(now) * 100 / Double(max)).rounded())
-            break
+            result.levels.combined = Int((Double(now) * 100 / Double(max)).rounded())
+            return result
         }
-        return levels
+        return snapshot
     }
 }
 
@@ -261,20 +344,22 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
     private var observers: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var deliver: ((HeadphoneSnapshot?, Bool) -> Void)?
     private var debounce: DispatchWorkItem?
+    private var settled: DispatchWorkItem?
     private var retry: DispatchWorkItem?
     private var serial = UUID()
-    private var reading = false
     private var awake = true
-    private var lastRead = Date.distantPast
     private var nextScan = Date.distantPast
     private let queue = DispatchQueue(label: "notchisland.headphones", qos: .utility)
-    private var report: HeadphoneReadings?
+    private var report: (any HeadphoneReport)?
+    private let makeReport: () -> any HeadphoneReport
     private let readOutputs: () -> BluetoothOutputs
     private let registerListeners: Bool
     var monitoring: Bool { deliver != nil }
 
-    init(outputs: @escaping () -> BluetoothOutputs = BluetoothOutputs.read, registerListeners: Bool = true) {
+    init(outputs: @escaping () -> BluetoothOutputs = BluetoothOutputs.read, registerListeners: Bool = true,
+         makeReport: @escaping () -> any HeadphoneReport = { HeadphoneReadings() }) {
         self.readOutputs = outputs
+        self.makeReport = makeReport
         self.registerListeners = registerListeners
         super.init()
     }
@@ -299,6 +384,7 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
     func stop() {
         deliver = nil
         debounce?.cancel()
+        settled?.cancel()
         cancelReport()
         for (var address, listener) in observers {
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
@@ -320,12 +406,19 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
         debounce?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.scan() }
         debounce = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        // The device list can change before the output stream becomes alive.
+        // Do one cheap Core Audio follow-up instead of waiting for the watchdog.
+        settled?.cancel()
+        let followUp = DispatchWorkItem { [weak self] in self?.scan() }
+        settled = followUp
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.25, execute: followUp)
     }
 
     func sleep() {
         awake = false
         debounce?.cancel()
+        settled?.cancel()
         cancelReport()
     }
 
@@ -333,9 +426,8 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
         report?.cancel()
         report = nil
         retry?.cancel()
+        retry = nil
         serial = UUID()
-        reading = false
-        lastRead = .distantPast
     }
 
     func wake() {
@@ -351,10 +443,16 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
         guard monitoring, awake else { return }
         nextScan = Date().addingTimeInterval(observers.count == 2 ? 60 : 4)
         if session.update(readOutputs()) {
-            cancelReport()
+            let connected = session.pending
+            // A name or model update on the same route must not cancel a
+            // battery lookup for a card that is already on screen.
+            if connected || current?.route.uid != session.current?.route.uid { cancelReport() }
             publish()
+            if connected { readLevels(onConnect: true) }
+        } else if session.pending && retry == nil {
+            // A lookup for a newly connected pair may have been paused by sleep.
+            readLevels(onConnect: true)
         }
-        if lastRead == .distantPast { readLevels(onConnect: true) }
     }
 
     private func publish() {
@@ -364,28 +462,33 @@ final class HeadphoneMonitor: NSObject, ObservableObject {
     }
 
     private func readLevels(onConnect: Bool = false) {
-        guard monitoring, awake, !reading, let route = current?.route, route.family != nil else { return }
-        lastRead = Date()
-        reading = true
+        // The local report is also how we identify a custom-named pair. Only
+        // look it up for a new connection, never continuously or at launch.
+        guard monitoring, awake, report == nil, let route = current?.route else { return }
         let ticket = serial
-        let job = HeadphoneReadings()
+        let job = makeReport()
         report = job
         queue.async { [weak self] in
-            let levels = job.read(route)
+            let snapshot = job.read(route)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.serial == ticket, self.awake, self.monitoring else { return }
                 self.report = nil
-                self.reading = false
-                self.session.apply(levels, to: route.uid)
+                if let snapshot { self.session.apply(snapshot) }
                 self.publish()
-                if onConnect && self.current?.family != nil && self.current?.family != "AirPods Max"
-                    && (levels.left == nil || levels.right == nil || levels.caseLevel == nil) {
+                // The connected record, model or case may lag Core Audio.
+                // Retry once. An ordinary named speaker still never gets a card.
+                let identified = self.current?.family != nil
+                let stillResolving = snapshot?.levels.values.isEmpty ?? true
+                if onConnect && self.current?.needsBatteryUpdate == true && (identified || stillResolving) {
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, self.serial == ticket else { return }
+                        self.retry = nil
                         self.readLevels()
                     }
                     self.retry = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.25, execute: work)
+                } else {
+                    self.session.finishLookup()
                 }
             }
         }
@@ -501,7 +604,6 @@ struct AirPodsAlert: View {
                 }
                 .padding(.horizontal, 18)
                 .frame(height: geometry.activityStrip)
-                .background(.black.opacity(0.5))
             } else {
                 let width = ActivityLayout.airPodsWidth(in: geometry)
                 let wing = (width - geometry.notchW) / 2 - 19

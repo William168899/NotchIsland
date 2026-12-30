@@ -7,6 +7,6 @@ if [[ "$(stat -f %u /dev/console)" != "$(id -u)" ]]; then
     [[ "${1:-}" != --required ]] || exit 1
     exit 0
 fi
-for check in guide-window mirror-window menu-bar youtube-window study-view fullscreen-window; do
+for check in guide-window mirror-window menu-bar youtube-window study-view activity-window fullscreen-window update-launch; do
     bash Tests/run.sh "--$check"
 done

@@ -245,6 +245,26 @@ func mark(_ url: URL, enabled: Bool = true) throws {
     recovery.check()
     try waitFor("Folder recovered") { recovered }
     print("PASS  Unavailable folder and automatic recovery")
+    do {
+        let path = folder.appendingPathComponent("Queued.png")
+        for change in ["replaced", "edited", "unmarked", "deleted"] {
+            try sample.write(to: path, options: .atomic)
+            try mark(path)
+            let captured = Capture(url: path)!
+            session.begin(captured)
+            let payload = ImagePayload.read(captured)!
+            let before = board.changeCount
+            switch change {
+            case "replaced": try sample.write(to: path, options: .atomic); try mark(path)
+            case "edited": try fixture(32, 38).write(to: path)
+            case "unmarked": try mark(path, enabled: false)
+            default: try FileManager.default.removeItem(at: path)
+            }
+            let outcome = session.finish(captured, payload)
+            try expect(outcome == .expired && board.changeCount == before, "Do not copy a \(change) screenshot after decoding")
+        }
+    }
+    print("PASS  Queued screenshot replaced, edited, unmarked or deleted leaves the clipboard intact")
     let full = try fixture(3024, 1964)
     let beganFull = Date()
     let fullPayload = ImagePayload.decode(full)

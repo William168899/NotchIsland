@@ -53,7 +53,7 @@ jobs:
           test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
           mkdir -p "$RUNNER_TEMP/notarized"
           gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/notarized" \
-            --pattern Notcha-Setup.zip --pattern Notcha-Setup.zip.sha256
+            --pattern Notcha-Setup.zip --pattern Notcha-Setup.zip.sha256 --pattern Notcha-Setup.zip.sig
       - name: Check Apple's tickets, architectures, signatures, version and recovery
         run: |
           bash packaging/test.sh "$RUNNER_TEMP/notarized" --notarized
@@ -64,8 +64,8 @@ jobs:
         run: |
           test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
           gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/second-check" \
-            --pattern Notcha-Setup.zip --pattern Notcha-Setup.zip.sha256
-          for asset in Notcha-Setup.zip Notcha-Setup.zip.sha256; do
+            --pattern Notcha-Setup.zip --pattern Notcha-Setup.zip.sha256 --pattern Notcha-Setup.zip.sig
+          for asset in Notcha-Setup.zip Notcha-Setup.zip.sha256 Notcha-Setup.zip.sig; do
             cmp "$RUNNER_TEMP/notarized/$asset" "$RUNNER_TEMP/second-check/$asset"
           done
           gh release edit "$GITHUB_REF_NAME" --draft=false \

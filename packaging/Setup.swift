@@ -130,6 +130,8 @@ struct SetupJob: Sendable {
     let review: Bool
     let repair: Bool
     let downgradeFrom: String?
+    var expectedCurrent: String? = nil
+    var expectedTarget: String? = nil
 
     func run() throws {
         let task = Process()
@@ -139,6 +141,10 @@ struct SetupJob: Sendable {
                             "NOTCHISLAND_REVIEW_AFTER_UPDATE": review ? "1" : "0",
                             "NOTCHISLAND_REPAIR": repair ? "1" : "0",
                             "NOTCHISLAND_DOWNGRADE_FROM": downgradeFrom ?? ""]
+        if let expectedCurrent, let expectedTarget {
+            task.environment?["NOTCHA_UPDATE_FROM"] = expectedCurrent
+            task.environment?["NOTCHA_UPDATE_TO"] = expectedTarget
+        }
         let errors = Pipe()
         task.standardError = errors
         task.standardOutput = FileHandle.nullDevice
@@ -206,6 +212,20 @@ final class Setup: NSObject, NSApplicationDelegate {
         let plan: SetupPlan
         do { plan = try SetupPlan.inspect(home: home, player: player, version: version) }
         catch { showError(error); return }
+        if CommandLine.arguments.dropFirst().first == UpdateHandoff.flag {
+            guard plan.updating, !plan.repair, !plan.downgrade,
+                  let current = plan.current, let old = SetupPlan.version(current),
+                  let new = SetupPlan.version(version), old.lexicographicallyPrecedes(new),
+                  let handoff = UpdateHandoff.accept(arguments: CommandLine.arguments, installed: current,
+                                                       target: version, home: home, bundle: Bundle.main.bundleURL) else {
+                NSApp.terminate(nil)
+                return
+            }
+            let job = SetupJob(script: script, player: player, home: home, removing: false, review: false,
+                               repair: false, downgradeFrom: nil, expectedCurrent: current, expectedTarget: version)
+            apply(job, plan: plan, handoff: handoff)
+            return
+        }
         let prompt = NSAlert()
         prompt.messageText = plan.downgrade ? "Open an older version?" : plan.repair ? "Repair Notcha?" :
             plan.updating ? "Update Notcha?" : "Install Notcha?"
@@ -223,7 +243,7 @@ final class Setup: NSObject, NSApplicationDelegate {
         if plan.updating && !plan.repair {
             prompt.showsSuppressionButton = true
             prompt.suppressionButton?.title = "Open setup guide after updating"
-            prompt.suppressionButton?.state = .on
+            prompt.suppressionButton?.state = .off
         }
         prompt.addButton(withTitle: plan.action)
         prompt.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
@@ -243,11 +263,33 @@ final class Setup: NSObject, NSApplicationDelegate {
         let review = !removing && (!plan.updating || plan.repair || prompt.suppressionButton?.state == .on)
         let job = SetupJob(script: script, player: player, home: home, removing: removing, review: review,
                            repair: plan.repair, downgradeFrom: plan.downgrade ? plan.current : nil)
+        apply(job, plan: plan)
+    }
+
+    private func apply(_ job: SetupJob, plan: SetupPlan, handoff: UpdateHandoff? = nil) {
+        let version = plan.incoming
+        let removing = job.removing
+        let review = job.review
         busy = true
         showProgress(removing ? "Removing Notcha…" : plan.repair ? "Backing up and repairing the island…" :
                      "Installing and checking the island and its built-in services…")
         Task { @MainActor in
             let result = await Task.detached(priority: .userInitiated) { try job.run() }.result
+            // An in-app update owns only its private staging directory.
+            // Never scan Downloads, change preferences or force setup again.
+            if let handoff {
+                self.busy = false
+                self.progress?.orderOut(nil)
+                self.progress = nil
+                if case .failure(let error) = result {
+                    handoff.discard()
+                    self.showError(error)
+                } else {
+                    handoff.discard()
+                    NSApp.terminate(nil)
+                }
+                return
+            }
             var cleanupFailures = 0
             if case .success = result, !removing, !plan.downgrade {
                 let cleanup = SetupCleanup(home: home, installer: Bundle.main.bundleURL, version: version)
