@@ -22,20 +22,31 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Verify release tag, illustrated guide and build targets
+      - name: Verify release version, illustrated guide and build targets
+        env:
+          PUBLISH_DRAFT: ${{ inputs.publish_draft }}
         run: |
-          test "$GITHUB_REF_TYPE" = tag
-          bash packaging/release-notes.sh "$GITHUB_REF_NAME" >/dev/null
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            # Allow a read-only test of main before cutting a release tag.
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$GITHUB_REF" = refs/heads/main
+            test "$PUBLISH_DRAFT" = false
+            tag="v$(plutil -extract CFBundleShortVersionString raw -o - packaging/Player.plist)"
+          fi
+          bash packaging/release-notes.sh "$tag" >/dev/null
+          echo "BUILD_VERSION=${tag#v}" >> "$GITHUB_ENV"
           bash packaging/check-swift.sh
       - name: Build Apple silicon and Intel for testing
-        run: bash packaging/build.sh "${GITHUB_REF_NAME#v}"
+        run: bash packaging/build.sh "$BUILD_VERSION"
       - name: Test the archive and recovery with isolated login jobs
         run: bash packaging/test.sh
       - name: Exercise app windows in a logged-in session
         run: bash Tests/desktop.sh
 
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_draft
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && inputs.publish_draft
     needs: check
     runs-on: macos-26
     timeout-minutes: 25

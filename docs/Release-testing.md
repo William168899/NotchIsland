@@ -22,6 +22,8 @@ bash Tests/run.sh --player-performance
 - Check the matching release notes with `bash packaging/release-notes.sh v2.1.0`, substituting the intended tag. Verify that the README, both app versions and the links agree.
 - For a public download, follow [signing and notarization](../packaging/NOTARIZATION.md). Use the final extracted ZIP with `bash packaging/test.sh Release/notarized/2.1.0 --notarized`, substituting the version.
 
+Before tagging, run **Actions → Check and publish Mac installer → Run workflow** on **main** with **Verify and publish a notarized draft** unchecked. This checks the version in the app, builds both architectures and tests the installer on GitHub’s Mac. Publishing requires a release tag and a separate, explicit draft check.
+
 ## Fresh Mac or disposable test account
 
 Use a clean account without a previous login job, permissions, companion apps or saved preferences. Keep a display connected. For a public candidate, download the final ZIP through a browser so the test includes the normal download checks. Stop on an unverified developer, damaged file or malware warning and review the signing results.

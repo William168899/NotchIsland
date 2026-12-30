@@ -1489,6 +1489,28 @@ struct SeekBar: View {
 
     var body: some View {
         let track = model.lyricsKey
+        rail(track: track)
+            .onChange(of: dragFraction) { _, value in
+                model.previewScrub(value, owner: owner, track: track)
+            }
+            .onDisappear { model.previewScrub(nil, owner: owner, track: track) }
+            .frame(height: max(20, height + 8))
+            .background { PlaybackRegion().allowsHitTesting(false).accessibilityHidden(true) }
+            .accessibilityHint("Swipe left or right with two fingers, click, or drag to seek")
+            .accessibilityLabel("Song position")
+            .accessibilityValue(fmt(Int(model.displayedPosition(at: .now))) + " of " + fmt(Int(model.dur)))
+            .accessibilityAdjustableAction { direction in
+                adjustPosition(direction)
+            }
+    }
+
+    private func adjustPosition(_ direction: AccessibilityAdjustmentDirection) {
+        let position = model.displayedPosition(at: Date.now)
+        let offset: Double = direction == .increment ? 5 : -5
+        model.seek(to: position + offset)
+    }
+
+    private func rail(track: String) -> some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
                                 paused: !model.playing && model.scrubProgress == nil && model.pendingPosition == nil)) { timeline in
             GeometryReader { geo in
@@ -1528,19 +1550,6 @@ struct SeekBar: View {
                 )
                 .id(track)
             }
-        }
-        .onChange(of: dragFraction) { _, value in
-            model.previewScrub(value, owner: owner, track: track)
-        }
-        .onDisappear { model.previewScrub(nil, owner: owner, track: track) }
-        .frame(height: max(20, height + 8))
-        .background { PlaybackRegion().allowsHitTesting(false).accessibilityHidden(true) }
-        .accessibilityHint("Swipe left or right with two fingers, click, or drag to seek")
-        .accessibilityLabel("Song position")
-        .accessibilityValue(fmt(Int(model.displayedPosition(at: .now))) + " of " + fmt(Int(model.dur)))
-        .accessibilityAdjustableAction { direction in
-            let by: Double = direction == .increment ? 5 : -5
-            model.seek(to: model.displayedPosition(at: .now) + by)
         }
     }
 }
