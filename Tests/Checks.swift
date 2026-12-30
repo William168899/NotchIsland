@@ -266,9 +266,15 @@ import AVFoundation
         batch.resolve(second, at: 2)
         batch.resolve(first, at: 0)
         batch.resolve(nil, at: 1)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        // A loaded runner may schedule the timeout later than 150 ms. Send
+        // the late provider only after the stalled batch has actually fired.
+        let dropDeadline = ContinuousClock.now + .seconds(3)
+        while deliveries == 0 && ContinuousClock.now < dropDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(deliveries == 1, "The stalled file drop never timed out")
         batch.resolve(second, at: 3)
-        precondition(deliveries == 1)
+        precondition(deliveries == 1, "A late provider delivered the file drop twice")
         print("PASS mixed drop with one failed, one stalled and one late result")
         precondition(IslandFiles.fileURL(Data("https://example.org/no".utf8)) == nil)
         var received: [URL]?
