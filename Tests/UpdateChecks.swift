@@ -64,9 +64,29 @@ private final class UpdateServer: URLProtocol {
         defer { handoff.discard() }
         let origin = try handoff.setup.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties
         precondition(origin != nil)
+        // A blocked launch leaves this quarantined copy available for review,
+        // while the original request must no longer authorize installation.
+        let initialIdentity = UpdateHandoff.identity(handoff.setup)
+        let old = "1.0.0"
+        let receipt = try handoff.approve(from: old, to: version)
+        defer { try? receipt.close() }
+        let replay = ["Setup", UpdateHandoff.flag, handoff.id.uuidString]
+        func manual(_ args: [String], _ prior: String) -> UUID? {
+            UpdateHandoff.manualReview(arguments: args, bundle: handoff.setup, from: prior, to: version)?.id
+        }
+        precondition(initialIdentity != nil && manual(replay, old) == nil)
+        try handoff.keepForReview()
+        let retainedOrigin = try handoff.setup.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties
+        precondition(retainedOrigin != nil && UpdateHandoff.identity(handoff.setup) == initialIdentity)
+        precondition(manual(["Setup"], old) == handoff.id && manual(replay, old) == handoff.id)
+        precondition(manual(replay, "1.0.1") == nil)
+        precondition(!handoff.claim(setupURL: handoff.setup, from: old, to: version) { _ in true })
+        precondition(!FileManager.default.fileExists(atPath: handoff.directory.appendingPathComponent("approval").path))
+        print("PASS blocked launch preserves Setup, identity and quarantine, revokes approval and requires manual review")
         precondition((try? UpdatePackage.validate(setup: handoff.setup, version: "0.0.0", current: current)) == nil)
         let path = handoff.setup.appendingPathComponent("Contents/Helpers/Notcha.app/Contents/Resources/Notcha.icns")
         try Data("changed".utf8).write(to: path)
+        precondition(UpdateHandoff.identity(handoff.setup) == nil)
         precondition((try? UpdatePackage.validate(setup: handoff.setup, version: version, current: current)) == nil)
         print("PASS extracted Setup, player and helper identities and signatures, wrong version and modified resource")
     }

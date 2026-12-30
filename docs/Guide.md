@@ -1,6 +1,6 @@
 # Notcha user guide
 
-[Download for Mac](https://github.com/William168899/Notcha/releases/latest/download/Notcha-Setup.zip) · [Overview](../README.md) · [Release notes](https://github.com/William168899/Notcha/releases/tag/v2.1.0)
+[Download for Mac](https://github.com/William168899/Notcha/releases/latest/download/Notcha-Setup.zip) · [Overview](../README.md) · [Release notes](https://github.com/William168899/Notcha/releases/tag/v2.1.1)
 
 | Get started | Use the island | Maintenance |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ Screenshots use sample data. Some windows show optional features that require pe
 3. **Choose your tools** in **Set up Notcha**. You can skip every permission and choose **Finish Later**. No separate apps, Terminal or Xcode are required.
 4. **Try it out.** Move your pointer to the very top center and pause. Scroll up over the timer icon to set a minute, then press play.
 
-> **macOS may block this download.** Version 2.1.0 is ad hoc signed and has no Apple notarization. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before opening it. Stop if macOS reports malware or damage.
+> **macOS may block this download.** Version 2.1.1 is ad hoc signed and has no Apple notarization. Review [Apple’s guidance](https://support.apple.com/en-us/102445) before opening it. Stop if macOS reports malware or damage.
 
 <details>
 <summary>Where Notcha installs and which copies Setup moves to the Trash</summary>
@@ -194,7 +194,9 @@ SnapPaste checks again before it copies a screenshot. If the file has been remov
 
 **Automatically Check for Updates** checks once a day while Notcha is running. A background check only looks for a newer version. It never downloads an installer or restarts the app.
 
-**Upgrading from the public 2.0.5 release or earlier?** [Download Setup](https://github.com/William168899/Notcha/releases/latest/download/Notcha-Setup.zip) and install 2.1.0 once. Older releases link to GitHub. Starting with 2.1.0, the menu can download and verify future signed updates.
+**Upgrading from the public 2.0.5 release or earlier?** [Download Setup](https://github.com/William168899/Notcha/releases/latest/download/Notcha-Setup.zip) and install 2.1.1 once. Older releases link to GitHub. Use the same ZIP if the original 2.1.0 updater loses its installer after macOS blocks it.
+
+**Setup didn’t open?** Starting with 2.1.1, use **Show in Finder** to locate the verified installer if it’s still available. Review [Apple’s guidance](https://support.apple.com/en-us/102445). Stop if macOS reports malware or damage. If Setup opens, confirm **Update and Restart** again.
 
 | Check the installed version | Download a future release |
 | --- | --- |
@@ -306,7 +308,7 @@ Both installation methods install `~/Applications/Notcha.app` so macOS can assoc
 
 For an optional check with the Safari YT Music app open, run `bash Tests/run.sh --beat-route`. It checks which audio processes the island would use without starting audio capture.
 
-To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover AirPods readings, clipboard filtering, screenshot detection and pasting into a native editor, preview timing, light and heavy beat responses, scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/local/2.1.0/`. Check both bundle versions with the packaging tests before sharing a build.
+To build the universal installer for local testing, run `bash packaging/build.sh` followed by `bash packaging/test.sh`. The tests cover AirPods readings, clipboard filtering, screenshot detection and pasting into a native editor, preview timing, light and heavy beat responses, scroll gestures, countdown timing, weather formatting, file drops, chat and installer recovery. The installer checks use a temporary home and a simulated login manager. The ZIP and SHA-256 checksum appear in `Release/local/2.1.1/`. Check both bundle versions with the packaging tests before sharing a build.
 
 For an Apple-verified download, see [Signing and notarizing the Mac installer](../packaging/NOTARIZATION.md). The default installer uses ad hoc signing. The tag workflow rebuilds and tests the app on GitHub Actions. Publishing a notarized draft is a separate step.
 
@@ -314,7 +316,7 @@ For an Apple-verified download, see [Signing and notarizing the Mac installer](.
 
 When you frequently rebuild from source on your own Mac, you can opt into a consistent local signing identity. Run `bash packaging/local-signing.sh --create` once before building. This creates a code-signing certificate called **Notcha Local Development** with a non-exportable private key in your login Keychain. The script leaves trust settings unchanged. The key stays on your Mac.
 
-Subsequent `bash install.sh` source builds use that identity for the player and its three helpers. For a personal installer, run `bash packaging/build.sh 2.1.0 --personal` and `bash packaging/test.sh Release/personal/2.1.0`. Keep the resulting `Release/personal/` archive for your Mac. Prebuilt installers preserve their original signatures. Switching signing identities can require fresh approvals in Privacy & Security. See [how macOS identifies an app across updates](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
+Subsequent `bash install.sh` source builds use that identity for the player and its three helpers. For a personal installer, run `bash packaging/build.sh 2.1.1 --personal` and `bash packaging/test.sh Release/personal/2.1.1`. Keep the resulting `Release/personal/` archive for your Mac. Prebuilt installers preserve their original signatures. Switching signing identities can require fresh approvals in Privacy & Security. See [how macOS identifies an app across updates](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/).
 
 ### Running the tests
 

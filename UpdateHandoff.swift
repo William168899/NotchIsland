@@ -49,6 +49,50 @@ struct UpdateHandoff: Sendable {
         Data("\(id.uuidString)\n\(current)\n\(target)\n".utf8)
     }
 
+    static func identity(_ app: URL) -> Data? {
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
+              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode), nil) == errSecSuccess,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let data = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data, !data.isEmpty else { return nil }
+        return data
+    }
+
+    // Gatekeeper's review belongs to this specific download. Keep its path
+    // and quarantine intact, but revoke the one-shot installation request.
+    private var review: URL { directory.appendingPathComponent("review") }
+
+    func keepForReview() throws {
+        guard setup.resolvingSymlinksInPath().path == setup.path,
+              FileManager.default.fileExists(atPath: setup.path)
+        else { throw CocoaError(.fileNoSuchFile) }
+        try FileManager.default.moveItem(at: receipt, to: review)
+    }
+
+    // Reopening via Finder may drop the arguments. macOS can also replay
+    // them. A review marker only selects a prompt, never an install.
+    static func manualReview(arguments: [String], bundle: URL, from current: String, to target: String) -> Self? {
+        let name = bundle.deletingLastPathComponent().lastPathComponent
+        let prefix = ".Notcha-Update-", suffix = ".noindex"
+        let token: String
+        if arguments.count == 3, arguments[1] == flag {
+            token = arguments[2]
+        } else if name.hasPrefix(prefix), name.hasSuffix(suffix) {
+            token = String(name.dropFirst(prefix.count).dropLast(suffix.count))
+        } else { return nil }
+        guard let id = UUID(uuidString: token) else { return nil }
+        let staged = Self(id: id)
+        let expected = staged.approval(from: current, to: target)
+        guard staged.setup.resolvingSymlinksInPath().path == staged.setup.path,
+              staged.review.resolvingSymlinksInPath().path == staged.review.path,
+              let info = try? staged.review.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              info.isRegularFile == true, info.fileSize == expected.count,
+              (try? Data(contentsOf: staged.review)) == expected,
+              sameApp(bundle, as: staged.setup) else { return nil }
+        return staged
+    }
+
     // Launch Services may run a downloaded app from a read-only
     // AppTranslocation path. Accept only an identical, valid signed bundle.
     static func sameApp(_ launched: URL?, as staged: URL) -> Bool {
@@ -57,15 +101,6 @@ struct UpdateHandoff: Sendable {
         if actual.path == staged.resolvingSymlinksInPath().path { return true }
         guard actual.pathComponents.contains("AppTranslocation"), actual.lastPathComponent == staged.lastPathComponent
         else { return false }
-        func identity(_ app: URL) -> Data? {
-            var code: SecStaticCode?
-            var info: CFDictionary?
-            guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
-                  SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode), nil) == errSecSuccess,
-                  SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-                  let data = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data, !data.isEmpty else { return nil }
-            return data
-        }
         guard let expected = identity(staged) else { return false }
         return identity(actual) == expected
     }

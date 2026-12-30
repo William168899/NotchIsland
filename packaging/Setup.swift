@@ -212,6 +212,20 @@ final class Setup: NSObject, NSApplicationDelegate {
         let plan: SetupPlan
         do { plan = try SetupPlan.inspect(home: home, player: player, version: version) }
         catch { showError(error); return }
+        if let current = plan.current, plan.updating, !plan.repair, !plan.downgrade,
+           let review = UpdateHandoff.manualReview(arguments: CommandLine.arguments, bundle: Bundle.main.bundleURL,
+                                                   from: current, to: version) {
+            let alert = NSAlert()
+            alert.messageText = "Update Notcha to \(version)?"
+            alert.informativeText = "Notcha \(current) is installed. Save temporary clipboard items, shelf entries and chat first. Restarting stops timers. macOS may ask for access again."
+            alert.addButton(withTitle: "Update and Restart")
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            guard alert.runModal() == .alertFirstButtonReturn else { return NSApp.terminate(nil) }
+            let job = SetupJob(script: script, player: player, home: home, removing: false, review: false,
+                               repair: false, downgradeFrom: nil, expectedCurrent: current, expectedTarget: version)
+            apply(job, plan: plan, handoff: review)
+            return
+        }
         if CommandLine.arguments.dropFirst().first == UpdateHandoff.flag {
             guard plan.updating, !plan.repair, !plan.downgrade,
                   let current = plan.current, let old = SetupPlan.version(current),

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 declared=$(plutil -extract CFBundleShortVersionString raw -o - packaging/Player.plist)
 VERSION="${1:-$declared}"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.1.0" >&2; exit 1; }
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a version like 2.1.1" >&2; exit 1; }
 if (( $# > 2 )) || [[ $# == 2 && "${2:-}" != --notarize && "${2:-}" != --personal ]]; then
     echo "Usage: bash packaging/build.sh [version] [--personal | --notarize]" >&2
     exit 2

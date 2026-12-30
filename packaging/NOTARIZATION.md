@@ -16,12 +16,12 @@ From the project root, select the authorized Developer ID Application identity f
 security find-identity -v -p codesigning
 export DEVELOPER_ID_APPLICATION='<certificate fingerprint>'
 export NOTARY_PROFILE='<Keychain profile name>'
-bash packaging/build.sh 2.1.0 --notarize
+bash packaging/build.sh 2.1.1 --notarize
 ```
 
 The build signs the nested helpers, then the player, then Setup with Hardened Runtime and secure timestamps. It waits for Apple to accept the submission, attaches the verification tickets to all signed bundles, then creates a fresh ZIP and signs that exact archive with the [Notcha release key](../docs/Updates.md). The tests check the signatures, tickets and macOS distribution policy on the extracted apps and the installed copy in a temporary home. If a check fails, the build stops before placing the ZIP in the notarized release folder.
 
-For the example version, the finished files are in `Release/notarized/2.1.0/`. To repeat the checks without submitting again, run `bash packaging/test.sh Release/notarized/2.1.0 --notarized`.
+For the example version, the finished files are in `Release/notarized/2.1.1/`. To repeat the checks without submitting again, run `bash packaging/test.sh Release/notarized/2.1.1 --notarized`.
 
 ## Distribution check
 

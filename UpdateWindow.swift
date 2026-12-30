@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor final class UpdateWindow: NSObject, ObservableObject, NSWindowDelegate {
     enum Phase: Equatable {
-        case checking, current, ready(String, Int), downloading(Double), verifying, restarting, failed(String)
+        case checking, current, ready(String, Int), downloading(Double), verifying, restarting, review(String), failed(String)
         var busy: Bool {
             switch self {
             case .downloading, .verifying, .restarting: true
@@ -18,6 +18,18 @@ import SwiftUI
     private let retry: () -> Void
     private var window: NSWindow?
     private var candidate: UpdatePackage?
+    private struct Review {
+        let handoff: UpdateHandoff
+        let version: String
+        let digest: String
+        let identity: Data
+
+        var intact: Bool {
+            let url = handoff.setup
+            return url.resolvingSymlinksInPath().path == url.path && UpdateHandoff.identity(url) == identity
+        }
+    }
+    private var review: Review?
     private var transfer: Task<Void, Never>?
     private var session: URLSession?
     private var generation = UUID()
@@ -66,6 +78,11 @@ import SwiftUI
         guard let release else { phase = .current; return }
         do {
             let package = try UpdatePackage(release: release, installed: installed)
+            if let review, review.version == package.version, review.digest == package.archive.digest, review.intact {
+                candidate = nil
+                phase = .review(package.version)
+                return
+            }
             candidate = package
             phase = .ready(package.version, package.archive.size)
         } catch { failed(error) }
@@ -101,6 +118,9 @@ import SwiftUI
     func act() {
         switch phase {
         case .ready: install()
+        case .review:
+            guard let review, review.intact else { failed(UpdateFailure.integrity); return }
+            NSWorkspace.shared.activateFileViewerSelecting([review.handoff.setup])
         case .failed: retry()
         case .current: dismiss()
         default: break
@@ -135,11 +155,14 @@ import SwiftUI
                 let pending = try await package.prepare(current: current, session: session) { [weak self] fraction in
                     await self?.updateProgress(fraction, ticket: ticket)
                 }
-                // Until Setup accepts, cancellation and failures belong here.
                 var accepted = false
-                defer { if !accepted { pending.discard() } }
+                defer {
+                    if !accepted && self.review?.handoff.id != pending.id &&
+                       !fm.fileExists(atPath: pending.claimed.path) { pending.discard() }
+                }
                 try Task.checkCancellation()
                 guard self.generation == ticket else { return }
+                guard let identity = UpdateHandoff.identity(pending.setup) else { throw UpdateFailure.integrity }
                 self.phase = .restarting
                 let handle = try pending.approve(from: self.installed, to: package.version)
                 defer { try? handle.close() }
@@ -149,10 +172,14 @@ import SwiftUI
                 // Keep macOS launch and security checks in the normal path.
                 let installer: NSRunningApplication
                 do { installer = try await NSWorkspace.shared.openApplication(at: pending.setup, configuration: configuration) }
-                catch { throw UpdateFailure.handoff }
+                catch {
+                    self.recover(pending, package: package, identity: identity)
+                    return
+                }
                 guard installer.bundleIdentifier == "com.local.notchisland.setup",
                       UpdateHandoff.sameApp(installer.bundleURL, as: pending.setup) else {
-                    throw UpdateFailure.handoff
+                    self.recover(pending, package: package, identity: identity)
+                    return
                 }
                 let deadline = ContinuousClock.now + .seconds(30)
                 while !installer.isTerminated {
@@ -160,18 +187,39 @@ import SwiftUI
                         accepted = true
                         self.window?.orderOut(nil)
                     }
-                    if !accepted && ContinuousClock.now > deadline { throw UpdateFailure.timeout }
+                    if !accepted && ContinuousClock.now > deadline {
+                        self.recover(pending, package: package, identity: identity)
+                        return
+                    }
                     try await Task.sleep(for: .milliseconds(150))
                 }
                 // Normally the old owner exits during the install. If Setup
                 // exits first, it reported any post-handoff error itself.
-                if accepted { self.phase = .checking; self.dismiss() }
-                else { throw UpdateFailure.handoff }
+                if accepted || fm.fileExists(atPath: pending.claimed.path) {
+                    accepted = true
+                    self.phase = .checking
+                    self.dismiss()
+                } else {
+                    self.recover(pending, package: package, identity: identity)
+                }
             } catch {
                 guard self.generation == ticket, !Task.isCancelled else { return }
                 self.failed(error)
             }
         }
+    }
+
+    // Launch Services can either refuse the request or end the process
+    // before Setup starts. Retain only the original validated installer.
+    private func recover(_ pending: UpdateHandoff, package: UpdatePackage, identity: Data) {
+        let item = Review(handoff: pending, version: package.version, digest: package.archive.digest, identity: identity)
+        guard item.intact, (try? pending.keepForReview()) != nil else {
+            failed(UpdateFailure.handoff)
+            return
+        }
+        review = item
+        candidate = nil
+        phase = .review(package.version)
     }
 
     private func updateProgress(_ progress: Double, ticket: UUID) {
@@ -180,6 +228,9 @@ import SwiftUI
     }
 
     #if ISLAND_CHECKS
+    func refusedLaunchForChecks(_ pending: UpdateHandoff, identity: Data) {
+        recover(pending, package: candidate!, identity: identity)
+    }
     func displayForChecks(_ phase: Phase) { self.phase = phase }
     #endif
 }
@@ -195,7 +246,8 @@ struct UpdateCard: View {
         case .ready(let version, _): "Notcha \(version) is available"
         case .downloading: "Downloading update…"
         case .verifying: "Verifying update…"
-        case .restarting: "Restarting Notcha…"
+        case .restarting: "Opening Notcha Setup…"
+        case .review: "Setup didn’t open"
         case .failed: "Update unavailable"
         }
     }
@@ -207,7 +259,8 @@ struct UpdateCard: View {
         case .ready: "Your settings carry over. Restarting clears timers, clipboard history, shelf items and chat. macOS may ask for access again."
         case .downloading: "You can cancel until the installation starts."
         case .verifying: "Checking the app and its built-in tools."
-        case .restarting: "Keep Notcha open while Setup replaces this copy."
+        case .restarting: "Keep Notcha open while macOS checks Setup."
+        case .review(let version): "Notcha kept the verified \(version) installer. If macOS blocked it, review Apple’s guide. Stop if macOS reports malware or damage."
         case .failed(let reason): reason
         }
     }
@@ -215,6 +268,7 @@ struct UpdateCard: View {
     private var primary: String? {
         switch phase {
         case .ready: "Update and Restart"
+        case .review: "Show in Finder"
         case .failed: "Try Again"
         case .current: "Done"
         default: nil
@@ -250,6 +304,10 @@ struct UpdateCard: View {
                 }.padding(.bottom, 12)
             }
             HStack(spacing: 10) {
+                if case .review = phase {
+                    Link("Apple’s guide", destination: URL(string: "https://support.apple.com/en-us/102445")!)
+                        .font(.system(size: 13))
+                }
                 if phase == .checking || phase == .verifying || phase == .restarting {
                     ProgressView().controlSize(.small)
                 }

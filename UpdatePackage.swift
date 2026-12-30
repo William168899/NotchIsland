@@ -51,7 +51,7 @@ struct IslandRelease: Decodable, Sendable {
 }
 
 enum UpdateFailure: LocalizedError {
-    case missing, integrity, incompatible, owner, handoff, timeout
+    case missing, integrity, incompatible, owner, handoff
 
     var errorDescription: String? {
         switch self {
@@ -60,7 +60,6 @@ enum UpdateFailure: LocalizedError {
         case .incompatible: return "This update requires a newer macOS version or a different app signing identity."
         case .owner: return "Open your installed copy from Applications to update. If it needs repair, use Notcha Setup."
         case .handoff: return "Setup couldn’t start the update. Your installed copy is unchanged."
-        case .timeout: return "Setup didn’t respond. Close any other Notcha Setup windows and try again."
         }
     }
 }

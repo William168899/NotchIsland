@@ -12,7 +12,7 @@ struct LyricSearch: Sendable {
 
     private static let gate = LyricRequestGate()
     private static let userAgent = "Notcha v" +
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.0") +
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.1") +
         " (https://github.com/William168899/Notcha)"
 
     static let session: URLSession = {

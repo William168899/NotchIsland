@@ -318,11 +318,32 @@ import SwiftUI
     let items = [asset(UpdateTrust.archive, 10_588_465), asset(UpdateTrust.signature, 72)]
     controller.receive(IslandRelease(assets: items, tag_name: tag, draft: false, prerelease: false))
     precondition(controller.phase == .ready("2.1.1", 10_588_465))
+    let offer = controller.phase
+    if let path = ProcessInfo.processInfo.environment["NOTCHA_TEST_SETUP"] {
+        // Use only a disposable copy of a packaged test installer. Never launch it.
+        let staged = UpdateHandoff()
+        try! staged.create()
+        defer { staged.discard() }
+        try! FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: staged.setup)
+        let identity = UpdateHandoff.identity(staged.setup)!
+        let receipt = try! staged.approve(from: "2.1.0", to: "2.1.1")
+        controller.refusedLaunchForChecks(staged, identity: identity)
+        try! receipt.close()
+        precondition(controller.phase == .review("2.1.1"))
+        controller.receive(IslandRelease(assets: items, tag_name: tag, draft: false, prerelease: false))
+        precondition(controller.phase == .review("2.1.1"))
+        try! FileManager.default.removeItem(at: staged.setup)
+        controller.act()
+        guard case .failed = controller.phase else { preconditionFailure("Revealed missing installer") }
+        controller.receive(IslandRelease(assets: items, tag_name: tag, draft: false, prerelease: false))
+        precondition(controller.phase == offer)
+        print("PASS blocked launch, review on repeated checks, and missing installer recovery")
+    }
     let icon = NSApp.applicationIconImage
     if let sample = NSImage(contentsOfFile: "Notcha-Titanium.png") { NSApp.applicationIconImage = sample }
     defer { NSApp.applicationIconImage = icon }
     let stages: [(String, UpdateWindow.Phase)] = [
-        ("offer", controller.phase), ("checking", .checking), ("latest", .current), ("progress", .downloading(0.65)),
+        ("offer", offer), ("review", .review("2.1.1")), ("checking", .checking), ("latest", .current), ("progress", .downloading(0.65)),
         ("verify", .verifying), ("installing", .restarting), ("invalid", .failed(UpdateFailure.integrity.localizedDescription))
     ]
     for (name, phase) in stages {
@@ -348,5 +369,5 @@ import SwiftUI
             panel.close()
         }
     }
-    print("PASS native updater, missing signature, retry, install offer and all seven stages in light and dark appearances")
+    print("PASS native updater, missing signature, retry, install offer and all eight stages in light and dark appearances")
 }

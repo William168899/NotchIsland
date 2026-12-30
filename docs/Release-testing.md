@@ -19,8 +19,8 @@ bash Tests/run.sh --player-performance
 - The desktop checks exercise generated windows on a logged-in desktop. They should cover help, navigation, a smaller screen, the menu bar switch, SnapPaste controls, player jumps, area selection, local arithmetic and full-screen panel visibility. A skipped desktop job on CI leaves this check open.
 - The loopback check uses a local sign-in callback with test data. The player comparison uses generated artwork and simulated samples. Treat timings as measurements from the test Mac.
 - Run `bash Tests/run.sh --study-window` where ScreenCaptureKit can supply a display for the self-owned test window. A missing display leaves this check open. The separate study view test uses the app’s own rendered content and cannot verify macOS capture access.
-- Check the matching release notes with `bash packaging/release-notes.sh v2.1.0`, substituting the intended tag. Verify that the README, both app versions and the links agree.
-- For a public download, follow [signing and notarization](../packaging/NOTARIZATION.md). Use the final extracted ZIP with `bash packaging/test.sh Release/notarized/2.1.0 --notarized`, substituting the version.
+- Check the matching release notes with `bash packaging/release-notes.sh v2.1.1`, substituting the intended tag. Verify that the README, both app versions and the links agree.
+- For a public download, follow [signing and notarization](../packaging/NOTARIZATION.md). Use the final extracted ZIP with `bash packaging/test.sh Release/notarized/2.1.1 --notarized`, substituting the version.
 
 Before tagging, run **Actions → Check and publish Mac installer → Run workflow** on **main** with **Verify and publish a notarized draft** unchecked. This checks the version in the app, builds both architectures and tests the installer on GitHub’s Mac. Publishing requires a release tag and a separate, explicit draft check.
 
@@ -70,6 +70,8 @@ Use a clean account without a previous login job, permissions, companion apps or
 
 - [ ] Use the [in-app update checks](Updates.md) with a test installation. Verify only metadata is fetched in the background, and **Later**, **Cancel**, invalid signatures and stale versions leave the old copy running.
 - [ ] Verify the ZIP signature with the same public key embedded in the previous release. Confirm the GitHub draft contains the ZIP, its exact checksum and its detached signature.
+- [ ] On a disposable Mac, start an update from 2.1.1 with a newer signed test release. If macOS blocks the launch, confirm **Show in Finder** selects the original installer and the guide link opens Apple’s support page. Confirm that reopening requires fresh confirmation. Keep macOS protections enabled.
+- [ ] Remove only the staged test installer and verify the updater no longer offers it. Failed signature checks must never offer an installer.
 - [ ] On a separate Mac with a prior updater-enabled version, choose **Check for Updates… → Update and Restart**. Confirm a single copy, no browser, no forced guide, saved tool choices and working permissions. Record any macOS prompts.
 
 Use disposable installations for recovery. Save temporary clipboard entries, chat and shelf items and finish timers before restarting. Never remove files from someone’s everyday installation to reproduce damage.

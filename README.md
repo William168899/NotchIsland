@@ -5,26 +5,35 @@
   <h2><a href="https://github.com/William168899/Notcha/releases/latest/download/Notcha-Setup.zip">Download Notcha for Mac ↓</a></h2>
 </div>
 
-**Version 2.1.0** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/Notcha/releases/tag/v2.1.0)
+**Version 2.1.1** · macOS 15 or later · Apple silicon and Intel · [Release notes](https://github.com/William168899/Notcha/releases/tag/v2.1.1)
 
 ![Notcha playing First Light over a sunrise, with playback controls, a timed lyric and a weather reading](docs/notcha.png)
 
 Move your pointer to the **top center** of the display and pause. Change a song, check a timer or find something you copied. Drag a file there to hold it for later or share it with AirDrop. Notcha also works on displays without a notch.
 
-[Install](#install) · [What’s new](#new-in-210) · [Built-in tools](#built-in-tools) · [User guide](docs/Guide.md) · [Troubleshooting](#troubleshooting)
+[Install](#install) · [What’s new](#new-in-211) · [Built-in tools](#built-in-tools) · [User guide](docs/Guide.md) · [Troubleshooting](#troubleshooting)
 
 ## Install
 
 1. [Download the ZIP](https://github.com/William168899/Notcha/releases/latest/download/Notcha-Setup.zip). Double-click **Notcha-Setup.zip** if your browser hasn’t opened it.
-2. Open **Notcha Setup** and choose **Install**. Setup puts Notcha in your personal Applications folder and starts it at login.
+2. Open **Notcha Setup** and choose **Install** or **Update and Restart**. Setup puts Notcha in your personal Applications folder and starts it at login.
 3. Choose the features you want, or click **Finish Later**. To return, click the **N** in the menu bar and choose **Set Up Features…**.
 
-**Coming from 2.0.5 or earlier?** Use the ZIP once and choose **Update and Restart**. Your preferences carry over. Save temporary clipboard items, shelf entries and chat first. Restarting also stops timers.
+**Already using Notcha?** Save temporary clipboard items, shelf entries and chat before restarting. Restarting stops timers. Your preferences carry over.
+
+- **2.0.x** opens the release page on GitHub. Use the ZIP above once.
+- **2.1.0** can install updates, but it may lose the installer if macOS blocks it. If that happens, use the ZIP above once to get the fix.
 
 > [!IMPORTANT]
 > macOS may block this download. The app is ad hoc signed and has no Apple notarization. Review [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445). Stop if macOS reports malware or damage.
 
 **Try it right away.** Hover at the top center, scroll up over the timer icon to set a minute and press play. You can do this without granting permissions.
+
+## New in 2.1.1
+
+If macOS blocks **Notcha Setup** during an update, Notcha keeps the verified installer in place when it’s still available. Click **Show in Finder** to locate it. The update window links to Apple’s guide to help you review the warning.
+
+This fix applies to updates **started from 2.1.1**. [See the steps for your version](docs/Updates.md#which-version-are-you-updating).
 
 ## New in 2.1.0
 
